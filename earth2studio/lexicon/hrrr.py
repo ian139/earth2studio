@@ -112,8 +112,8 @@ class HRRRLexicon(metaclass=LexiconType):
             1000,
         ]
 
-        prs_names = ["UGRD", "VGRD", "HGT", "TMP", "RH", "SPFH", "HGT"]
-        e2s_id = ["u", "v", "z", "t", "r", "q", "Z"]
+        prs_names = ["UGRD", "VGRD", "HGT", "TMP", "RH", "SPFH", "HGT", "VVEL"]
+        e2s_id = ["u", "v", "z", "t", "r", "q", "Z", "w"]
         prs_variables = {}
         for id, variable in zip(e2s_id, prs_names):
             for level in prs_levels:
@@ -265,8 +265,8 @@ class HRRRFXLexicon(metaclass=LexiconType):
             1000,
         ]
 
-        prs_names = ["UGRD", "VGRD", "HGT", "TMP", "RH", "SPFH", "HGT"]
-        e2s_id = ["u", "v", "z", "t", "r", "q", "Z"]
+        prs_names = ["UGRD", "VGRD", "HGT", "TMP", "RH", "SPFH", "HGT", "VVEL"]
+        e2s_id = ["u", "v", "z", "t", "r", "q", "Z", "w"]
         prs_variables = {}
         for id, variable in zip(e2s_id, prs_names):
             for level in prs_levels:

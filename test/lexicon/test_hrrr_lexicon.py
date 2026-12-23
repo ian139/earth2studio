@@ -71,3 +71,15 @@ def test_hrrr_lexicon_snow_water_equivalent(lexicon):
     label, modifier = lexicon["sd"]
     assert label.split("::")[1] == "WEASD"
     assert modifier(np.array([25.0])) == pytest.approx(np.array([0.025]))
+
+
+@pytest.mark.parametrize("lexicon", [HRRRLexicon, HRRRFXLexicon])
+@pytest.mark.parametrize("level", [500, 700, 850])
+def test_hrrr_lexicon_vertical_velocity(lexicon, level):
+    label, modifier = lexicon[f"w{level}"]
+    parts = label.split("::")
+    assert parts[0] == "wrfprs"
+    assert parts[1] == "VVEL"
+    assert parts[2] == f"{level} mb"
+    arr = np.array([-0.4, 0.0, 0.25])
+    assert modifier(arr) == pytest.approx(arr)

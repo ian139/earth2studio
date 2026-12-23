@@ -1,0 +1,48 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  macOS launchd agent for Apple M5 Ultra operational pilot forecast runs.
+  Aligned with 00Z and 12Z synoptic cycles (runs at 02:30 and 14:30 local time;
+  adjust StartCalendarInterval Hour for your local UTC offset to trail 00Z/12Z
+  IFS-ENS / AIFS-ENS / GEFS availability by ~2.5 hours).
+  Install: cp snowfall/serve/com.ski-tracker.snowfall.plist ~/Library/LaunchAgents/
+           launchctl load ~/Library/LaunchAgents/com.ski-tracker.snowfall.plist
+-->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.ski-tracker.snowfall</string>
+    <key>WorkingDirectory</key>
+    <string>/Users/ian/Projects/earth2studio</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/Users/ian/Projects/earth2studio/.venv/bin/python</string>
+        <string>-m</string>
+        <string>snowfall.cli</string>
+        <string>run-forecast</string>
+        <string>--out-dir</string>
+        <string>snowfall/data/payloads</string>
+    </array>
+    <key>StartCalendarInterval</key>
+    <array>
+        <dict>
+            <key>Hour</key>
+            <integer>2</integer>
+            <key>Minute</key>
+            <integer>30</integer>
+        </dict>
+        <dict>
+            <key>Hour</key>
+            <integer>14</integer>
+            <key>Minute</key>
+            <integer>30</integer>
+        </dict>
+    </array>
+    <key>StandardOutPath</key>
+    <string>/Users/ian/Projects/earth2studio/snowfall/data/launchd.stdout.log</string>
+    <key>StandardErrorPath</key>
+    <string>/Users/ian/Projects/earth2studio/snowfall/data/launchd.stderr.log</string>
+    <key>RunAtLoad</key>
+    <false/>
+</dict>
+</plist>
