@@ -22,16 +22,16 @@ def build_aligned_daily_nbm() -> pd.DataFrame:
     nbm["valid_end_utc"] = pd.to_datetime(nbm["valid_end_utc"], utc=True)
     truth["valid_end_utc"] = pd.to_datetime(truth["valid_end_utc"], utc=True)
 
-    # Physical reporting-hour alignment (zero peeking at obs or sealed_test):
-    # - Morning observers (06:00-09:00 local): obs_date=D matches valid_end=D 12:00 UTC (+0d).
-    # - Midnight-to-midnight WBAN/USW observers (obs_hour_local >= 22.0, stamped on D):
-    #   00:00-24:00 local (05Z/06Z D .. 05Z/06Z D+1) overlaps 18-19h of 12Z D .. 12Z D+1,
-    #   so shift valid_end_utc by +1 day!
-    # - Evening COOP observers (16:00-19:00 local) straddle the 12h/12h boundary; kept at +0d
-    #   with offset_vs_12z_h recorded for transparency.
+    # Physical reporting-hour alignment by published network contract (zero peeking):
+    # - US1* / CA1* (CoCoRaHS) & USC* (COOP morning): ending ~07:00 local on D -> valid_end = D 12Z (+0d).
+    # - USW* (WBAN midnight-to-midnight, obs_hour_local >= 22.0): 00:00-24:00 local (05Z/06Z D..D+1)
+    #   stamped on D overlaps 18-19h of 12Z D..12Z D+1 -> valid_end = (D + 1) 12Z (+1d).
+    # - CAN* (ECCC climatological day): 06:00Z D..06:00Z D+1 stamped on D overlaps 18h of
+    #   12Z D..12Z D+1 -> valid_end = (D + 1) 12Z (+1d). Verified on dev WY24-26:
+    #   CAN* r jumps 0.235 -> 0.746 (MAE 0.675" -> 0.396"); CA1* stays +0d (r=0.758 vs 0.391).
     midnight_ids = set(stations.loc[stations["obs_hour_local"] >= 22.0, "station_id"].astype(str))
-    is_midnight = truth["station_id"].astype(str).isin(midnight_ids)
-    truth.loc[is_midnight, "valid_end_utc"] = truth.loc[is_midnight, "valid_end_utc"] + pd.Timedelta(days=1)
+    is_shift_1d = truth["station_id"].astype(str).isin(midnight_ids) | truth["station_id"].astype(str).str.startswith("CAN")
+    truth.loc[is_shift_1d, "valid_end_utc"] = truth.loc[is_shift_1d, "valid_end_utc"] + pd.Timedelta(days=1)
 
     st_meta = stations[["station_id", "elevation_ft", "offset_vs_12z_h", "obs_hour_local", "previously_used"]].merge(
         elev[["station_id", "nbm_elev_ft"]], on="station_id", how="left"
