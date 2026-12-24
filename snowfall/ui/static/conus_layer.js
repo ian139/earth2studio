@@ -289,6 +289,8 @@ uniform float u_opacity;
 uniform int u_edgeCount;
 uniform float u_edges[${MAX_COLORS}];
 uniform vec4 u_colors[${MAX_COLORS}];
+uniform int u_holeCount;
+uniform vec4 u_holes[8];
 varying vec2 v_uv;
 
 ${SHARED_COLOR_FUNCTIONS}
@@ -349,7 +351,15 @@ void main() {
   }
 
   vec2 fade = clamp(min(uv, 1.0 - uv) / max(u_edgeFade, 0.001), 0.0, 1.0);
-  float alpha = color.a * fade.x * fade.y * u_opacity;
+  float holeMask = 0.0;
+  for (int i = 0; i < 8; i++) {
+    if (i >= u_holeCount) break;
+    vec4 h = u_holes[i];
+    vec2 huv = (uv - h.xy) / max(h.zw - h.xy, vec2(1e-5));
+    vec2 hf = clamp(min(huv, 1.0 - huv) / 0.08, 0.0, 1.0);
+    holeMask = max(holeMask, hf.x * hf.y);
+  }
+  float alpha = color.a * fade.x * fade.y * (1.0 - holeMask) * u_opacity;
   fragColor = vec4(color.rgb * alpha, alpha);
 }`;
 
@@ -373,6 +383,8 @@ uniform float u_opacity;
 uniform int u_edgeCount;
 uniform float u_edges[${MAX_COLORS}];
 uniform vec4 u_colors[${MAX_COLORS}];
+uniform int u_holeCount;
+uniform vec4 u_holes[8];
 varying vec2 v_uv;
 
 ${SHARED_COLOR_FUNCTIONS}
@@ -407,7 +419,15 @@ void main() {
   }
 
   vec2 fade = clamp(min(uv, 1.0 - uv) / max(u_edgeFade, 0.001), 0.0, 1.0);
-  float alpha = color.a * fade.x * fade.y * u_opacity;
+  float holeMask = 0.0;
+  for (int i = 0; i < 8; i++) {
+    if (i >= u_holeCount) break;
+    vec4 h = u_holes[i];
+    vec2 huv = (uv - h.xy) / max(h.zw - h.xy, vec2(1e-5));
+    vec2 hf = clamp(min(huv, 1.0 - huv) / 0.08, 0.0, 1.0);
+    holeMask = max(holeMask, hf.x * hf.y);
+  }
+  float alpha = color.a * fade.x * fade.y * (1.0 - holeMask) * u_opacity;
   gl_FragColor = vec4(color.rgb * alpha, alpha);
 }`;
 
@@ -914,7 +934,7 @@ export class ConusTextureArrayLayer {
     }
   }
 
-  _drawEntry(gl, m, entry, scale) {
+  _drawEntry(gl, m, entry, scale, coverEntries = []) {
     const u = this.uniforms;
     const maxFrame = Math.max(0, entry.meta.frames - 1);
     const frame = Math.min(maxFrame, Math.max(0, this.state.frame));
@@ -965,6 +985,20 @@ export class ConusTextureArrayLayer {
     gl.uniform1fv(u.u_edges, scale.edges);
     gl.uniform4fv(u.u_colors, scale.colors);
 
+    const holeCount = Math.min(8, coverEntries.length);
+    if (u.u_holeCount != null) gl.uniform1i(u.u_holeCount, holeCount);
+    if (holeCount > 0 && u.u_holes != null) {
+      if (!this._holeBuf) this._holeBuf = new Float32Array(32);
+      for (let i = 0; i < holeCount; i++) {
+        const cq = coverEntries[i].quad;
+        this._holeBuf[i * 4 + 0] = (cq.x0 - q.x0) / q.dx;
+        this._holeBuf[i * 4 + 1] = (cq.y0 - q.y0) / q.dy;
+        this._holeBuf[i * 4 + 2] = (cq.x0 + cq.dx - q.x0) / q.dx;
+        this._holeBuf[i * 4 + 3] = (cq.y0 + cq.dy - q.y0) / q.dy;
+      }
+      gl.uniform4fv(u.u_holes, this._holeBuf);
+    }
+
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
   }
 
@@ -982,20 +1016,25 @@ export class ConusTextureArrayLayer {
     gl.enable(gl.BLEND);
     gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
 
-    const conus = this.grids.get('conus');
-    if (conus && conus.status === 'ready') {
-      this._drawEntry(gl, m, conus, scale);
-    }
-
+    const activeCorridors = [];
     if (this.map && this.map.getZoom() >= CORRIDOR_MIN_ZOOM) {
       const viewBounds = this.map.getBounds();
       for (const id of CORRIDOR_IDS) {
         const entry = this.grids.get(id);
         if (!entry || entry.status !== 'ready') continue;
         if (boundsIntersect(entry.meta.bounds, viewBounds)) {
-          this._drawEntry(gl, m, entry, scale);
+          activeCorridors.push(entry);
         }
       }
+    }
+
+    const conus = this.grids.get('conus');
+    if (conus && conus.status === 'ready') {
+      this._drawEntry(gl, m, conus, scale, activeCorridors);
+    }
+
+    for (let i = 0; i < activeCorridors.length; i++) {
+      this._drawEntry(gl, m, activeCorridors[i], scale, activeCorridors.slice(i + 1));
     }
 
     gl.disableVertexAttribArray(0);
