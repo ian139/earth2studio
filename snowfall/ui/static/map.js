@@ -71,7 +71,7 @@ const PROB_BINS = [
 ];
 
 const SLR_BINS = [
-  { min: 0.5, color: '#f2a65a', label: '<8:1' },
+  { min: 2, color: '#f2a65a', label: '2–8:1' },
   { min: 8, color: '#fde08b', label: '8–10' },
   { min: 10, color: '#a6dba0', label: '10–12' },
   { min: 12, color: '#67a9cf', label: '12–15' },
@@ -1136,7 +1136,7 @@ function formatPlaceValue(sample, view) {
   }
   if (view.mode === 'slr') {
     const slr = sample.slr;
-    return Number.isFinite(slr) && slr > 0 ? `${Math.round(slr)}:1` : '—';
+    return Number.isFinite(slr) && slr >= 2 ? `${Math.round(slr)}:1` : '—';
   }
   return `${Math.round(sample.prob6 ?? 0)}%`;
 }

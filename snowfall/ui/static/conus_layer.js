@@ -56,7 +56,7 @@ const PROB_BINS = [
 ];
 
 const SLR_BINS = [
-  { min: 0.5, color: '#f2a65a' },
+  { min: 2, color: '#f2a65a' },
   { min: 8, color: '#fde08b' },
   { min: 10, color: '#a6dba0' },
   { min: 12, color: '#67a9cf' },
@@ -369,7 +369,7 @@ void main() {
     }
   } else if (u_mode == 3) {
     float slr = phase.g;
-    if (slr < 0.5) {
+    if (slr < 2.0) {
       color = vec4(0.0);
     } else {
       float feather = max(fwidth(slr) * 0.75, 0.05);
@@ -477,7 +477,7 @@ void main() {
     }
   } else if (u_mode == 3) {
     float slr = phase.g;
-    if (slr < 0.5) {
+    if (slr < 2.0) {
       color = vec4(0.0);
     } else {
       float feather = max(fwidth(slr) * 0.75, 0.05);
