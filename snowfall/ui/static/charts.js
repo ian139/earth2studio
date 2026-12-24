@@ -139,6 +139,7 @@ export function snowLevelAt(step) {
 export function rainSnowLine(resort, step) {
   const level = snowLevelAt(step);
   if (level === null) return null;
+  if ((resort.base_ft ?? 0) <= 0 && (resort.summit_ft ?? 0) <= 0) return level;
   let lo = -Infinity;
   let hi = Infinity;
   for (const band of BANDS) {
@@ -402,8 +403,14 @@ export function renderCrossSection(container, { resort, zoom, activeStep, onSele
   const line = (e) => rainSnowLine(resort, e.step);
   const known = entries.filter((e) => line(e) !== null);
   const lines = known.map(line);
-  const lo = Math.max(0, Math.floor((Math.min(resort.base_ft, ...lines) - 500) / 500) * 500);
-  const hi = Math.ceil((Math.max(resort.summit_ft, ...lines) + 500) / 500) * 500;
+  const singleElev = Math.abs((resort.summit_ft ?? 0) - (resort.base_ft ?? 0)) < 1;
+  const elevFt = resort.summit_ft ?? 0;
+  const elevRefs = singleElev ? (elevFt > 0 ? [elevFt] : []) : [resort.base_ft, resort.summit_ft];
+  const allVals = [...elevRefs, ...lines];
+  const minVal = allVals.length ? Math.min(...allVals) : 0;
+  const maxVal = allVals.length ? Math.max(...allVals) : 4000;
+  const lo = Math.max(0, Math.floor((minVal - 500) / 500) * 500);
+  const hi = Math.max(lo + 1000, Math.ceil((maxVal + 500) / 500) * 500);
   const y = (ft) => plot.y + (1 - (ft - lo) / (hi - lo)) * plot.h;
 
   const curveAt = (offset) => known.map((e, i) => [x(e.lead), y(lines[i] + offset)]);
@@ -430,16 +437,14 @@ export function renderCrossSection(container, { resort, zoom, activeStep, onSele
   for (let ft = Math.ceil(lo / step) * step; ft <= hi; ft += step) {
     frame.gridY(ft, y, ft === 0 ? '0' : `${ft / 1000}k`);
   }
-  const singleElev = Math.abs((resort.summit_ft ?? 0) - (resort.base_ft ?? 0)) < 1;
   if (singleElev) {
-    const elevFt = resort.summit_ft ?? 0;
     if (elevFt > 0) {
       const yy = y(elevFt);
       body.appendChild(svgEl('line', { x1: plot.x, x2: plot.right, y1: yy, y2: yy, class: 'c-ref' }));
       overlay.appendChild(
         svgText(fmtFt(elevFt), {
           x: plot.right - 5,
-          y: yy - 4,
+          y: Math.max(plot.y + 11, yy - 4),
           'text-anchor': 'end',
           class: 'c-ref-label',
         })
@@ -452,7 +457,7 @@ export function renderCrossSection(container, { resort, zoom, activeStep, onSele
       overlay.appendChild(
         svgText(band[0].toUpperCase() + band.slice(1), {
           x: plot.right - 5,
-          y: yy - 4,
+          y: Math.max(plot.y + 11, yy - 4),
           'text-anchor': 'end',
           class: 'c-ref-label',
         })

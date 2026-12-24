@@ -500,6 +500,65 @@ function buildPointForecast(lat, lon, place, sample) {
   };
 }
 
+const TERRARIUM_TILE_ZOOM = 12;
+const terrariumTileCache = new Map();
+
+function loadTerrariumTile(tx, ty) {
+  const key = `${TERRARIUM_TILE_ZOOM}/${tx}/${ty}`;
+  if (terrariumTileCache.has(key)) return terrariumTileCache.get(key);
+  const promise = new Promise((resolve, reject) => {
+    const img = new Image();
+    img.crossOrigin = 'anonymous';
+    img.onload = () => {
+      try {
+        const canvas = document.createElement('canvas');
+        canvas.width = img.width;
+        canvas.height = img.height;
+        const ctx = canvas.getContext('2d');
+        ctx.drawImage(img, 0, 0);
+        resolve(ctx.getImageData(0, 0, img.width, img.height));
+      } catch (err) {
+        reject(err);
+      }
+    };
+    img.onerror = reject;
+    img.src = `https://s3.amazonaws.com/elevation-tiles-prod/terrarium/${key}.png`;
+  });
+  terrariumTileCache.set(key, promise);
+  promise.catch(() => terrariumTileCache.delete(key));
+  return promise;
+}
+
+async function fetchPointElevationFt(lat, lon) {
+  const n = 2 ** TERRARIUM_TILE_ZOOM;
+  const xFloat = ((lon + 180) / 360) * n;
+  const latRad = (lat * Math.PI) / 180;
+  const yFloat = ((1 - Math.log(Math.tan(latRad) + 1 / Math.cos(latRad)) / Math.PI) / 2) * n;
+  const tx = Math.floor(xFloat);
+  const ty = Math.floor(yFloat);
+  if (ty < 0 || ty >= n) return null;
+  const tile = await loadTerrariumTile(((tx % n) + n) % n, ty);
+  const px = Math.min(tile.width - 1, Math.max(0, Math.floor((xFloat - tx) * tile.width)));
+  const py = Math.min(tile.height - 1, Math.max(0, Math.floor((yFloat - ty) * tile.height)));
+  const idx = (py * tile.width + px) * 4;
+  const r = tile.data[idx];
+  const g = tile.data[idx + 1];
+  const b = tile.data[idx + 2];
+  const meters = r * 256 + g + b / 256 - 32768;
+  return Math.max(0, Math.round(meters * 3.28084));
+}
+
+function pointCardSubtitle(place, sample, lat, lon, elevFt) {
+  const elevText = elevFt > 0 ? `${Math.round(elevFt).toLocaleString('en-US')} ft` : '';
+  return place
+    ? [place.state, elevText, place.kind === 'pass' ? 'Mountain pass' : '', fmtCoords(lat, lon)]
+        .filter(Boolean)
+        .join(' · ')
+    : [elevText, `${sample.gridId === 'conus' ? 'CONUS 2.5km' : sample.gridId} grid`, 'Point forecast']
+        .filter(Boolean)
+        .join(' · ');
+}
+
 function openPoint({ lat, lon, place = null }) {
   const sample = map?.samplePoint?.(lat, lon);
   const onRight = Boolean(map?.pointScreenFraction) && map.pointScreenFraction(lat, lon) > 0.55;
@@ -519,25 +578,36 @@ function openPoint({ lat, lon, place = null }) {
     return;
   }
 
+  const knownElev = toNum(place?.elev_ft) ?? 0;
   const forecast = buildPointForecast(lat, lon, place, sample);
   S.selectedPoint = { lat, lon, place, sample, forecast };
   el.cardName.textContent = forecast.name;
-  el.cardSub.textContent = place
-    ? [
-        place.state,
-        place.elev_ft ? `${Math.round(place.elev_ft).toLocaleString('en-US')} ft` : '',
-        place.kind === 'pass' ? 'Mountain pass' : '',
-        fmtCoords(lat, lon),
-      ]
-        .filter(Boolean)
-        .join(' · ')
-    : `${sample.gridId === 'conus' ? 'CONUS 2.5km' : sample.gridId} grid · Point forecast`;
+  el.cardSub.textContent = pointCardSubtitle(place, sample, lat, lon, knownElev);
   el.card.classList.toggle('is-left', onRight);
   el.card.hidden = false;
   renderCardCharts();
   render();
   el.card.scrollTop = 0;
   el.card.focus({ preventScroll: true });
+
+  if (knownElev <= 0) {
+    fetchPointElevationFt(lat, lon)
+      .then((elevFt) => {
+        if (!elevFt || elevFt <= 0) return;
+        if (S.selectedPoint?.lat !== lat || S.selectedPoint?.lon !== lon) return;
+        const fc = S.selectedPoint.forecast;
+        if (!fc) return;
+        fc.base_ft = elevFt;
+        fc.mid_ft = elevFt;
+        fc.summit_ft = elevFt;
+        for (const band of BANDS) {
+          if (fc.elevations?.[band]) fc.elevations[band].elevation_ft = elevFt;
+        }
+        el.cardSub.textContent = pointCardSubtitle(place, sample, lat, lon, elevFt);
+        renderCardCharts();
+      })
+      .catch(() => {});
+  }
 }
 
 async function openResort(slug) {

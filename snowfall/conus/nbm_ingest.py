@@ -304,6 +304,26 @@ def select_nbm_messages(
                 )
             )
 
+        elif var == "SNOWLR" and "surface" in level_l:
+            if start is not None:
+                continue
+            if (
+                "% level" in extra_l
+                or "std dev" in extra_l
+                or "prob " in extra_l
+                or "ens " in extra_l
+            ):
+                continue
+            _put(
+                SelectedMessage(
+                    record=rec,
+                    field_name="slr",
+                    lead_hour=lead,
+                    unit_scale=1.0,
+                    is_deterministic=True,
+                )
+            )
+
         elif var == "SNOWLVL" and "0 m above mean sea level" in level_l:
             if start is not None:
                 continue
@@ -561,12 +581,21 @@ def fetch_nbm_conus_cycle(
                 idx_jobs.append((sub_lh, grib_url, msg))
 
     t_count = len(leads)
-    field_names = ("snow_p50", "snow_p90", "snow_p10", "qpf", "snow_level", "temp_c", "gust_mph")
+    field_names = (
+        "snow_p50",
+        "snow_p90",
+        "snow_p10",
+        "qpf",
+        "snow_level",
+        "slr",
+        "temp_c",
+        "gust_mph",
+    )
     buffers: dict[str, dict[str, np.ndarray]] = {
         spec.grid_id: {
             fn: (
                 np.full((t_count, spec.height, spec.width), np.nan, dtype=np.float32)
-                if fn == "snow_level"
+                if fn in {"snow_level", "slr"}
                 else np.zeros((t_count, spec.height, spec.width), dtype=np.float32)
             )
             for fn in field_names
@@ -607,7 +636,7 @@ def fetch_nbm_conus_cycle(
                 arr = arr * np.float32(msg.unit_scale) + np.float32(msg.unit_offset)
 
             downloaded_fields_by_sub_lead[sub_lh].add(msg.field_name)
-            fill_val = np.nan if msg.field_name == "snow_level" else 0.0
+            fill_val = np.nan if msg.field_name in {"snow_level", "slr"} else 0.0
             is_step = msg.field_name in step_fields
             for spec in specs:
                 projected = luts[spec.grid_id].apply(arr, fill=fill_val)
@@ -687,7 +716,12 @@ def fetch_nbm_conus_cycle(
         )
         gust = np.maximum(buf["gust_mph"], np.float32(0.0))
         temp_c = buf["temp_c"]
-        slr = derive_slr(snow_p50, qpf)
+        fallback_slr = derive_slr(snow_p50, qpf)
+        slr = np.where(
+            np.isfinite(buf["slr"]),
+            np.clip(buf["slr"], np.float32(0.0), np.float32(30.0)),
+            fallback_slr,
+        ).astype(np.float32)
         ptype = derive_ptype(snow_p50, qpf, temp_c=temp_c, snow_level_ft=snow_lvl)
 
         grids[spec.grid_id] = ConusGridData(

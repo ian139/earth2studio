@@ -1568,7 +1568,7 @@ export function createConusMap({
       },
       water?.id
     );
-    map.addLayer(weatherLayer, water?.id ?? lines?.id);
+    map.addLayer(weatherLayer, lines?.id);
   }
 
   function flyToPreset(presetId, animate = true) {

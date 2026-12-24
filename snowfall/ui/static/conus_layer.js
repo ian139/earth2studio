@@ -369,8 +369,7 @@ void main() {
     }
   } else if (u_mode == 3) {
     float slr = phase.g;
-    float ptype = phaseNearest.b;
-    if (slr < 0.5 || ptype < 0.78) {
+    if (slr < 0.5) {
       color = vec4(0.0);
     } else {
       float feather = max(fwidth(slr) * 0.75, 0.05);
@@ -478,8 +477,7 @@ void main() {
     }
   } else if (u_mode == 3) {
     float slr = phase.g;
-    float ptype = phaseNearest.b;
-    if (slr < 0.5 || ptype < 0.78) {
+    if (slr < 0.5) {
       color = vec4(0.0);
     } else {
       float feather = max(fwidth(slr) * 0.75, 0.05);

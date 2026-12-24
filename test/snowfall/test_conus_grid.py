@@ -209,11 +209,13 @@ def test_parse_idx_and_select_nbm_messages() -> None:
             "7:10240:d=2026122400:ASNOW:surface:0-6 hour acc fcst:90% level",
             "8:12288:d=2026122400:ASNOW:surface:0-6 hour acc fcst:ens std dev",
             "9:14336:d=2026122400:SNOWLVL:0 m above mean sea level:6 hour fcst:",
-            "10:16384:d=2026122400:ASNOW:surface:6-12 hour acc fcst:50% level",
+            "10:15360:d=2026122400:SNOWLR:surface:6 hour fcst:50% level",
+            "11:16000:d=2026122400:SNOWLR:surface:6 hour fcst:",
+            "12:16384:d=2026122400:ASNOW:surface:6-12 hour acc fcst:50% level",
         ]
     )
     records = parse_idx(sample_idx)
-    assert len(records) == 10
+    assert len(records) == 12
     assert (records[0].start_byte, records[0].end_byte) == (0, 1023)
     assert (records[3].start_byte, records[3].end_byte) == (4096, 6143)
     assert (records[-1].start_byte, records[-1].end_byte) == (16384, None)
@@ -228,9 +230,12 @@ def test_parse_idx_and_select_nbm_messages() -> None:
         "snow_p10",
         "snow_p90",
         "snow_level",
+        "slr",
     }
     # 50% level preferred over deterministic for ASNOW median when both exist.
     assert by_name["snow_p50"].record.msg_num == 6
+    assert by_name["slr"].record.msg_num == 11
+    assert np.isclose(by_name["slr"].unit_scale, 1.0)
     assert np.isclose(by_name["snow_p50"].unit_scale, METERS_TO_INCHES)
     assert np.isclose(by_name["snow_p10"].unit_scale, METERS_TO_INCHES)
     assert np.isclose(by_name["snow_p90"].unit_scale, METERS_TO_INCHES)
@@ -243,7 +248,7 @@ def test_parse_idx_and_select_nbm_messages() -> None:
     sel_12 = select_nbm_messages(records, lead_hours=(12,))
     assert len(sel_12) == 1
     assert sel_12[0].field_name == "snow_p50"
-    assert sel_12[0].record.msg_num == 10
+    assert sel_12[0].record.msg_num == 12
 
 
 def test_select_nbm_messages_rejects_1h_and_dt1_windows() -> None:
