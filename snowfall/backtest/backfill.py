@@ -722,11 +722,17 @@ def _fetch_ifs_cycle(
     return rows
 
 
-def fetch_static_elevations(stations_df: pd.DataFrame, *, force: bool = False) -> pd.DataFrame:
-    """Fetch model surface elevation (HGT:surface) once per source at pilot stations."""
-    FORECASTS_DIR.mkdir(parents=True, exist_ok=True)
-    if STATIC_ELEV_PARQUET.exists() and not force:
-        return pd.read_parquet(STATIC_ELEV_PARQUET)
+def fetch_static_elevations(
+    stations_df: pd.DataFrame,
+    *,
+    force: bool = False,
+    out_path: Path | None = None,
+) -> pd.DataFrame:
+    """Fetch model surface elevation (HGT:surface) once per source at target stations."""
+    target = out_path if out_path is not None else STATIC_ELEV_PARQUET
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if target.exists() and not force:
+        return pd.read_parquet(target)
 
     lats = stations_df["lat"].to_numpy(dtype=np.float64)
     lons = stations_df["lon"].to_numpy(dtype=np.float64)
@@ -766,7 +772,7 @@ def fetch_static_elevations(stations_df: pd.DataFrame, *, force: bool = False) -
 
     # NBM: check HGT or fallback to HRRR 2.5/3km DEM (note NBM core omits HGT:sfc; record explicitly)
     out["nbm_elev_ft"] = out.get("hrrr_elev_ft", np.nan)
-    out.to_parquet(STATIC_ELEV_PARQUET, index=False)
+    out.to_parquet(target, index=False)
     return out
 
 
@@ -776,11 +782,13 @@ def _run_source_backfill(
     stations_df: pd.DataFrame,
     fetch_fn: Callable[[str, pd.DataFrame, _GridSampler], list[dict[str, object]]],
     *,
+    out_dir: Path | None = None,
     max_workers: int = 8,
     save_every: int = 12,
 ) -> pd.DataFrame:
-    out_path = FORECASTS_DIR / f"{source_name}.parquet"
-    FORECASTS_DIR.mkdir(parents=True, exist_ok=True)
+    target_dir = out_dir if out_dir is not None else FORECASTS_DIR
+    out_path = target_dir / f"{source_name}.parquet"
+    target_dir.mkdir(parents=True, exist_ok=True)
     if out_path.exists():
         existing = pd.read_parquet(out_path)
         done_dates = set(
@@ -840,6 +848,38 @@ def _run_source_backfill(
     return existing
 
 
+def run_backfill_custom(
+    stations_df: pd.DataFrame,
+    out_dir: Path,
+    *,
+    sources: Sequence[str] = ("nbm", "hrrr", "gfs", "ifs"),
+    stride_days: int = 6,
+    max_workers: int = 4,
+    limit_cycles: int | None = None,
+) -> dict[str, int]:
+    """Run resumable historical backfill for any station table into out_dir."""
+    init_dates = build_init_dates(stride_days=stride_days)
+    if limit_cycles is not None:
+        init_dates = init_dates[:limit_cycles]
+
+    fetch_static_elevations(stations_df, out_path=out_dir / "grid_elevations.parquet")
+
+    dispatch = {
+        "nbm": (_fetch_nbm_cycle, min(max_workers, 4)),
+        "hrrr": (_fetch_hrrr_cycle, max_workers),
+        "gfs": (_fetch_gfs_cycle, min(max_workers, 4)),
+        "ifs": (_fetch_ifs_cycle, min(max_workers, 4)),
+    }
+    counts: dict[str, int] = {}
+    for src in sources:
+        if src not in dispatch:
+            raise ValueError(f"Unknown backfill source: {src}")
+        fn, mw = dispatch[src]
+        df = _run_source_backfill(src, init_dates, stations_df, fn, out_dir=out_dir, max_workers=mw)
+        counts[src] = int(len(df))
+    return counts
+
+
 def run_backfill(
     sources: Sequence[str] = ("nbm", "hrrr", "gfs", "ifs"),
     *,
@@ -849,23 +889,11 @@ def run_backfill(
 ) -> dict[str, int]:
     """Run resumable historical backfill for all requested baseline sources."""
     stations_df, _ = load_truth()
-    init_dates = build_init_dates(stride_days=stride_days)
-    if limit_cycles is not None:
-        init_dates = init_dates[:limit_cycles]
-
-    fetch_static_elevations(stations_df)
-
-    dispatch = {
-        "nbm": (_fetch_nbm_cycle, min(max_workers, 6)),
-        "hrrr": (_fetch_hrrr_cycle, max_workers),
-        "gfs": (_fetch_gfs_cycle, max_workers),
-        "ifs": (_fetch_ifs_cycle, min(max_workers, 6)),
-    }
-    counts: dict[str, int] = {}
-    for src in sources:
-        if src not in dispatch:
-            raise ValueError(f"Unknown backfill source: {src}")
-        fn, mw = dispatch[src]
-        df = _run_source_backfill(src, init_dates, stations_df, fn, max_workers=mw)
-        counts[src] = int(len(df))
-    return counts
+    return run_backfill_custom(
+        stations_df,
+        FORECASTS_DIR,
+        sources=sources,
+        stride_days=stride_days,
+        max_workers=max_workers,
+        limit_cycles=limit_cycles,
+    )
