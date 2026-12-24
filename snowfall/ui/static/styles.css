@@ -175,14 +175,39 @@ button:disabled {
 .header-nav {
   display: flex;
   align-items: center;
+  flex-wrap: nowrap;
   margin-top: 13px;
+  max-width: calc(100vw - 2 * var(--edge) - 28px);
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.header-nav::-webkit-scrollbar {
+  display: none;
+}
+
+#conus-camera-switch button {
+  padding: 6px 11px;
+  font-size: 12.5px;
 }
 
 .rule {
+  flex: none;
   width: 1px;
   height: 18px;
   margin: 0 10px;
   background: var(--line);
+}
+
+.pt-conus i {
+  width: 9px;
+  height: 9px;
+  top: 3.5px;
+  left: 3.5px;
+}
+
+.pt-conus[data-place='dot'] .pt-label {
+  pointer-events: none;
 }
 
 /* -------------------------------- Utility -------------------------------- */

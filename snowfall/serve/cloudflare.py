@@ -31,7 +31,91 @@ _VENDOR_TIMEOUT_S = 30
 # long-lived cache policy for /vendor/* has to be declared here as well.
 _CF_HEADERS = """/vendor/*
   Cache-Control: public, max-age=31536000, immutable
+
+/cycles/*
+  Cache-Control: public, max-age=86400, immutable
+
+/api/latest.json
+  Cache-Control: public, max-age=60, stale-while-revalidate=300
 """
+
+
+def _resolve_conus_cycle(conus_dir: Path) -> tuple[dict[str, Any], str, Path] | None:
+    if not conus_dir.is_dir():
+        return None
+    latest_path = conus_dir / "latest.json"
+    if not latest_path.is_file():
+        return None
+    try:
+        latest = json.loads(latest_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(latest, dict):
+        return None
+    rel = latest.get("path")
+    if (not isinstance(rel, str) or not rel) and isinstance(latest.get("cycle_id"), str):
+        rel = f"cycles/{latest['cycle_id']}"
+    if not isinstance(rel, str) or not rel or "\x00" in rel or "\\" in rel:
+        return None
+    parts = [p for p in rel.split("/") if p not in ("", ".")]
+    if not parts or any(p == ".." for p in parts):
+        return None
+    conus_root = conus_dir.resolve()
+    cycle_dir = (conus_root / Path(*parts)).resolve()
+    try:
+        cycle_dir.relative_to(conus_root)
+    except ValueError:
+        return None
+    if not cycle_dir.is_dir():
+        return None
+    return latest, "/".join(parts), cycle_dir
+
+
+def _copy_conus_artifacts(conus_dir: Path, out_dir: Path) -> tuple[dict[str, int], str | None]:
+    resolved = _resolve_conus_cycle(conus_dir)
+    if resolved is None:
+        return {}, None
+    latest, cycle_rel, cycle_dir = resolved
+    copied: dict[str, int] = {}
+
+    copied["api/latest.json"] = _write_json_strict(out_dir / "api" / "latest.json", latest)
+    copied["latest.json"] = _write_json_strict(out_dir / "latest.json", latest)
+
+    # Copy manifest.json, summary.json, and all grid *.bin.gz / resort *.json artifacts
+    # under the immutable cycle path.
+    for name in ("manifest.json", "summary.json"):
+        src = cycle_dir / name
+        if src.is_file():
+            dst = out_dir / cycle_rel / name
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dst)
+            copied[f"{cycle_rel}/{name}"] = dst.stat().st_size
+            alias = out_dir / "api" / "conus" / name
+            alias.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, alias)
+            copied[f"api/conus/{name}"] = alias.stat().st_size
+
+    for src in sorted(cycle_dir.rglob("*.bin.gz")):
+        if not src.is_file():
+            continue
+        rel = src.relative_to(cycle_dir).as_posix()
+        dst = out_dir / cycle_rel / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src, dst)
+        copied[f"{cycle_rel}/{rel}"] = dst.stat().st_size
+
+    resorts_src = cycle_dir / "resorts"
+    if resorts_src.is_dir():
+        for src in sorted(resorts_src.glob("*.json")):
+            if not src.is_file():
+                continue
+            rel = src.relative_to(cycle_dir).as_posix()
+            dst = out_dir / cycle_rel / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dst)
+            copied[f"{cycle_rel}/{rel}"] = dst.stat().st_size
+
+    return copied, str(latest.get("cycle_id") or "")
 
 
 def _write_json_strict(path: Path, payload: Any) -> int:
@@ -74,6 +158,7 @@ def build_cloudflare_site(
     payloads_dir: Path,
     *,
     store_dir: Path | None = None,
+    conus_dir: Path | None = None,
     out_dir: Path = DEFAULT_CF_DIST_DIR,
     static_dir: Path = DEFAULT_STATIC_DIR,
     allow_dem_fetch: bool = True,
@@ -137,6 +222,17 @@ def build_cloudflare_site(
             out_dir / "api" / "dem" / f"{region}.json", dem
         )
 
+    # 5. Optionally export CONUS latest.json + active cycle artifacts
+    resolved_conus = (
+        Path(conus_dir)
+        if conus_dir is not None
+        else (Path(store_dir) / "conus" if store_dir is not None else None)
+    )
+    conus_cycle_id: str | None = None
+    if resolved_conus is not None:
+        conus_files, conus_cycle_id = _copy_conus_artifacts(resolved_conus, out_dir)
+        files.update(conus_files)
+
     oversized = [name for name, size in files.items() if size > MAX_CF_ASSET_BYTES]
     if oversized:
         raise ValueError(f"Cloudflare asset limit (25 MiB) exceeded by: {oversized}")
@@ -148,6 +244,7 @@ def build_cloudflare_site(
         "resorts": health["resorts"],
         "stations": health["stations"],
         "dem_sources": dem_sources,
+        "conus_cycle_id": conus_cycle_id,
         "files": files,
     }
 
@@ -156,6 +253,7 @@ def deploy_cloudflare_site(
     payloads_dir: Path,
     *,
     store_dir: Path | None = None,
+    conus_dir: Path | None = None,
     out_dir: Path = DEFAULT_CF_DIST_DIR,
     config_path: Path = CLOUDFLARE_CONFIG_PATH,
     dry_run: bool = False,
@@ -165,6 +263,7 @@ def deploy_cloudflare_site(
     summary = build_cloudflare_site(
         payloads_dir=payloads_dir,
         store_dir=store_dir,
+        conus_dir=conus_dir,
         out_dir=out_dir,
         allow_dem_fetch=allow_dem_fetch,
     )

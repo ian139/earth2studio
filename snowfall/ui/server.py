@@ -16,9 +16,11 @@ for optional Parquet enrichment).
 
 from __future__ import annotations
 
+import gzip
 import json
 import math
 import mimetypes
+import re
 import threading
 import webbrowser
 from http import HTTPStatus
@@ -57,6 +59,8 @@ _ABLATION_PARQUET_NAMES = (
     "ablation_decision.parquet",
     "ablation_summary.parquet",
 )
+_CONUS_SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+_CONUS_ID_RE = re.compile(r"^[A-Za-z0-9_]+$")
 
 
 def _clean_float(value: Any) -> float | None:
@@ -460,6 +464,7 @@ class _UIServer(ThreadingHTTPServer):
         payloads_dir: Path,
         store_dir: Path | None,
         static_dir: Path,
+        conus_dir: Path | None = None,
     ) -> None:
         super().__init__(server_address, _UIRequestHandler)
         self.payloads_dir = Path(payloads_dir)
@@ -467,6 +472,12 @@ class _UIServer(ThreadingHTTPServer):
         self.vendor_dir = (
             (self.store_dir / "vendor").resolve() if self.store_dir is not None else None
         )
+        if conus_dir is not None:
+            self.conus_dir: Path | None = Path(conus_dir).resolve()
+        elif self.store_dir is not None:
+            self.conus_dir = (self.store_dir / "conus").resolve()
+        else:
+            self.conus_dir = (self.payloads_dir.parent / "conus").resolve()
         self.static_dir = Path(static_dir).resolve()
         self.bundle_lock = threading.Lock()
 
@@ -487,12 +498,16 @@ class _UIRequestHandler(BaseHTTPRequestHandler):
         *,
         head_only: bool = False,
         cache_control: str = "no-store",
+        extra_headers: dict[str, str] | None = None,
     ) -> None:
         self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", cache_control)
         self.send_header("X-Content-Type-Options", "nosniff")
+        if extra_headers:
+            for key, value in extra_headers.items():
+                self.send_header(key, value)
         self.end_headers()
         if not head_only:
             self.wfile.write(body)
@@ -517,6 +532,213 @@ class _UIRequestHandler(BaseHTTPRequestHandler):
     def _route_path(self) -> str:
         raw = urlsplit(self.path).path
         return unquote(raw)
+
+    def _accepts_gzip(self) -> bool:
+        header = self.headers.get("Accept-Encoding", "")
+        for part in header.split(","):
+            tokens = part.strip().lower().split(";")
+            if tokens[0].strip() != "gzip":
+                continue
+            for param in tokens[1:]:
+                param = param.strip()
+                if param.startswith("q="):
+                    try:
+                        return float(param[2:]) > 0.0
+                    except ValueError:
+                        return False
+            return True
+        return False
+
+    def _resolve_conus_cycle_dir(self) -> Path | None:
+        conus_dir = self.server.conus_dir
+        if conus_dir is None or not conus_dir.is_dir():
+            return None
+        latest = _read_json(conus_dir / "latest.json")
+        if not isinstance(latest, dict):
+            return None
+        rel = latest.get("path")
+        if (not isinstance(rel, str) or not rel) and isinstance(latest.get("cycle_id"), str):
+            rel = f"cycles/{latest['cycle_id']}"
+        if not isinstance(rel, str) or not rel:
+            return None
+        status, cycle_dir = self._resolve_under(conus_dir, rel)
+        if status != HTTPStatus.OK or cycle_dir is None or not cycle_dir.is_dir():
+            return None
+        return cycle_dir
+
+    def _serve_conus_json(
+        self,
+        cycle_dir: Path,
+        rel_path: str,
+        *,
+        head_only: bool,
+        cache_control: str = "public, max-age=60, stale-while-revalidate=300",
+    ) -> None:
+        status, target = self._resolve_under(cycle_dir, rel_path)
+        if status != HTTPStatus.OK or target is None:
+            self._send_json(
+                HTTPStatus.BAD_REQUEST,
+                {"error": "invalid_path"},
+                head_only=head_only,
+            )
+            return
+        if not target.is_file():
+            self._send_json(
+                HTTPStatus.NOT_FOUND,
+                {"error": "not_found", "path": rel_path},
+                head_only=head_only,
+            )
+            return
+        try:
+            body = target.read_bytes()
+        except OSError:
+            self._send_json(
+                HTTPStatus.NOT_FOUND,
+                {"error": "not_found", "path": rel_path},
+                head_only=head_only,
+            )
+            return
+        self._send_bytes(
+            HTTPStatus.OK,
+            body,
+            "application/json; charset=utf-8",
+            head_only=head_only,
+            cache_control=cache_control,
+        )
+
+    def _handle_conus_api(self, route: str, *, head_only: bool) -> bool:
+        if not route.startswith("/api/conus/"):
+            return False
+        sub = route.removeprefix("/api/conus/")
+
+        if sub in ("manifest", "summary"):
+            cycle_dir = self._resolve_conus_cycle_dir()
+            if cycle_dir is None:
+                self._send_json(
+                    HTTPStatus.NOT_FOUND,
+                    {"error": "conus_unavailable"},
+                    head_only=head_only,
+                )
+                return True
+            self._serve_conus_json(cycle_dir, f"{sub}.json", head_only=head_only)
+            return True
+
+        if sub.startswith("resort/"):
+            slug = sub.removeprefix("resort/")
+            if (
+                "/" in slug
+                or "\\" in slug
+                or "\x00" in slug
+                or ".." in slug
+                or not _CONUS_SLUG_RE.match(slug)
+            ):
+                self._send_json(
+                    HTTPStatus.BAD_REQUEST,
+                    {"error": "invalid_resort_slug"},
+                    head_only=head_only,
+                )
+                return True
+            cycle_dir = self._resolve_conus_cycle_dir()
+            if cycle_dir is None:
+                self._send_json(
+                    HTTPStatus.NOT_FOUND,
+                    {"error": "conus_unavailable"},
+                    head_only=head_only,
+                )
+                return True
+            self._serve_conus_json(cycle_dir, f"resorts/{slug}.json", head_only=head_only)
+            return True
+
+        if sub.startswith("grid/"):
+            tail = sub.removeprefix("grid/")
+            parts = tail.split("/")
+            if len(parts) != 2 or not parts[1].endswith(".bin"):
+                self._send_json(
+                    HTTPStatus.BAD_REQUEST,
+                    {"error": "invalid_grid_path"},
+                    head_only=head_only,
+                )
+                return True
+            grid_id, layer_bin = parts
+            layer = layer_bin.removesuffix(".bin")
+            if not _CONUS_ID_RE.match(grid_id) or not _CONUS_ID_RE.match(layer):
+                self._send_json(
+                    HTTPStatus.BAD_REQUEST,
+                    {"error": "invalid_grid_path"},
+                    head_only=head_only,
+                )
+                return True
+            cycle_dir = self._resolve_conus_cycle_dir()
+            if cycle_dir is None:
+                self._send_json(
+                    HTTPStatus.NOT_FOUND,
+                    {"error": "conus_unavailable"},
+                    head_only=head_only,
+                )
+                return True
+            status, target = self._resolve_under(cycle_dir, f"{grid_id}/{layer}.bin.gz")
+            if status != HTTPStatus.OK or target is None:
+                self._send_json(
+                    HTTPStatus.BAD_REQUEST,
+                    {"error": "invalid_grid_path"},
+                    head_only=head_only,
+                )
+                return True
+            if not target.is_file():
+                self._send_json(
+                    HTTPStatus.NOT_FOUND,
+                    {"error": "not_found", "path": route},
+                    head_only=head_only,
+                )
+                return True
+            try:
+                gz_bytes = target.read_bytes()
+            except OSError:
+                self._send_json(
+                    HTTPStatus.NOT_FOUND,
+                    {"error": "not_found", "path": route},
+                    head_only=head_only,
+                )
+                return True
+            cache_control = "public, max-age=86400, immutable"
+            if self._accepts_gzip():
+                self._send_bytes(
+                    HTTPStatus.OK,
+                    gz_bytes,
+                    "application/octet-stream",
+                    head_only=head_only,
+                    cache_control=cache_control,
+                    extra_headers={
+                        "Content-Encoding": "gzip",
+                        "Vary": "Accept-Encoding",
+                    },
+                )
+            else:
+                try:
+                    raw_bytes = gzip.decompress(gz_bytes)
+                except OSError:
+                    self._send_json(
+                        HTTPStatus.INTERNAL_SERVER_ERROR,
+                        {"error": "corrupt_grid_blob"},
+                        head_only=head_only,
+                    )
+                    return True
+                self._send_bytes(
+                    HTTPStatus.OK,
+                    raw_bytes,
+                    "application/octet-stream",
+                    head_only=head_only,
+                    cache_control=cache_control,
+                    extra_headers={"Vary": "Accept-Encoding"},
+                )
+            return True
+
+        self._send_json(
+            HTTPStatus.NOT_FOUND,
+            {"error": "not_found", "path": route},
+            head_only=head_only,
+        )
+        return True
 
     def _handle_api(self, route: str, *, head_only: bool) -> bool:
         if route == "/api/health":
@@ -552,6 +774,8 @@ class _UIRequestHandler(BaseHTTPRequestHandler):
                 head_only=head_only,
                 cache_control="public, max-age=3600",
             )
+            return True
+        if self._handle_conus_api(route, head_only=head_only):
             return True
         if route.startswith("/api/"):
             self._send_json(
@@ -635,6 +859,7 @@ def create_ui_server(
     host: str = "127.0.0.1",
     port: int = 8765,
     static_dir: Path | None = None,
+    conus_dir: Path | None = None,
 ) -> ThreadingHTTPServer:
     """Create (but do not start) the threaded UI HTTP server."""
     resolved_static = (
@@ -647,6 +872,7 @@ def create_ui_server(
         payloads_dir=Path(payloads_dir),
         store_dir=store_dir,
         static_dir=resolved_static,
+        conus_dir=conus_dir,
     )
 
 
@@ -657,6 +883,7 @@ def serve_ui(
     port: int = 8765,
     static_dir: Path | None = None,
     open_browser: bool = False,
+    conus_dir: Path | None = None,
 ) -> None:
     """Start the UI server and block until interrupted."""
     server = create_ui_server(
@@ -665,6 +892,7 @@ def serve_ui(
         host=host,
         port=port,
         static_dir=static_dir,
+        conus_dir=conus_dir,
     )
     bound_host, bound_port = server.server_address[:2]
     display_host = "127.0.0.1" if bound_host in ("0.0.0.0", "") else bound_host  # noqa: S104

@@ -32,6 +32,7 @@ import {
   stepIndexAt,
   toNum,
 } from './charts.js';
+import { ConusTextureArrayLayer } from './conus_layer.js';
 
 const maplibregl = window.maplibregl;
 
@@ -1079,6 +1080,342 @@ export function createMap({ container, resorts, stations, onResortSelect, onBack
 
     focusResort(slug) {
       points.find((q) => q.resort.resort_slug === slug)?.node.focus({ preventScroll: true });
+    },
+  };
+}
+
+/* -------------------------------------------------------------------------- */
+/* Full-USA CONUS map controller                                              */
+/* -------------------------------------------------------------------------- */
+
+export const CONUS_CAMERAS = {
+  usa: { label: 'USA', center: [-98.5, 39.2], zoom: 4.1, bounds: [[24.5, -125.0], [49.5, -67.0]] },
+  pnw: { label: 'PNW', center: [-121.6, 46.2], zoom: 6.9, bounds: [[42.0, -124.2], [49.2, -116.5]] },
+  sierra: { label: 'Sierra', center: [-119.9, 38.6], zoom: 7.4, bounds: [[36.0, -121.8], [40.8, -118.0]] },
+  wasatch: { label: 'Wasatch', center: [-111.5, 41.2], zoom: 7.2, bounds: [[39.8, -112.6], [44.6, -109.6]] },
+  rockies: { label: 'Rockies', center: [-106.4, 39.5], zoom: 7.0, bounds: [[37.2, -109.0], [41.2, -104.8]] },
+  northeast: { label: 'Northeast', center: [-72.2, 43.8], zoom: 6.8, bounds: [[41.2, -76.5], [46.5, -68.5]] },
+};
+
+function summarySnowValue(resort, leadHours, stat = 'p50') {
+  const totals = resort.totals ?? resort;
+  const pick = (win, flat) => {
+    const obj = totals?.[win];
+    if (obj && typeof obj === 'object') {
+      return toNum(obj[stat] ?? obj[`${stat}_in`] ?? obj.p50 ?? obj.p50_in);
+    }
+    return toNum(flat);
+  };
+  if (leadHours <= 24) return pick('24h', totals.snow_24h_in ?? totals.p50_24h_in ?? resort.snow_24h_in);
+  if (leadHours <= 72) return pick('72h', totals.snow_72h_in ?? totals.p50_72h_in ?? resort.snow_72h_in);
+  if (leadHours <= 168) return pick('7d', totals.snow_7d_in ?? totals.p50_7d_in ?? resort.snow_7d_in);
+  return pick('15d', totals.snow_15d_in ?? totals.p50_15d_in ?? totals.snow_7d_in ?? resort.snow_15d_in);
+}
+
+function resortPriority(r) {
+  const vert = (toNum(r.summit_ft) ?? 0) - (toNum(r.base_ft) ?? 0);
+  const snow = summarySnowValue(r, 72) ?? 0;
+  return (r.tier === 1 || r.featured ? 5000 : 0) + vert * 1.2 + snow * 120;
+}
+
+/**
+ * Full-USA map backed by a WebGL2 TEXTURE_2D_ARRAY layer and decluttered
+ * nationwide resort markers from `/api/conus/summary`.
+ */
+export function createConusMap({
+  container,
+  manifest,
+  resorts,
+  onResortSelect,
+  onBackgroundClick,
+  onCorridorStatus,
+}) {
+  if (!maplibregl) return null;
+
+  let map;
+  try {
+    map = new maplibregl.Map({
+      container,
+      style: BASEMAP_STYLE,
+      center: CONUS_CAMERAS.usa.center,
+      zoom: CONUS_CAMERAS.usa.zoom,
+      minZoom: 3,
+      maxZoom: 14.5,
+      dragRotate: false,
+      pitchWithRotate: false,
+      touchPitch: false,
+      attributionControl: false,
+    });
+  } catch (error) {
+    console.error(error);
+    return null;
+  }
+  map.touchZoomRotate.disableRotation();
+  map.keyboard.disableRotation();
+  map.addControl(
+    new maplibregl.AttributionControl({
+      compact: false,
+      customAttribution: 'NBM 2.5km · WebGL2 Texture Array',
+    })
+  );
+
+  const weatherLayer = new ConusTextureArrayLayer({
+    id: 'conus-weather-layer',
+    manifest,
+    onCorridorStatus,
+  });
+
+  // Sort once by priority so decluttering always favors major mountains.
+  const rankedResorts = (resorts ?? []).slice().sort((a, b) => resortPriority(b) - resortPriority(a));
+  const markerMap = new Map();
+  let view = {
+    mode: 'snowfall',
+    percentile: 'p50',
+    accum: 'total',
+    frame: 0,
+    lead: 72,
+    selectedSlug: null,
+  };
+
+  function getOrCreateEntry(resort) {
+    const slug = resort.resort_slug ?? resort.slug;
+    let entry = markerMap.get(slug);
+    if (entry) return entry;
+    const name = shortName(resort.name ?? slug);
+    const node = document.createElement('button');
+    node.type = 'button';
+    node.className = 'pt pt-conus';
+    node.innerHTML = `<i></i><span class="pt-label"><b></b><em>${escapeHtml(name)}</em></span>`;
+    node.addEventListener('click', () => onResortSelect(slug));
+    const marker = new maplibregl.Marker({ element: node, anchor: 'center' }).setLngLat([
+      resort.lon,
+      resort.lat,
+    ]);
+    entry = {
+      resort,
+      slug,
+      node,
+      marker,
+      value: node.querySelector('b'),
+      nameW: name.length * LABEL_CHAR_W,
+      mounted: false,
+      lastText: null,
+      lastPlace: null,
+    };
+    markerMap.set(slug, entry);
+    return entry;
+  }
+
+  function updateMarkerValues() {
+    for (const entry of markerMap.values()) {
+      if (!entry.mounted) continue;
+      const snow = summarySnowValue(entry.resort, view.lead);
+      const text = snow === null ? '—' : fmtSnow(snow);
+      if (entry.lastText !== text) {
+        entry.value.textContent = text;
+        entry.node.setAttribute('aria-label', `${entry.resort.name ?? entry.slug}: ${text}`);
+        entry.lastText = text;
+      }
+      entry.node.classList.toggle('is-selected', entry.slug === view.selectedSlug);
+    }
+  }
+
+  function layoutMarkers() {
+    if (!map) return;
+    const zoom = map.getZoom();
+    const bounds = map.getBounds();
+    const padLon = (bounds.getEast() - bounds.getWest()) * 0.1;
+    const padLat = (bounds.getNorth() - bounds.getSouth()) * 0.1;
+    const w = bounds.getWest() - padLon;
+    const e = bounds.getEast() + padLon;
+    const s = bounds.getSouth() - padLat;
+    const n = bounds.getNorth() + padLat;
+
+    // Spatial grid decluttering tuned by zoom level.
+    const minSpacingPx = zoom < 4.8 ? 84 : zoom < 6.2 ? 62 : zoom < 7.6 ? 44 : zoom < 9.0 ? 28 : 0;
+    const maxVisible = zoom < 4.8 ? 28 : zoom < 6.2 ? 60 : zoom < 7.6 ? 130 : 400;
+
+    const accepted = [];
+    const nextMounted = new Set();
+
+    // Always keep the selected resort mounted if it exists.
+    if (view.selectedSlug) {
+      const sel = rankedResorts.find((r) => (r.resort_slug ?? r.slug) === view.selectedSlug);
+      if (sel) {
+        const pt = map.project([sel.lon, sel.lat]);
+        accepted.push(pt);
+        nextMounted.add(sel.resort_slug ?? sel.slug);
+      }
+    }
+
+    for (const r of rankedResorts) {
+      if (nextMounted.size >= maxVisible) break;
+      const slug = r.resort_slug ?? r.slug;
+      if (nextMounted.has(slug)) continue;
+      if (r.lon < w || r.lon > e || r.lat < s || r.lat > n) continue;
+      const pt = map.project([r.lon, r.lat]);
+      if (minSpacingPx > 0) {
+        let tooClose = false;
+        for (const a of accepted) {
+          const dx = pt.x - a.x;
+          const dy = pt.y - a.y;
+          if (dx * dx + dy * dy < minSpacingPx * minSpacingPx) {
+            tooClose = true;
+            break;
+          }
+        }
+        if (tooClose) continue;
+      }
+      accepted.push(pt);
+      nextMounted.add(slug);
+    }
+
+    // Unmount markers no longer visible.
+    for (const [slug, entry] of markerMap.entries()) {
+      if (!nextMounted.has(slug) && entry.mounted) {
+        entry.marker.remove();
+        entry.mounted = false;
+      }
+    }
+
+    // Mount newly visible markers and assign collision-free label placements.
+    const taken = [];
+    const entries = [];
+    for (const slug of nextMounted) {
+      const resort = rankedResorts.find((r) => (r.resort_slug ?? r.slug) === slug);
+      if (!resort) continue;
+      const entry = getOrCreateEntry(resort);
+      if (!entry.mounted) {
+        entry.marker.addTo(map);
+        entry.mounted = true;
+      }
+      entries.push(entry);
+    }
+
+    entries.sort((a, b) => (b.slug === view.selectedSlug) - (a.slug === view.selectedSlug));
+    const at = new Map(entries.map((p) => [p, map.project([p.resort.lon, p.resort.lat])]));
+    const dotBox = (p) => [at.get(p).x - 6, at.get(p).y - 6, at.get(p).x + 6, at.get(p).y + 6];
+
+    for (const p of entries) {
+      const { x, y } = at.get(p);
+      const others = entries.filter((q) => q !== p).map(dotBox);
+      const allowedPlacements =
+        zoom < 5.5
+          ? [['value', PLACEMENTS.value]]
+          : Object.entries(PLACEMENTS);
+      const fit = allowedPlacements.find(([, boxes]) =>
+        boxes(p.nameW).every((b) => {
+          const box = [b[0] + x, b[1] + y, b[2] + x, b[3] + y];
+          return !taken.some((t) => overlaps(box, t)) && !others.some((t) => overlaps(box, t));
+        })
+      );
+      const place = fit ? fit[0] : zoom < 5.5 ? 'dot' : 'dot';
+      if (p.lastPlace !== place) {
+        p.node.dataset.place = place;
+        p.lastPlace = place;
+      }
+      if (fit) taken.push(...fit[1](p.nameW).map((b) => [b[0] + x, b[1] + y, b[2] + x, b[3] + y]));
+    }
+
+    updateMarkerValues();
+  }
+
+  function addLayers() {
+    const { layers } = map.getStyle();
+    const water = layers.find((l) => l.id === 'water') ?? layers.find((l) => l.id === 'waterway');
+    const lines = layers.find(
+      (l) => l['source-layer'] === 'transportation' || l['source-layer'] === 'boundary' || l.type === 'symbol'
+    );
+
+    map.addSource('terrain-dem', {
+      type: 'raster-dem',
+      tiles: [TERRAIN_TILES],
+      encoding: 'terrarium',
+      tileSize: 256,
+      maxzoom: 15,
+    });
+    map.addLayer(
+      {
+        id: 'terrain-hillshade',
+        type: 'hillshade',
+        source: 'terrain-dem',
+        paint: {
+          'hillshade-exaggeration': 0.42,
+          'hillshade-shadow-color': '#64748b',
+          'hillshade-highlight-color': '#ffffff',
+          'hillshade-accent-color': '#475569',
+        },
+      },
+      water?.id
+    );
+    map.addLayer(weatherLayer, lines?.id);
+  }
+
+  function flyToPreset(presetId, animate = true) {
+    const preset = CONUS_CAMERAS[presetId] ?? CONUS_CAMERAS.usa;
+    const { clientWidth: width, clientHeight: height } = container;
+    let padding = { left: 56, top: 140, right: 90, bottom: 112 };
+    if (width <= 720) {
+      padding = { left: 24, top: 205, right: 24, bottom: 112 };
+    } else if (width > 1100 && height < 780) {
+      padding = { ...padding, left: 480, top: 80 };
+    }
+    if (preset.bounds) {
+      const [[south, west], [north, east]] = preset.bounds;
+      map.fitBounds(
+        [
+          [west, south],
+          [east, north],
+        ],
+        { padding, duration: animate ? 650 : 0, maxZoom: presetId === 'usa' ? 5.2 : 8.5 }
+      );
+    } else {
+      map.flyTo({ center: preset.center, zoom: preset.zoom, duration: animate ? 650 : 0 });
+    }
+  }
+
+  map.once('style.load', () => {
+    addLayers();
+    layoutMarkers();
+  });
+  map.on('moveend', layoutMarkers);
+  map.on('zoomend', layoutMarkers);
+  map.on('click', (event) => {
+    if (!event.originalEvent.target.closest('.pt, .station')) onBackgroundClick();
+  });
+
+  return {
+    update(next) {
+      const prev = view;
+      view = { ...view, ...next };
+      weatherLayer.setState({
+        mode: view.mode,
+        percentile: view.percentile,
+        accum: view.accum,
+        frame: view.frame,
+      });
+      if (view.selectedSlug !== prev.selectedSlug) {
+        layoutMarkers();
+      } else if (view.lead !== prev.lead) {
+        updateMarkerValues();
+      }
+    },
+
+    setFrame(frame) {
+      view.frame = frame;
+      weatherLayer.setFrame(frame);
+    },
+
+    flyToPreset,
+
+    screenFraction(slug) {
+      const resort = rankedResorts.find((r) => (r.resort_slug ?? r.slug) === slug);
+      if (!resort) return 0.5;
+      return map.project([resort.lon, resort.lat]).x / container.clientWidth;
+    },
+
+    focusResort(slug) {
+      markerMap.get(slug)?.node.focus({ preventScroll: true });
     },
   };
 }

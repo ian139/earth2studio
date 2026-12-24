@@ -16,6 +16,167 @@ const JSON_ROUTES = new Map([
   ["/api/dem/wasatch", { asset: "/api/dem/wasatch.json", cache: "public, max-age=86400, immutable" }],
 ]);
 
+const CONUS_LATEST_CACHE = "public, max-age=60, stale-while-revalidate=300";
+const CONUS_IMMUTABLE_CACHE = "public, max-age=86400, immutable";
+const SLUG_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+const ID_RE = /^[A-Za-z0-9_]+$/;
+
+function jsonError(error, status, extraHeaders = {}) {
+  return new Response(JSON.stringify({ error }), {
+    status,
+    headers: {
+      "content-type": "application/json; charset=utf-8",
+      "cache-control": "no-store",
+      ...extraHeaders,
+    },
+  });
+}
+
+function isSafeRelPath(rel) {
+  if (!rel || typeof rel !== "string" || rel.includes("\0") || rel.includes("\\") || rel.startsWith("/")) {
+    return false;
+  }
+  const parts = rel.split("/");
+  return parts.every((p) => p.length > 0 && p !== "." && p !== "..");
+}
+
+function acceptsGzip(request) {
+  const header = request.headers.get("accept-encoding") || "";
+  for (const part of header.split(",")) {
+    const [encoding, ...params] = part.trim().toLowerCase().split(";");
+    if (encoding.trim() !== "gzip") continue;
+    for (const p of params) {
+      const trimmed = p.trim();
+      if (trimmed.startsWith("q=")) {
+        const q = Number.parseFloat(trimmed.slice(2));
+        return Number.isFinite(q) && q > 0;
+      }
+    }
+    return true;
+  }
+  return false;
+}
+
+async function fetchConusObject(key, request, url, env) {
+  if (env.CONUS_BUCKET) {
+    if (request.method === "HEAD") {
+      const head = await env.CONUS_BUCKET.head(key);
+      return head ? new Response(null, { status: 200 }) : null;
+    }
+    const obj = await env.CONUS_BUCKET.get(key);
+    if (!obj) return null;
+    return new Response(obj.body, { status: 200 });
+  }
+  const assetKey = key === "latest.json" ? "/api/latest.json" : `/${key}`;
+  const assetResp = await env.ASSETS.fetch(new Request(new URL(assetKey, url.origin), { method: request.method }));
+  return assetResp.ok ? assetResp : null;
+}
+
+async function resolveActiveCyclePath(request, url, env) {
+  const resp = await fetchConusObject("latest.json", new Request(url.origin, { method: "GET" }), url, env);
+  if (!resp) return null;
+  let latest;
+  try {
+    latest = await resp.json();
+  } catch {
+    return null;
+  }
+  const cyclePath = latest?.path || (latest?.cycle_id ? `cycles/${latest.cycle_id}` : null);
+  if (!isSafeRelPath(cyclePath)) return null;
+  return cyclePath;
+}
+
+async function serveConusBinary(key, request, url, env) {
+  const resp = await fetchConusObject(key, request, url, env);
+  if (!resp) return jsonError("Artifact unavailable", 404);
+  const headers = new Headers();
+  headers.set("content-type", "application/octet-stream");
+  headers.set("cache-control", CONUS_IMMUTABLE_CACHE);
+  headers.set("vary", "Accept-Encoding");
+  if (request.method === "HEAD" || acceptsGzip(request)) {
+    headers.set("content-encoding", "gzip");
+    return new Response(request.method === "HEAD" ? null : resp.body, { status: 200, headers });
+  }
+  if (typeof DecompressionStream === "function" && resp.body) {
+    const stream = resp.body.pipeThrough(new DecompressionStream("gzip"));
+    return new Response(stream, { status: 200, headers });
+  }
+  headers.set("content-encoding", "gzip");
+  return new Response(resp.body, { status: 200, headers });
+}
+
+async function handleConusRoute(request, url, env) {
+  if (request.method !== "GET" && request.method !== "HEAD") {
+    return jsonError("Method not allowed", 405, { allow: "GET, HEAD" });
+  }
+
+  if (url.pathname === "/api/latest.json") {
+    const resp = await fetchConusObject("latest.json", request, url, env);
+    if (!resp) return jsonError("Artifact unavailable", 404);
+    const headers = new Headers();
+    headers.set("content-type", "application/json; charset=utf-8");
+    headers.set("cache-control", CONUS_LATEST_CACHE);
+    return new Response(request.method === "HEAD" ? null : resp.body, { status: 200, headers });
+  }
+
+  if (url.pathname.startsWith("/cycles/")) {
+    const key = url.pathname.slice(1);
+    if (!isSafeRelPath(key)) return jsonError("Invalid path", 400);
+    if (key.endsWith(".bin.gz") || key.endsWith(".gz")) {
+      return serveConusBinary(key, request, url, env);
+    }
+    const resp = await fetchConusObject(key, request, url, env);
+    if (!resp) return jsonError("Artifact unavailable", 404);
+    const headers = new Headers();
+    headers.set(
+      "content-type",
+      key.endsWith(".json") ? "application/json; charset=utf-8" : "application/octet-stream",
+    );
+    headers.set("cache-control", CONUS_IMMUTABLE_CACHE);
+    return new Response(request.method === "HEAD" ? null : resp.body, { status: 200, headers });
+  }
+
+  if (!url.pathname.startsWith("/api/conus/")) return null;
+  const sub = url.pathname.slice("/api/conus/".length);
+
+  if (sub === "manifest" || sub === "summary") {
+    const cyclePath = await resolveActiveCyclePath(request, url, env);
+    if (!cyclePath) return jsonError("CONUS unavailable", 404);
+    const resp = await fetchConusObject(`${cyclePath}/${sub}.json`, request, url, env);
+    if (!resp) return jsonError("Artifact unavailable", 404);
+    const headers = new Headers();
+    headers.set("content-type", "application/json; charset=utf-8");
+    headers.set("cache-control", CONUS_LATEST_CACHE);
+    return new Response(request.method === "HEAD" ? null : resp.body, { status: 200, headers });
+  }
+
+  if (sub.startsWith("resort/")) {
+    const slug = sub.slice("resort/".length);
+    if (!SLUG_RE.test(slug) || slug.includes("..")) return jsonError("Invalid resort slug", 400);
+    const cyclePath = await resolveActiveCyclePath(request, url, env);
+    if (!cyclePath) return jsonError("CONUS unavailable", 404);
+    const resp = await fetchConusObject(`${cyclePath}/resorts/${slug}.json`, request, url, env);
+    if (!resp) return jsonError("Artifact unavailable", 404);
+    const headers = new Headers();
+    headers.set("content-type", "application/json; charset=utf-8");
+    headers.set("cache-control", CONUS_LATEST_CACHE);
+    return new Response(request.method === "HEAD" ? null : resp.body, { status: 200, headers });
+  }
+
+  if (sub.startsWith("grid/")) {
+    const parts = sub.slice("grid/".length).split("/");
+    if (parts.length !== 2 || !parts[1].endsWith(".bin")) return jsonError("Invalid grid path", 400);
+    const [gridId, layerBin] = parts;
+    const layer = layerBin.slice(0, -4);
+    if (!ID_RE.test(gridId) || !ID_RE.test(layer)) return jsonError("Invalid grid path", 400);
+    const cyclePath = await resolveActiveCyclePath(request, url, env);
+    if (!cyclePath) return jsonError("CONUS unavailable", 404);
+    return serveConusBinary(`${cyclePath}/${gridId}/${layer}.bin.gz`, request, url, env);
+  }
+
+  return jsonError("Not found", 404);
+}
+
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
@@ -25,23 +186,24 @@ export default {
       const target = new URL(url.pathname + url.search, env.REDIRECT_ORIGIN);
       return Response.redirect(target.toString(), 302);
     }
+
+    if (
+      url.pathname === "/api/latest.json"
+      || url.pathname.startsWith("/cycles/")
+      || url.pathname.startsWith("/api/conus/")
+    ) {
+      return handleConusRoute(request, url, env);
+    }
+
     const route = JSON_ROUTES.get(url.pathname);
 
     if (route) {
       if (request.method !== "GET" && request.method !== "HEAD") {
-        return new Response(JSON.stringify({ error: "Method not allowed" }), {
-          status: 405,
-          headers: { "content-type": "application/json; charset=utf-8", allow: "GET, HEAD" },
-        });
+        return jsonError("Method not allowed", 405, { allow: "GET, HEAD" });
       }
       const assetUrl = new URL(route.asset, url.origin);
       const assetResp = await env.ASSETS.fetch(new Request(assetUrl, { method: request.method }));
-      if (!assetResp.ok) {
-        return new Response(JSON.stringify({ error: "Artifact unavailable" }), {
-          status: 404,
-          headers: { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" },
-        });
-      }
+      if (!assetResp.ok) return jsonError("Artifact unavailable", 404);
       const headers = new Headers(assetResp.headers);
       headers.set("content-type", "application/json; charset=utf-8");
       headers.set("cache-control", route.cache);

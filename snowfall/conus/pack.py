@@ -1,0 +1,200 @@
+"""RGBA8 texture packing and immutable cycle bundle writer for WebGL2."""
+
+from __future__ import annotations
+
+import gzip
+import json
+import os
+import tempfile
+from datetime import UTC, datetime
+from pathlib import Path
+
+import numpy as np
+
+from snowfall.conus.nbm_ingest import ConusCycleData
+from snowfall.conus.regions import DEFAULT_LAYERS
+
+SNOW_MAX_IN = 96.0
+QPF_MAX_IN = 12.0
+SNOW_LEVEL_MAX_FT = 15300.0
+SNOW_LEVEL_STEP_FT = 60.0
+SLR_MAX = 30.0
+GUST_MAX_MPH = 127.0
+
+
+def _encode_sqrt_u8(values: np.ndarray, max_val: float) -> np.ndarray:
+    arr = np.asarray(values, dtype=np.float32)
+    clamped = np.clip(np.nan_to_num(arr, nan=0.0, posinf=max_val, neginf=0.0), 0.0, max_val)
+    scaled = np.rint(255.0 * np.sqrt(clamped / np.float32(max_val)))
+    return np.clip(scaled, 0.0, 255.0).astype(np.uint8)
+
+
+def encode_snow_qpf_rgba8(
+    snow_p50_in: np.ndarray,
+    snow_p90_in: np.ndarray,
+    snow_p10_in: np.ndarray,
+    qpf_in: np.ndarray,
+) -> np.ndarray:
+    """Pack ``(snow_p50, snow_p90, snow_p10, qpf)`` into ``RGBA8`` ``uint8`` array."""
+    r = _encode_sqrt_u8(snow_p50_in, SNOW_MAX_IN)
+    g = _encode_sqrt_u8(snow_p90_in, SNOW_MAX_IN)
+    b = _encode_sqrt_u8(snow_p10_in, SNOW_MAX_IN)
+    a = _encode_sqrt_u8(qpf_in, QPF_MAX_IN)
+    return np.stack((r, g, b, a), axis=-1).astype(np.uint8, copy=False)
+
+
+def decode_snow_qpf_rgba8(
+    rgba: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Decode ``RGBA8`` ``snow_qpf`` array back into ``float32`` inches."""
+    arr = np.asarray(rgba, dtype=np.float32)
+    inv_255 = np.float32(1.0 / 255.0)
+    p50 = np.float32(SNOW_MAX_IN) * np.square(arr[..., 0] * inv_255)
+    p90 = np.float32(SNOW_MAX_IN) * np.square(arr[..., 1] * inv_255)
+    p10 = np.float32(SNOW_MAX_IN) * np.square(arr[..., 2] * inv_255)
+    qpf = np.float32(QPF_MAX_IN) * np.square(arr[..., 3] * inv_255)
+    return p50, p90, p10, qpf
+
+
+def encode_phase_env_rgba8(
+    snow_level_ft: np.ndarray,
+    slr: np.ndarray,
+    ptype_code: np.ndarray,
+    gust_mph: np.ndarray,
+) -> np.ndarray:
+    """Pack ``(snow_level_ft, slr, ptype_code, gust_mph)`` into ``RGBA8`` ``uint8``."""
+    lvl = np.clip(
+        np.nan_to_num(
+            np.asarray(snow_level_ft, dtype=np.float32),
+            nan=0.0,
+            posinf=SNOW_LEVEL_MAX_FT,
+            neginf=0.0,
+        ),
+        0.0,
+        SNOW_LEVEL_MAX_FT,
+    )
+    r = np.clip(np.rint(lvl / np.float32(SNOW_LEVEL_STEP_FT)), 0.0, 255.0).astype(np.uint8)
+
+    slr_c = np.clip(
+        np.nan_to_num(np.asarray(slr, dtype=np.float32), nan=0.0, posinf=SLR_MAX, neginf=0.0),
+        0.0,
+        SLR_MAX,
+    )
+    g = np.clip(
+        np.rint(slr_c * np.float32(255.0 / SLR_MAX)),
+        0.0,
+        255.0,
+    ).astype(np.uint8)
+
+    pt = np.clip(
+        np.nan_to_num(np.asarray(ptype_code, dtype=np.float32), nan=0.0, posinf=255.0, neginf=0.0),
+        0.0,
+        255.0,
+    )
+    b = np.rint(pt).astype(np.uint8)
+
+    gust_c = np.clip(
+        np.nan_to_num(
+            np.asarray(gust_mph, dtype=np.float32),
+            nan=0.0,
+            posinf=GUST_MAX_MPH,
+            neginf=0.0,
+        ),
+        0.0,
+        GUST_MAX_MPH,
+    )
+    a = np.clip(np.rint(gust_c * np.float32(2.0)), 0.0, 255.0).astype(np.uint8)
+
+    return np.stack((r, g, b, a), axis=-1).astype(np.uint8, copy=False)
+
+
+def decode_phase_env_rgba8(
+    rgba: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Decode ``RGBA8`` ``phase_env`` array back into ``float32`` physical units."""
+    arr = np.asarray(rgba, dtype=np.float32)
+    snow_level_ft = arr[..., 0] * np.float32(SNOW_LEVEL_STEP_FT)
+    slr = arr[..., 1] * np.float32(SLR_MAX / 255.0)
+    ptype_code = arr[..., 2]
+    gust_mph = arr[..., 3] * np.float32(0.5)
+    return snow_level_ft, slr, ptype_code, gust_mph
+
+
+def _iso_utc(dt: datetime) -> str:
+    return dt.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def build_manifest(cycle_data: ConusCycleData) -> dict[str, object]:
+    """Build the ``manifest.json`` dict matching the shared binary contract."""
+    frames = len(cycle_data.lead_hours)
+    return {
+        "cycle_id": cycle_data.cycle_id,
+        "init_time_utc": _iso_utc(cycle_data.init_time_utc),
+        "generated_at_utc": _iso_utc(cycle_data.generated_at_utc),
+        "lead_hours": [int(h) for h in cycle_data.lead_hours],
+        "valid_times_utc": [_iso_utc(dt) for dt in cycle_data.valid_times_utc],
+        "grids": {
+            gid: gdata.spec.to_manifest_entry(frames=frames, layers=DEFAULT_LAYERS)
+            for gid, gdata in cycle_data.grids.items()
+        },
+    }
+
+
+def _write_bytes_gzip(path: Path, payload: bytes, compresslevel: int = 6) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with gzip.open(path, "wb", compresslevel=compresslevel) as f:
+        f.write(payload)
+
+
+def _write_json_atomic(path: Path, obj: dict[str, object]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    encoded = json.dumps(obj, indent=2, sort_keys=False).encode("utf-8")
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(encoded)
+        os.replace(tmp_name, path)
+    except Exception:
+        if os.path.exists(tmp_name):
+            os.unlink(tmp_name)
+        raise
+
+
+def write_conus_cycle_bundle(
+    cycle_data: ConusCycleData,
+    out_dir: str | Path,
+) -> Path:
+    """Write an immutable cycle bundle and atomically advance ``latest.json``."""
+    root = Path(out_dir)
+    cycle_dir = root / "cycles" / cycle_data.cycle_id
+    cycle_dir.mkdir(parents=True, exist_ok=True)
+
+    for gid, gdata in cycle_data.grids.items():
+        grid_dir = cycle_dir / gid
+        snow_qpf = encode_snow_qpf_rgba8(
+            gdata.cum_snow_p50_in,
+            gdata.cum_snow_p90_in,
+            gdata.cum_snow_p10_in,
+            gdata.cum_qpf_in,
+        )
+        phase_env = encode_phase_env_rgba8(
+            gdata.snow_level_ft,
+            gdata.slr,
+            gdata.ptype,
+            gdata.gust_mph,
+        )
+        _write_bytes_gzip(grid_dir / "snow_qpf.bin.gz", snow_qpf.tobytes(order="C"))
+        _write_bytes_gzip(grid_dir / "phase_env.bin.gz", phase_env.tobytes(order="C"))
+
+    manifest = build_manifest(cycle_data)
+    _write_json_atomic(cycle_dir / "manifest.json", manifest)
+
+    latest = {
+        "cycle_id": cycle_data.cycle_id,
+        "path": f"cycles/{cycle_data.cycle_id}",
+        "init_time_utc": manifest["init_time_utc"],
+        "generated_at_utc": manifest["generated_at_utc"],
+        "manifest_path": f"cycles/{cycle_data.cycle_id}/manifest.json",
+    }
+    _write_json_atomic(root / "latest.json", latest)
+    return cycle_dir

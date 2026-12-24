@@ -15,7 +15,7 @@ import {
   stepIndexAt,
   toNum,
 } from './charts.js';
-import { COLORBARS, createMap, nearestWindow, probProfile, snowProfile } from './map.js';
+import { COLORBARS, createConusMap, createMap, nearestWindow, probProfile, snowProfile } from './map.js';
 
 const TITLES = {
   snowfall: 'Expected Snowfall',
@@ -27,6 +27,12 @@ const TITLES = {
 const REGION_NAMES = {
   green_mountains: 'Green Mountains, Vermont',
   wasatch: 'Wasatch Range, Utah',
+  pnw: 'Pacific Northwest',
+  sierra: 'Sierra Nevada',
+  wasatch_tetons: 'Wasatch & Tetons',
+  colorado_rockies: 'Colorado Rockies',
+  northern_rockies: 'Northern Rockies',
+  northeast: 'Northeast',
 };
 const BAND_NAMES = { base: 'Base', mid: 'Mid', summit: 'Summit' };
 const DEFAULT_LEAD = 72;
@@ -35,7 +41,7 @@ const PLAY_INTERVAL_MS = 450;
 const el = Object.fromEntries(
   [
     'map', 'layer-title', 'valid-window', 'issued', 'snow-options',
-    'percentile-switch', 'accum-switch', 'mode-switch', 'region-switch',
+    'percentile-switch', 'accum-switch', 'mode-switch', 'region-switch', 'conus-camera-switch',
     'scorecard-open', 'stations-toggle', 'calibration', 'colorbar',
     'card', 'card-name', 'card-sub', 'card-close', 'card-bands', 'card-facts',
     'zoom-switch', 'card-cross', 'plume-title', 'card-plume',
@@ -47,6 +53,10 @@ const el = Object.fromEntries(
 
 const S = {
   bundle: null,
+  conusMode: false,
+  conusManifest: null,
+  conusSummary: [],
+  camera: 'usa',
   region: 'green_mountains',
   mode: 'snowfall',
   percentile: 'p50',
@@ -68,10 +78,19 @@ let colorbarMode = null;
 /** Jump buttons with the timeline index each one selects. */
 let jumps = [];
 const syntheticTerrain = new Set();
+const conusResortCache = new Map();
 
-const lead = () => timeline[S.timeIndex].lead_hours;
-const regionResorts = () => S.bundle.resorts.filter((r) => r.region === S.region);
-const selectedResort = () => S.bundle.resorts.find((r) => r.resort_slug === S.selectedSlug);
+const lead = () => timeline[S.timeIndex]?.lead_hours ?? 0;
+const regionResorts = () => S.bundle?.resorts.filter((r) => r.region === S.region) ?? [];
+const selectedResort = () => {
+  if (!S.selectedSlug) return null;
+  if (S.conusMode) return conusResortCache.get(S.selectedSlug) ?? null;
+  return S.bundle?.resorts.find((r) => r.resort_slug === S.selectedSlug) ?? null;
+};
+const activeInitTime = () => (S.conusMode ? S.conusManifest.init_time_utc : S.bundle.init_time_utc);
+const activeGeneratedTime = () =>
+  S.conusMode ? S.conusManifest.generated_at_utc ?? S.conusManifest.init_time_utc : S.bundle.generated_at_utc;
+const isReady = () => Boolean(S.conusMode ? S.conusManifest : S.bundle);
 
 /* -------------------------------------------------------------------------- */
 /* Time formatting (always in the region's local time)                        */
@@ -120,7 +139,7 @@ const hoursAfter = (date, hours) => new Date(date.getTime() + hours * 3600e3);
 
 /** The period the current map describes. */
 function validWindow() {
-  const init = new Date(S.bundle.init_time_utc);
+  const init = new Date(activeInitTime());
   const end = new Date(timeline[S.timeIndex].valid_end_utc);
   if (S.mode === 'snowfall' && S.accum === 'total') return [init, end];
   if (S.mode === 'prob6') {
@@ -144,8 +163,13 @@ function renderControls() {
   el.layerTitle.textContent = TITLES[S.mode];
   document.title = `${TITLES[S.mode]} · Snowfall Studio`;
   el.snowOptions.hidden = S.mode !== 'snowfall';
+  el.regionSwitch.hidden = S.conusMode;
+  el.conusCameraSwitch.hidden = !S.conusMode;
+  el.stationsToggle.hidden = S.conusMode;
+  el.scorecardOpen.hidden = S.conusMode && !S.bundle;
   press(el.modeSwitch, S.mode);
   press(el.regionSwitch, S.region);
+  press(el.conusCameraSwitch, S.camera);
   press(el.percentileSwitch, S.percentile);
   press(el.accumSwitch, S.accum);
   el.stationsToggle.setAttribute('aria-pressed', String(S.showStations));
@@ -188,19 +212,25 @@ function missingSnowLevelNote() {
 }
 
 function renderTime() {
+  if (!timeline.length) return;
   const [start, end] = validWindow();
   el.validWindow.textContent = `${fmtHour(start)} – ${fmtHour(end)}`;
-  const notes = [`Issued ${fmtIssued(new Date(S.bundle.generated_at_utc))}`];
-  const levelNote = missingSnowLevelNote();
-  if (levelNote) notes.push(levelNote);
-  if (syntheticTerrain.has(S.region)) notes.push('approximate terrain');
+  const notes = [`Issued ${fmtIssued(new Date(activeGeneratedTime()))}`];
+  if (S.conusMode) {
+    notes.push(`${S.conusSummary.length} US resorts`);
+  } else {
+    const levelNote = missingSnowLevelNote();
+    if (levelNote) notes.push(levelNote);
+    if (syntheticTerrain.has(S.region)) notes.push('approximate terrain');
+  }
   el.issued.textContent = ` · ${notes.join(' · ')}`;
 
   const label = `${fmtStep(new Date(timeline[S.timeIndex].valid_end_utc))} · +${lead()}h`;
   el.timeLabel.textContent = label;
   el.timeSlider.value = String(S.timeIndex);
   el.timeSlider.setAttribute('aria-valuetext', label);
-  el.timeSlider.style.setProperty('--progress', `${(S.timeIndex / (timeline.length - 1)) * 100}%`);
+  const denom = Math.max(1, timeline.length - 1);
+  el.timeSlider.style.setProperty('--progress', `${(S.timeIndex / denom) * 100}%`);
   for (const { btn, index } of jumps) btn.setAttribute('aria-pressed', String(index === S.timeIndex));
 }
 
@@ -210,8 +240,12 @@ function render() {
   frameRequest = requestAnimationFrame(() => {
     frameRequest = null;
     renderTime();
-    map?.update({ ...S, lead: lead() });
-    if (S.selectedSlug) renderCardValues();
+    if (S.conusMode) {
+      map?.update({ ...S, frame: S.timeIndex, lead: lead() });
+    } else {
+      map?.update({ ...S, lead: lead() });
+    }
+    if (S.selectedSlug && selectedResort()) renderCardValues();
   });
 }
 
@@ -258,6 +292,7 @@ function setPlaying(on) {
 
 function renderCardValues() {
   const resort = selectedResort();
+  if (!resort?.timeline?.length) return;
   const i = stepIndexAt(resort, lead());
   const step = resort.timeline[i];
   const snow = snowProfile(resort, { ...S, lead: lead() });
@@ -308,17 +343,14 @@ function renderCardCharts() {
   charts = [renderCrossSection(el.cardCross, options), renderPlume(el.cardPlume, options)];
 }
 
-function openResort(slug) {
-  // Measure the map before touching the DOM so opening costs one layout.
-  const onRight = Boolean(map) && map.screenFraction(slug) > 0.55;
-  const alreadyOpen = S.selectedSlug === slug;
-  S.selectedSlug = slug;
-  const resort = selectedResort();
+function showResortCard(resort, onRight, alreadyOpen) {
+  const slug = resort.resort_slug ?? resort.slug;
   el.cardName.textContent = resort.name;
   const warnings = [];
-  if (S.bundle.degraded_resorts.includes(slug)) warnings.push('degraded forecast');
+  if (S.bundle?.degraded_resorts?.includes(slug)) warnings.push('degraded forecast');
   if (resort.metadata?.stale_feeds?.length) warnings.push('stale model feed');
-  el.cardSub.textContent = [REGION_NAMES[resort.region], ...warnings].join(' · ');
+  const loc = resort.state ? `${resort.state}` : REGION_NAMES[resort.region] ?? humanize(resort.region);
+  el.cardSub.textContent = [loc, ...warnings].filter(Boolean).join(' · ');
   // Keep the card on the side of the map away from the resort.
   el.card.classList.toggle('is-left', onRight);
   el.card.hidden = false;
@@ -328,6 +360,111 @@ function openResort(slug) {
   }
   el.card.scrollTop = 0;
   el.card.focus({ preventScroll: true });
+}
+
+async function openResort(slug) {
+  // Measure the map before touching the DOM so opening costs one layout.
+  const onRight = Boolean(map) && map.screenFraction(slug) > 0.55;
+  const alreadyOpen = S.selectedSlug === slug;
+  S.selectedSlug = slug;
+
+  if (S.conusMode && !conusResortCache.has(slug)) {
+    const summary = S.conusSummary.find((r) => (r.resort_slug ?? r.slug) === slug);
+    el.cardName.textContent = summary?.name ?? slug;
+    el.cardSub.textContent = 'Loading forecast…';
+    el.cardBands.innerHTML = '';
+    el.cardFacts.innerHTML = '';
+    el.cardCross.innerHTML = '';
+    el.cardPlume.innerHTML = '';
+    el.card.classList.toggle('is-left', onRight);
+    el.card.hidden = false;
+    try {
+      const response = await fetch(`/api/conus/resort/${encodeURIComponent(slug)}`);
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      const detail = await response.json();
+      const normalized = normalizeConusDetail(detail, slug);
+      conusResortCache.set(slug, normalized);
+    } catch (error) {
+      if (S.selectedSlug === slug) {
+        el.cardSub.textContent = `Could not load detail (${error.message})`;
+      }
+      return;
+    }
+    if (S.selectedSlug !== slug) return; // User clicked another resort while loading.
+  }
+
+  const resort = selectedResort();
+  if (!resort) return;
+  showResortCard(resort, onRight, alreadyOpen && !S.conusMode);
+}
+
+function normalizeConusDetail(detail, slug) {
+  if (detail.compact) {
+    const out = expandBundle({
+      compact: true,
+      resorts: [detail],
+      init_time_utc: detail.init_time_utc ?? S.conusManifest?.init_time_utc,
+    }).resorts[0];
+    out.resort_slug ??= out.slug ?? slug;
+    return out;
+  }
+  if (Array.isArray(detail.timeline)) {
+    detail.resort_slug ??= detail.slug ?? slug;
+    return detail;
+  }
+  const meta = detail.resort ?? {};
+  const rawSteps = Array.isArray(detail.steps) ? detail.steps : [];
+  const windows = detail.windows ?? {};
+  const timeline = rawSteps.map((s) => {
+    const row = {
+      lead_hours: s.lead_hours,
+      valid_time_utc: s.valid_time_utc,
+      snow_level_ft: toNum(s.snow_level_ft),
+      slr: toNum(s.slr) ?? 0,
+      wind_gust_mph: toNum(s.gust_mph) ?? 0,
+      qpf_in: toNum(s.qpf_in) ?? 0,
+    };
+    for (const band of ['base', 'mid', 'summit']) {
+      const b = s[band] ?? {};
+      row[band] = {
+        p10_in: toNum(b.p10_in ?? b.p10) ?? 0,
+        p50_in: toNum(b.p50_in ?? b.p50) ?? 0,
+        p90_in: toNum(b.p90_in ?? b.p90) ?? 0,
+        precip_type: s.ptype ?? 'none',
+      };
+    }
+    return row;
+  });
+  const elevations = {};
+  for (const band of ['base', 'mid', 'summit']) {
+    const totals = {};
+    for (const winKey of ['24h', '72h', '7d', '15d']) {
+      const w = windows[winKey]?.[band];
+      if (w) {
+        totals[winKey] = {
+          snow_p10_in: toNum(w.p10_in ?? w.p10) ?? 0,
+          snow_p50_in: toNum(w.p50_in ?? w.p50) ?? 0,
+          snow_p90_in: toNum(w.p90_in ?? w.p90) ?? 0,
+          prob_6in: (toNum(w.p50_in ?? w.p50) ?? 0) >= 6 ? 0.75 : (toNum(w.p90_in ?? w.p90) ?? 0) >= 6 ? 0.25 : 0,
+        };
+      }
+    }
+    elevations[band] = { elevation_ft: toNum(meta[`${band}_ft`]) ?? 0, totals };
+  }
+  return {
+    resort_slug: meta.slug ?? slug,
+    name: meta.name ?? slug,
+    region: meta.region ?? 'usa',
+    state: meta.state ?? '',
+    lat: meta.lat,
+    lon: meta.lon,
+    base_ft: toNum(meta.base_ft) ?? 0,
+    mid_ft: toNum(meta.mid_ft) ?? 0,
+    summit_ft: toNum(meta.summit_ft) ?? 0,
+    init_time_utc: detail.init_time_utc ?? S.conusManifest?.init_time_utc,
+    timeline,
+    elevations,
+  };
 }
 
 function closeCard() {
@@ -450,7 +587,7 @@ function notify(text, { retry = false, timeout = 0 } = {}) {
 function onSwitch(group, apply) {
   group.addEventListener('click', (event) => {
     const btn = event.target.closest('button[data-value]');
-    if (btn && S.bundle) apply(btn.dataset.value);
+    if (btn && isReady()) apply(btn.dataset.value);
   });
 }
 
@@ -475,6 +612,11 @@ function bindEvents() {
     renderControls();
     render();
   });
+  onSwitch(el.conusCameraSwitch, (value) => {
+    S.camera = value;
+    press(el.conusCameraSwitch, value);
+    map?.flyToPreset?.(value, true);
+  });
   onSwitch(el.jumpSwitch, (value) => {
     setPlaying(false);
     setTime(indexNearLead(Number(value)));
@@ -498,7 +640,15 @@ function bindEvents() {
   });
   el.timeSlider.addEventListener('input', () => {
     setPlaying(false);
-    setTime(Number(el.timeSlider.value));
+    const idx = Number(el.timeSlider.value);
+    if (S.conusMode) {
+      S.timeIndex = Math.min(timeline.length - 1, Math.max(0, idx));
+      // Fast path: update u_frame directly on the GPU without waiting on layout work.
+      map?.setFrame?.(S.timeIndex);
+      render();
+    } else {
+      setTime(idx);
+    }
   });
   el.play.addEventListener('click', () => setPlaying(playTimer === null));
   el.cardClose.addEventListener('click', closeCard);
@@ -516,7 +666,7 @@ function bindEvents() {
 
   el.noticeRetry.addEventListener('click', load);
   document.addEventListener('keydown', (event) => {
-    if (!S.bundle || el.scorecard.open || event.metaKey || event.ctrlKey || event.altKey) return;
+    if (!isReady() || el.scorecard.open || event.metaKey || event.ctrlKey || event.altKey) return;
     if (event.key === 'Escape') closeCard();
     else if (event.key.toLowerCase() === 'p') setPlaying(playTimer === null);
   });
@@ -594,8 +744,85 @@ function prefetchWasatch() {
   else setTimeout(start, 1500);
 }
 
+async function fetchConusManifest() {
+  const prefetched = window.__PREFETCH?.conusManifest;
+  if (prefetched !== undefined) {
+    delete window.__PREFETCH.conusManifest;
+    const raw = await prefetched;
+    if (raw?.grids?.conus) return raw;
+    return null;
+  }
+  try {
+    const response = await fetch('/api/conus/manifest');
+    if (!response.ok) return null;
+    const raw = await response.json();
+    return raw?.grids?.conus ? raw : null;
+  } catch {
+    return null;
+  }
+}
+
+async function fetchConusSummary() {
+  const response = await fetch('/api/conus/summary');
+  if (!response.ok) return [];
+  const data = await response.json();
+  if (Array.isArray(data)) return data;
+  return Array.isArray(data?.resorts) ? data.resorts : [];
+}
+
+function buildConusTimeline(manifest) {
+  const leads = manifest.lead_hours ?? [];
+  const validTimes = manifest.valid_times_utc ?? [];
+  const initMs = Date.parse(manifest.init_time_utc);
+  return leads.map((leadHours, i) => ({
+    lead_hours: leadHours,
+    valid_end_utc: validTimes[i] ?? new Date(initMs + leadHours * 3600_000).toISOString(),
+  }));
+}
+
+async function loadConusMode(manifest) {
+  S.conusMode = true;
+  S.conusManifest = manifest;
+  S.conusSummary = await fetchConusSummary().catch(() => []);
+  timeline = buildConusTimeline(manifest);
+  S.timeIndex = indexNearLead(DEFAULT_LEAD);
+  el.timeSlider.max = String(Math.max(0, timeline.length - 1));
+  el.timeSlider.disabled = timeline.length === 0;
+  el.play.disabled = timeline.length === 0;
+  jumps = Array.from(el.jumpSwitch.querySelectorAll('button'), (btn) => ({
+    btn,
+    index: indexNearLead(Number(btn.dataset.value)),
+  }));
+
+  el.calibration.textContent = 'NBM 2.5km';
+  el.calibration.classList.remove('is-off');
+  el.calibration.title = 'Full-USA CONUS WebGL2 texture-array forecast';
+  renderControls();
+
+  map = createConusMap({
+    container: el.map,
+    manifest,
+    resorts: S.conusSummary,
+    onResortSelect: openResort,
+    onBackgroundClick: closeCard,
+  });
+  if (map) {
+    notify('');
+  } else {
+    notify('The map library could not be loaded. Check your connection.');
+  }
+  render();
+}
+
 async function load() {
   notify('Loading forecast…');
+  const manifest = await fetchConusManifest();
+  if (manifest) {
+    await loadConusMode(manifest);
+    return;
+  }
+
+  // Fallback: existing 2-region pilot mode (/api/bundle-fast + /api/dem/<region>).
   let bundle;
   try {
     bundle = await fetchBundle();
@@ -609,6 +836,7 @@ async function load() {
     return;
   }
 
+  S.conusMode = false;
   S.bundle = bundle;
   if (!regionResorts().length) S.region = bundle.resorts[0].region;
   selectTimeline(DEFAULT_LEAD);

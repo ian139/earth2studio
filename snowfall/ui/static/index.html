@@ -9,6 +9,9 @@
   <!-- Runs before any stylesheet so the data requests are never blocked on CSS. -->
   <script>
     window.__PREFETCH = {
+      conusManifest: fetch('/api/conus/manifest')
+        .then((r) => (r.ok ? r.json() : null))
+        .catch(() => null),
       bundle: fetch('/api/bundle-fast')
         .then((r) => (r.ok ? r.json() : fetch('/api/bundle').then((x) => (x.ok ? x.json() : null))))
         .catch(() => null),
@@ -24,6 +27,7 @@
   <link rel="modulepreload" href="./app.js" />
   <link rel="modulepreload" href="./map.js" />
   <link rel="modulepreload" href="./charts.js" />
+  <link rel="modulepreload" href="./conus_layer.js" />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@500;600&family=Newsreader:opsz,wght@6..72,400;6..72,500&display=swap" rel="stylesheet" media="print" onload="this.media='all'" />
   <noscript><link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@500;600&family=Newsreader:opsz,wght@6..72,400;6..72,500&display=swap" rel="stylesheet" /></noscript>
   <link rel="stylesheet" href="./vendor/maplibre-gl.css?v=4.7.1" onerror="this.onerror=null;this.href='https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.css'" />
@@ -62,6 +66,14 @@
       <div class="pills" id="region-switch" role="group" aria-label="Region">
         <button type="button" data-value="green_mountains">Green Mtns</button>
         <button type="button" data-value="wasatch">Wasatch</button>
+      </div>
+      <div class="pills" id="conus-camera-switch" role="group" aria-label="Camera region" hidden>
+        <button type="button" data-value="usa">USA</button>
+        <button type="button" data-value="pnw">PNW</button>
+        <button type="button" data-value="sierra">Sierra</button>
+        <button type="button" data-value="wasatch">Wasatch</button>
+        <button type="button" data-value="rockies">Rockies</button>
+        <button type="button" data-value="northeast">Northeast</button>
       </div>
     </nav>
   </header>
