@@ -1,0 +1,16 @@
+region,n_resorts,resort_med_mid_ft,resort_med_summit_ft,resort_max_summit_ft,n_stations,n_prev_used,n_new_unused,stn_min_ft,stn_max_ft,elev_gap_to_summit_ft,n_wy2022_ok,n_wy2023_ok,n_wy2024_ok,n_wy2025_ok,n_wy2026_ok,median_offset_12z_h,total_snow_days,total_6in_plus,stage2_status
+bc_coast,12,4480,5280,7413,16,0,16,1130,6020,-740,16,16,16,16,15,2.0,1507,177,model+range
+canadian_rockies,17,6016,7295,8813,16,0,16,2214,5202,2093,16,16,16,16,16,1.0,1274,109,model+range
+colorado_rockies,39,10126,11258,12839,16,9,7,7890,11344,-86,15,15,15,16,16,2.0,1793,324,model+range
+green_mountains,15,2625,3629,4139,16,12,4,1341,2238,1391,15,15,16,15,13,0.0,1981,289,model+range
+mid_atlantic_appalachians,38,2254,2714,5445,16,0,16,1214,6493,-3779,16,16,16,15,16,0.0,1055,127,model+range
+midwest_great_lakes,75,1026,1169,1881,16,0,16,883,1827,-658,16,16,16,16,15,1.0,1091,136,model+range
+northern_new_england,28,1487,2080,4162,16,0,16,598,6272,-4192,15,16,15,15,16,0.0,2211,308,model+range
+northern_rockies,34,7067,7920,11162,16,0,16,5112,8192,-272,15,16,16,16,15,2.2,1574,204,model+range
+ny_catskills_adirondacks,33,1534,1865,4374,16,0,16,1610,2220,-355,16,16,16,16,16,0.0,2380,337,model+range
+ontario,10,1021,1244,1480,16,0,16,699,1436,-192,16,16,16,16,16,-1.0,2127,247,model+range
+pacific_northwest,20,5222,5806,8936,16,6,10,2549,6485,-679,16,16,16,16,15,3.0,2140,556,model+range
+quebec,15,1384,1948,2951,16,0,16,251,1850,98,16,16,16,16,9,-1.0,1845,194,model+range
+sierra_california,27,7521,8483,11023,16,7,9,6230,8694,-211,14,15,16,16,15,3.5,1221,428,model+range
+southern_new_england,17,776,1056,2375,16,0,16,246,1647,-591,15,16,16,16,15,0.0,733,102,model+range
+wasatch,11,7998,9553,10957,16,9,7,5240,8740,813,16,16,16,16,16,2.5,1936,419,model+range
