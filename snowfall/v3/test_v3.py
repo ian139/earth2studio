@@ -121,3 +121,57 @@ def test_region_verdict_rules() -> None:
     df_tie["ci_lo_vs_site_current"] = [-0.05, -0.04, -0.06, -0.02]
     df_tie["ci_hi_vs_site_current"] = [0.08, 0.09, 0.07, 0.10]
     assert region_verdict(df_tie, ref_name="site_current") == "no clear difference"
+
+
+def test_predict_resorts_v3_and_frozen_artifact() -> None:
+    """Verify frozen_model_v3 integrity, routing, monotonicity, and graceful fallbacks."""
+    import hashlib
+    from snowfall.v3.freeze_v3 import FROZEN_V3_JOBLIB, FROZEN_V3_MANIFEST
+    from snowfall.v3.inference_api import predict_resorts_v3
+
+    if not FROZEN_V3_JOBLIB.exists() or not FROZEN_V3_MANIFEST.exists():
+        pytest.skip("frozen_model_v3 artifact not present locally")
+
+    manifest = json.loads(FROZEN_V3_MANIFEST.read_text(encoding="utf-8"))
+    sha = hashlib.sha256(FROZEN_V3_JOBLIB.read_bytes()).hexdigest()
+    assert sha == manifest["joblib_sha256"]
+    assert manifest["routing"]["quebec"] == "s3_eb_rel_k60"
+    assert manifest["routing"]["northern_rockies"] == "h6_blend_tree_emos_s3"
+    assert manifest["routing"]["wasatch"] == "h4_nbm_hrrr_gfs_gefs"
+
+    init = pd.Timestamp("2026-12-24T12:00:00Z")
+    resorts_df = pd.DataFrame(
+        [
+            {"station_id": "r-ut", "region": "wasatch", "elevation_ft": 8500.0, "nbm_elev_ft": 7500.0},
+            {"station_id": "r-qc", "region": "quebec", "elevation_ft": 1800.0, "nbm_elev_ft": 1600.0},
+            {"station_id": "r-nr", "region": "northern_rockies", "elevation_ft": 7200.0, "nbm_elev_ft": 6400.0},
+        ]
+    )
+    nbm_rows = []
+    for sid in ("r-ut", "r-qc", "r-nr"):
+        for d in range(1, 12):
+            nbm_rows.append(
+                {
+                    "station_id": sid, "init_time_utc": init, "lead_hours": 24 * d,
+                    "nbm_snow_in": 1.5, "nbm_qpf_in": 0.15, "nbm_t2m_c": -4.0,
+                    "nbm_slr": 11.0, "nbm_snow_level_ft": 6000.0, "nbm_gust_mph": 15.0,
+                    "nbm_p10_in": 0.8 if d <= 2 else np.nan,
+                    "nbm_p50_in": 1.5 if d <= 2 else np.nan,
+                    "nbm_p90_in": 2.4 if d <= 2 else np.nan,
+                }
+            )
+    nbm_df = pd.DataFrame(nbm_rows)
+
+    # 1. NBM-only call falls back cleanly for ML regions
+    out_nbm = predict_resorts_v3(nbm_df, resorts_df, model_path=FROZEN_V3_JOBLIB, extra_models=None)
+    assert len(out_nbm) == 12
+    assert_monotonic_windows(out_nbm)
+    assert set(out_nbm[out_nbm["region"] == "quebec"]["routed_model"]) == {"s3_eb_rel_k60"}
+    assert set(out_nbm[out_nbm["region"] == "wasatch"]["routed_model"]) == {"s3_eb_rel_k60_fallback"}
+
+    # 2. Missing model path falls back cleanly to site_current
+    out_miss = predict_resorts_v3(nbm_df, resorts_df, model_path=Path("/nonexistent/v3.joblib"))
+    assert len(out_miss) == 12
+    assert_monotonic_windows(out_miss)
+    assert set(out_miss["routed_model"]) == {"site_current_fallback"}
+

@@ -1,0 +1,7 @@
+# Pinned runtime dependencies for frozen snowfall model v3 (CPU-only, Linux/macOS)
+numpy==2.4.6
+pandas==2.3.3
+scipy==1.18.1
+scikit-learn==1.10.0
+joblib==1.6.0
+pyarrow==24.0.0
