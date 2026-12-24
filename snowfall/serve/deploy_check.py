@@ -287,14 +287,14 @@ def inspect_payload_bundle(
 def check_launchd_health(
     plist_path: Path | str = DEFAULT_PLIST_PATH,
 ) -> dict[str, Any]:
-    """Validate the macOS launchd plist for 00Z/12Z operational forecast scheduling."""
+    """Validate the macOS launchd plist for the hourly forecast publish job."""
     path = Path(plist_path)
     errors: list[str] = []
     warnings: list[str] = []
     label: str | None = None
     working_directory: str | None = None
     program_arguments: list[str] = []
-    schedule: list[dict[str, int]] = []
+    start_interval_s: int | None = None
     installed = False
     launch_agent_path: str | None = None
 
@@ -306,7 +306,7 @@ def check_launchd_health(
             "label": label,
             "working_directory": working_directory,
             "program_arguments": program_arguments,
-            "schedule": schedule,
+            "start_interval_s": start_interval_s,
             "installed": installed,
             "launch_agent_path": launch_agent_path,
             "errors": errors,
@@ -323,7 +323,7 @@ def check_launchd_health(
             "label": label,
             "working_directory": working_directory,
             "program_arguments": program_arguments,
-            "schedule": schedule,
+            "start_interval_s": start_interval_s,
             "installed": installed,
             "launch_agent_path": launch_agent_path,
             "errors": errors,
@@ -357,58 +357,23 @@ def check_launchd_health(
             and all(isinstance(a, str) and a for a in raw_args)
         ):
             program_arguments = list(raw_args)
-            python_exec = Path(program_arguments[0])
-            if not python_exec.is_file():
-                errors.append(f"Python executable does not exist: {python_exec}")
-            if "run-forecast" not in program_arguments:
-                errors.append("ProgramArguments must include 'run-forecast'")
+            executable = Path(program_arguments[0])
+            if not executable.is_file():
+                errors.append(f"Executable does not exist: {executable}")
+            if not any("run_scheduled_forecast.sh" in a for a in program_arguments):
+                errors.append("ProgramArguments must run run_scheduled_forecast.sh")
         else:
             errors.append("Plist missing non-empty string array 'ProgramArguments'")
 
-        raw_interval = data.get("StartCalendarInterval")
-        if not isinstance(raw_interval, list) or len(raw_interval) != 2:
-            errors.append(
-                "StartCalendarInterval must contain exactly 2 entries aligned with 00Z/12Z cycles"
-            )
+        raw_interval = data.get("StartInterval")
+        if (
+            isinstance(raw_interval, bool)
+            or not isinstance(raw_interval, int)
+            or not 0 < raw_interval <= 6 * 3600
+        ):
+            errors.append("StartInterval must be 1 to 21600 seconds to catch every 6 h NBM cycle")
         else:
-            hours: list[int] = []
-            valid_entries = True
-            for idx, entry in enumerate(raw_interval):
-                if not isinstance(entry, dict):
-                    errors.append(f"StartCalendarInterval[{idx}] must be a dict")
-                    valid_entries = False
-                    continue
-                hour = entry.get("Hour")
-                minute = entry.get("Minute")
-                if (
-                    isinstance(hour, bool)
-                    or not isinstance(hour, int)
-                    or not (0 <= hour <= 23)
-                ):
-                    errors.append(f"StartCalendarInterval[{idx}] has invalid Hour: {hour!r}")
-                    valid_entries = False
-                    continue
-                if (
-                    isinstance(minute, bool)
-                    or not isinstance(minute, int)
-                    or not (0 <= minute <= 59)
-                ):
-                    errors.append(f"StartCalendarInterval[{idx}] has invalid Minute: {minute!r}")
-                    valid_entries = False
-                    continue
-                schedule.append({"Hour": hour, "Minute": minute})
-                hours.append(hour)
-
-            if valid_entries and len(hours) == 2:
-                if abs(hours[1] - hours[0]) != 12:
-                    errors.append(
-                        f"StartCalendarInterval hours {hours} are not 12 hours apart (00Z/12Z cadence)"
-                    )
-                if schedule[0]["Minute"] != schedule[1]["Minute"]:
-                    warnings.append(
-                        f"StartCalendarInterval minutes differ across cycles: "
-                        f"{schedule[0]['Minute']} vs {schedule[1]['Minute']}"
-                    )
+            start_interval_s = raw_interval
 
     return {
         "passed": len(errors) == 0,
@@ -416,7 +381,7 @@ def check_launchd_health(
         "label": label,
         "working_directory": working_directory,
         "program_arguments": program_arguments,
-        "schedule": schedule,
+        "start_interval_s": start_interval_s,
         "installed": installed,
         "launch_agent_path": launch_agent_path,
         "errors": errors,

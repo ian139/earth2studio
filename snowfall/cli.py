@@ -193,7 +193,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_conus = sub.add_parser(
         "run-conus",
-        help="Fetch NBM 2.5km CONUS + corridor cycle, pack WebGL2 binary blobs, and sample US resorts.",
+        help="Fetch NBM 2.5km CONUS + corridor cycle, pack WebGL2 binary blobs, and sample NA resorts.",
     )
     p_conus.add_argument(
         "--out-dir",
@@ -210,8 +210,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_conus.add_argument(
         "--max-lead-hours",
         type=int,
-        default=168,
-        help="Maximum forecast lead hour to ingest (default 168).",
+        default=264,
+        help="Maximum forecast lead hour to ingest (default 264).",
     )
     p_conus.add_argument(
         "--corridors",
@@ -222,7 +222,13 @@ def build_parser() -> argparse.ArgumentParser:
         "--resorts-json",
         type=Path,
         default=Path("/Users/ian/Projects/ski-tracker/worker/resorts.json"),
-        help="Path to US resorts JSON catalog (falls back to pilot catalog if missing).",
+        help="Path to North America resorts JSON catalog (falls back to pilot catalog if missing).",
+    )
+    p_conus.add_argument(
+        "--cycle-id",
+        type=str,
+        default=None,
+        help="Explicit NBM cycle ID (e.g. 20261224T00Z); defaults to the newest complete cycle.",
     )
 
     return parser
@@ -270,11 +276,16 @@ def _run_conus_command(args: argparse.Namespace) -> int:
     from snowfall.conus.nbm_ingest import (
         DEFAULT_LEAD_HOURS,
         fetch_nbm_conus_cycle,
+        parse_cycle_id,
     )
-    from snowfall.conus.pack import _iso_utc, write_conus_cycle_bundle
+    from snowfall.conus.pack import (
+        _iso_utc,
+        write_conus_cycle_bundle,
+        write_latest_cycle,
+    )
     from snowfall.conus.regions import CORRIDOR_IDS
     from snowfall.conus.resorts import build_conus_resort_outputs
-    from snowfall.nationwide import load_us_resorts
+    from snowfall.nationwide import load_na_resorts
 
     t0 = time.perf_counter()
     lead_hours = tuple(h for h in DEFAULT_LEAD_HOURS if h <= int(args.max_lead_hours))
@@ -286,11 +297,16 @@ def _run_conus_command(args: argparse.Namespace) -> int:
     else:
         corridors = tuple(c.strip() for c in str(args.corridors).split(",") if c.strip())
 
+    cycle = None
+    if getattr(args, "cycle_id", None):
+        cycle = (args.cycle_id, parse_cycle_id(args.cycle_id))
+
     t_fetch = time.perf_counter()
     cycle_data = fetch_nbm_conus_cycle(
         lead_hours=lead_hours,
         corridors=corridors,
         lut_cache_dir=args.lut_cache,
+        cycle=cycle,
     )
     fetch_s = time.perf_counter() - t_fetch
 
@@ -299,7 +315,7 @@ def _run_conus_command(args: argparse.Namespace) -> int:
     pack_s = time.perf_counter() - t_pack
 
     t_resorts = time.perf_counter()
-    resorts = load_us_resorts(args.resorts_json)
+    resorts = load_na_resorts(args.resorts_json, store_dir=args.store)
     conus_grids_dict = {
         gid: {
             "bounds": gdata.spec.bounds,
@@ -323,7 +339,9 @@ def _run_conus_command(args: argparse.Namespace) -> int:
         init_time_utc=_iso_utc(cycle_data.init_time_utc),
         resorts=resorts,
         out_cycle_dir=cycle_dir,
+        generated_at_utc=_iso_utc(cycle_data.generated_at_utc),
     )
+    write_latest_cycle(cycle_dir, args.out_dir)
     resorts_s = time.perf_counter() - t_resorts
 
     total_bytes = sum(p.stat().st_size for p in cycle_dir.rglob("*") if p.is_file())

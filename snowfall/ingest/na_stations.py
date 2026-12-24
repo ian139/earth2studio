@@ -7,6 +7,7 @@ import logging
 import math
 from collections import Counter
 from dataclasses import dataclass
+from datetime import date, timedelta
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
@@ -67,7 +68,7 @@ def _extract_daily_snow_in(payload: Mapping[str, Any]) -> dict[str, float]:
     """Build ``YYYY-MM-DD -> snow_24h_in`` from reported snowfall and depth deltas.
 
     Uses ``reportedSnowfall`` entries when present and falls back to positive
-    consecutive ``stationDays`` snow-depth deltas ``max(0, depth[t] - depth[t-1])``,
+    consecutive-day ``stationDays`` snow-depth deltas ``max(0, depth[t] - depth[t-1])``,
     capped at ``MAX_DAILY_SNOW_IN`` for physical QC.
     """
     daily: dict[str, float] = {}
@@ -98,7 +99,8 @@ def _extract_daily_snow_in(payload: Mapping[str, Any]) -> dict[str, float]:
         for (prev_date, prev_depth), (curr_date, curr_depth) in zip(
             parsed_days, parsed_days[1:]
         ):
-            if curr_date == prev_date:
+            # A delta across missing days is not one day's snowfall.
+            if date.fromisoformat(curr_date) - date.fromisoformat(prev_date) != timedelta(days=1):
                 continue
             delta = max(0.0, curr_depth - prev_depth)
             daily[curr_date] = round(min(delta, MAX_DAILY_SNOW_IN), 3)

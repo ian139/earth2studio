@@ -11,13 +11,13 @@ from typing import Any
 
 import numpy as np
 
-from snowfall.nationwide import USResort
+from snowfall.nationwide import NAResort
 
 SUMMARY_WINDOWS_H: tuple[tuple[str, int], ...] = (
     ("24h", 24),
     ("72h", 72),
     ("7d", 168),
-    ("15d", 360),
+    ("11d", 264),
 )
 
 _BANDS = ("base", "mid", "summit")
@@ -43,7 +43,7 @@ def _prob_6in(p10: float, p50: float, p90: float) -> float:
 def sample_grid_at_resorts(
     grid_bounds: Sequence[Sequence[float]],
     field_thw: np.ndarray,
-    resorts: Sequence[USResort],
+    resorts: Sequence[NAResort],
     method: str = "bilinear",
 ) -> np.ndarray:
     """Interpolate a `(T, H, W)` grid at resort `(lat, lon)` coordinates.
@@ -166,8 +166,10 @@ def build_conus_resort_outputs(
     lead_hours: Sequence[int],
     valid_times_utc: Sequence[str],
     init_time_utc: str,
-    resorts: Sequence[USResort],
+    resorts: Sequence[NAResort],
     out_cycle_dir: Path | str,
+    *,
+    generated_at_utc: str,
 ) -> dict[str, Any]:
     """Sample CONUS + corridor grids at all resorts and write summary + detail JSONs."""
     out_dir = Path(out_cycle_dir)
@@ -192,11 +194,14 @@ def build_conus_resort_outputs(
         corridor = parsed_grids.get(resort.region)
         if corridor is not None and _in_bounds(resort.lat, resort.lon, corridor[0]):
             gid = resort.region
-        elif "conus" in parsed_grids:
+        elif "conus" in parsed_grids and _in_bounds(
+            resort.lat, resort.lon, parsed_grids["conus"][0]
+        ):
             gid = "conus"
         else:
             raise ValueError(
-                f"No covering grid for resort {resort.slug!r} (region={resort.region!r})"
+                f"No covering grid for resort {resort.slug!r} "
+                f"(lat={resort.lat}, lon={resort.lon}, region={resort.region!r})"
             )
         assigned_grid[idx] = gid
         grouped_indices[gid].append(idx)
@@ -305,6 +310,7 @@ def build_conus_resort_outputs(
                 "name": resort.name,
                 "state": resort.state,
                 "region": resort.region,
+                "score_region": resort.score_region,
                 "lat": round(resort.lat, 4),
                 "lon": round(resort.lon, 4),
                 "base_ft": int(round(resort.base_ft)),
@@ -346,6 +352,7 @@ def build_conus_resort_outputs(
                 "ptype": _ptype_label(float(ptype[t, i])),
                 "gust_mph": round(float(gust[t, i]), 1),
                 "qpf_in": round(float(qpf[t, i]), 3),
+                "nbm_raw_p50_in": round(float(raw_p50[t, i]), 2),
                 "base": {
                     "p10_in": round(float(band_snow["base"][0][t, i]), 2),
                     "p50_in": round(float(band_snow["base"][1][t, i]), 2),
@@ -371,6 +378,7 @@ def build_conus_resort_outputs(
                 "name": resort.name,
                 "state": resort.state,
                 "region": resort.region,
+                "score_region": resort.score_region,
                 "lat": round(resort.lat, 5),
                 "lon": round(resort.lon, 5),
                 "base_ft": int(round(resort.base_ft)),
@@ -380,6 +388,7 @@ def build_conus_resort_outputs(
                 "grid_id": assigned_grid[i],
             },
             "init_time_utc": init_time_utc,
+            "generated_at_utc": generated_at_utc,
             "windows": windows_detail,
             "steps": steps_detail,
         }

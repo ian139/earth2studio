@@ -1110,7 +1110,7 @@ function summarySnowValue(resort, leadHours, stat = 'p50') {
   if (leadHours <= 24) return pick('24h', totals.snow_24h_in ?? totals.p50_24h_in ?? resort.snow_24h_in);
   if (leadHours <= 72) return pick('72h', totals.snow_72h_in ?? totals.p50_72h_in ?? resort.snow_72h_in);
   if (leadHours <= 168) return pick('7d', totals.snow_7d_in ?? totals.p50_7d_in ?? resort.snow_7d_in);
-  return pick('15d', totals.snow_15d_in ?? totals.p50_15d_in ?? totals.snow_7d_in ?? resort.snow_15d_in);
+  return pick('11d', totals.snow_11d_in ?? totals.p50_11d_in ?? totals.snow_7d_in ?? resort.snow_11d_in);
 }
 
 function resortPriority(r) {

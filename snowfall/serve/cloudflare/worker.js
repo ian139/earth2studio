@@ -151,6 +151,17 @@ async function handleConusRoute(request, url, env) {
     return new Response(request.method === "HEAD" ? null : resp.body, { status: 200, headers });
   }
 
+  if (sub === "scorecard") {
+    const resp = await env.ASSETS.fetch(
+      new Request(new URL("/api/conus/scorecard.json", url.origin), { method: request.method }),
+    );
+    if (!resp.ok) return jsonError("Artifact unavailable", 404);
+    const headers = new Headers();
+    headers.set("content-type", "application/json; charset=utf-8");
+    headers.set("cache-control", CONUS_LATEST_CACHE);
+    return new Response(request.method === "HEAD" ? null : resp.body, { status: 200, headers });
+  }
+
   if (sub.startsWith("resort/")) {
     const slug = sub.slice("resort/".length);
     if (!SLUG_RE.test(slug) || slug.includes("..")) return jsonError("Invalid resort slug", 400);

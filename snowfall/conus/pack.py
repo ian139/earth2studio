@@ -195,7 +195,7 @@ def write_conus_cycle_bundle(
     cycle_data: ConusCycleData,
     out_dir: str | Path,
 ) -> Path:
-    """Write an immutable cycle bundle and atomically advance ``latest.json``."""
+    """Write an immutable cycle bundle without advancing ``latest.json``."""
     root = Path(out_dir)
     cycle_dir = root / "cycles" / cycle_data.cycle_id
     cycle_dir.mkdir(parents=True, exist_ok=True)
@@ -222,13 +222,21 @@ def write_conus_cycle_bundle(
 
     manifest = build_manifest(cycle_data, snow_max_in=snow_max_in)
     _write_json_atomic(cycle_dir / "manifest.json", manifest)
+    return cycle_dir
 
+
+def write_latest_cycle(cycle_dir: str | Path, out_dir: str | Path) -> Path:
+    """Atomically advance ``latest.json`` to a fully written cycle directory."""
+    cycle_path = Path(cycle_dir)
+    manifest = json.loads((cycle_path / "manifest.json").read_text(encoding="utf-8"))
+    cycle_id = str(manifest["cycle_id"])
+    root = Path(out_dir)
     latest = {
-        "cycle_id": cycle_data.cycle_id,
-        "path": f"cycles/{cycle_data.cycle_id}",
+        "cycle_id": cycle_id,
+        "path": f"cycles/{cycle_id}",
         "init_time_utc": manifest["init_time_utc"],
         "generated_at_utc": manifest["generated_at_utc"],
-        "manifest_path": f"cycles/{cycle_data.cycle_id}/manifest.json",
+        "manifest_path": f"cycles/{cycle_id}/manifest.json",
     }
     _write_json_atomic(root / "latest.json", latest)
-    return cycle_dir
+    return root / "latest.json"

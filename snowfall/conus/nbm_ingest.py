@@ -125,6 +125,11 @@ def format_cycle_id(init_time_utc: datetime) -> str:
     return dt.strftime("%Y%m%dT%HZ")
 
 
+def parse_cycle_id(cycle_id: str) -> datetime:
+    """Parse an NBM cycle ID (e.g. ``20261224T00Z``) into a UTC datetime."""
+    return datetime.strptime(cycle_id.strip(), "%Y%m%dT%HZ").replace(tzinfo=UTC)
+
+
 def nbm_grib_url(init_time_utc: datetime, lead_hour: int) -> str:
     """Build the AWS PDS URL for an NBM CONUS core GRIB2 file."""
     dt = init_time_utc.astimezone(UTC)
@@ -394,11 +399,13 @@ def find_latest_nbm_cycle(
     now_utc: datetime | None = None,
     max_lookback_hours: int = 12,
     timeout: float = 10.0,
+    required_lead_hour: int = max(DEFAULT_LEAD_HOURS),
 ) -> tuple[str, datetime]:
-    """Find the latest available NBM CONUS cycle on AWS PDS.
+    """Find the latest complete NBM CONUS cycle on AWS PDS.
 
     Prefers synoptic cycles (00/06/12/18Z) within ``max_lookback_hours``,
-    falling back to the latest hourly cycle if no synoptic cycle is complete.
+    falling back to the latest hourly cycle. A cycle is only considered
+    complete when the final (f264) GRIB file and its .idx sidecar exist.
     """
     base = (now_utc or datetime.now(UTC)).astimezone(UTC)
     base = base.replace(minute=0, second=0, microsecond=0)
@@ -408,8 +415,10 @@ def find_latest_nbm_cycle(
     hourly = [dt for dt in candidates if dt.hour not in _SYNOPTIC_HOURS]
 
     for dt in synoptic + hourly:
-        idx_url = f"{nbm_grib_url(dt, 12)}.idx"
-        if _head_exists(idx_url, timeout=timeout):
+        grib_url = nbm_grib_url(dt, required_lead_hour)
+        if _head_exists(f"{grib_url}.idx", timeout=timeout) and _head_exists(
+            grib_url, timeout=timeout
+        ):
             return format_cycle_id(dt), dt
 
     raise RuntimeError(
@@ -569,13 +578,13 @@ def fetch_nbm_conus_cycle(
         for fut in concurrent.futures.as_completed(idx_futures):
             sub_lh = idx_futures[fut]
             grib_url = nbm_grib_url(init_time_utc, sub_lh)
-            try:
-                idx_text = fut.result()
-            except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError):
-                continue
-            records = parse_idx(idx_text)
+            messages = select_nbm_messages(parse_idx(fut.result()), lead_hours=(sub_lh,))
+            # A missing step would read as zero snow, so an incomplete cycle is an error.
+            missing = {"snow_p50", "qpf"} - {msg.field_name for msg in messages}
+            if missing:
+                raise RuntimeError(f"NBM {cycle_id} f{sub_lh:03d} is missing {sorted(missing)}")
             need_inst = any(is_inst for _, is_inst in sub_lead_targets[sub_lh])
-            for msg in select_nbm_messages(records, lead_hours=(sub_lh,)):
+            for msg in messages:
                 if msg.field_name not in step_fields and not need_inst:
                     continue
                 idx_jobs.append((sub_lh, grib_url, msg))

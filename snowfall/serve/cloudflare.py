@@ -6,6 +6,7 @@ import hashlib
 import json
 import shutil
 import subprocess
+import tempfile
 import urllib.request
 from http.client import HTTPException
 from pathlib import Path
@@ -233,6 +234,15 @@ def build_cloudflare_site(
         conus_files, conus_cycle_id = _copy_conus_artifacts(resolved_conus, out_dir)
         files.update(conus_files)
 
+    # 6. Copy the regional verification scorecard when present.
+    data_dir = Path(store_dir) if store_dir is not None else Path(payloads_dir).parent
+    scorecard_src = data_dir / "na_scorecard.json"
+    if scorecard_src.is_file():
+        files["api/conus/scorecard.json"] = _write_json_strict(
+            out_dir / "api" / "conus" / "scorecard.json",
+            json.loads(scorecard_src.read_text(encoding="utf-8")),
+        )
+
     oversized = [name for name, size in files.items() if size > MAX_CF_ASSET_BYTES]
     if oversized:
         raise ValueError(f"Cloudflare asset limit (25 MiB) exceeded by: {oversized}")
@@ -280,12 +290,23 @@ def deploy_cloudflare_site(
             "wrangler CLI not found in PATH. Install wrangler and run `wrangler login`."
         )
 
-    proc = subprocess.run(  # noqa: S603
-        [wrangler, "deploy", "--config", str(config_path)],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    base_config = json.loads(Path(config_path).read_text(encoding="utf-8"))
+    base_config.setdefault("assets", {})["directory"] = str(Path(out_dir).resolve())
+    if isinstance(base_config.get("main"), str):
+        base_config["main"] = str(
+            (Path(config_path).resolve().parent / base_config["main"]).resolve()
+        )
+    with tempfile.TemporaryDirectory(prefix="snowfall-wrangler-") as tmp_dir:
+        deploy_config = Path(tmp_dir) / "wrangler.json"
+        deploy_config.write_text(
+            json.dumps(base_config, indent=2) + "\n", encoding="utf-8"
+        )
+        proc = subprocess.run(  # noqa: S603
+            [wrangler, "deploy", "--config", str(deploy_config)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
     summary["returncode"] = proc.returncode
     summary["stdout"] = proc.stdout
     summary["stderr"] = proc.stderr

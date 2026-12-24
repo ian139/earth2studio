@@ -611,6 +611,34 @@ class _UIRequestHandler(BaseHTTPRequestHandler):
             return False
         sub = route.removeprefix("/api/conus/")
 
+        if sub == "scorecard":
+            store_dir = self.server.store_dir
+            scorecard_path = Path(store_dir) / "na_scorecard.json" if store_dir is not None else None
+            if scorecard_path is None or not scorecard_path.is_file():
+                self._send_json(
+                    HTTPStatus.NOT_FOUND,
+                    {"error": "not_found", "path": "na_scorecard.json"},
+                    head_only=head_only,
+                )
+                return True
+            try:
+                body = scorecard_path.read_bytes()
+            except OSError:
+                self._send_json(
+                    HTTPStatus.NOT_FOUND,
+                    {"error": "not_found", "path": "na_scorecard.json"},
+                    head_only=head_only,
+                )
+                return True
+            self._send_bytes(
+                HTTPStatus.OK,
+                body,
+                "application/json; charset=utf-8",
+                head_only=head_only,
+                cache_control="public, max-age=60, stale-while-revalidate=300",
+            )
+            return True
+
         if sub in ("manifest", "summary"):
             cycle_dir = self._resolve_conus_cycle_dir()
             if cycle_dir is None:

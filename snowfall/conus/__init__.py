@@ -15,6 +15,7 @@ from snowfall.conus.nbm_ingest import (
     derive_slr,
     fetch_nbm_conus_cycle,
     find_latest_nbm_cycle,
+    parse_cycle_id,
     parse_idx,
     select_nbm_messages,
 )
@@ -25,6 +26,7 @@ from snowfall.conus.pack import (
     encode_phase_env_rgba8,
     encode_snow_qpf_rgba8,
     write_conus_cycle_bundle,
+    write_latest_cycle,
 )
 from snowfall.conus.regions import CONUS_GRIDS, CORRIDOR_IDS, DEFAULT_LAYERS, GridSpec
 
@@ -50,7 +52,9 @@ __all__ = [
     "encode_snow_qpf_rgba8",
     "fetch_nbm_conus_cycle",
     "find_latest_nbm_cycle",
+    "parse_cycle_id",
     "parse_idx",
     "select_nbm_messages",
     "write_conus_cycle_bundle",
+    "write_latest_cycle",
 ]

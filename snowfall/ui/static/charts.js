@@ -24,7 +24,7 @@ export const TOTAL_WINDOWS = [
   { key: '24h', lead: 24, label: '24 h' },
   { key: '72h', lead: 72, label: '72 h' },
   { key: '7d', lead: 168, label: '7 days' },
-  { key: '15d', lead: 264, label: '11 days' },
+  { key: '11d', lead: 264, label: '11 days' },
 ];
 
 const PRECIP_COLOR = {
@@ -70,9 +70,9 @@ const cumulativeCache = new WeakMap();
 /**
  * Cumulative snowfall after each timeline step, as `{p10,p50,p90}[band][step]`.
  *
- * Percentiles do not add: summing 6 h P90s overstates a 15-day P90 several
+ * Percentiles do not add: summing 6 h P90s overstates an 11-day P90 several
  * times over. The published window totals are computed from ensemble sums, so
- * the curve is pinned to them at 24 h / 72 h / 7 d / 15 d and the 6 h values
+ * the curve is pinned to them at 24 h / 72 h / 7 d / 11 d and the 6 h values
  * only set its shape in between.
  */
 export function cumulativeSeries(resort) {

@@ -94,5 +94,6 @@ def test_launchd_plist_is_valid_xml() -> None:
     plist_path = Path("snowfall/serve/com.ski-tracker.snowfall.plist")
     data = plistlib.loads(plist_path.read_bytes())
     assert data["Label"] == "com.ski-tracker.snowfall"
-    assert "run-forecast" in data["ProgramArguments"]
-    assert len(data["StartCalendarInterval"]) == 2
+    assert "run_scheduled_forecast.sh" in data["ProgramArguments"][-1]
+    assert data["StartInterval"] == 3600
+    assert data["EnvironmentVariables"]["SNOWFALL_DEPLOY"] == "1"

@@ -1,4 +1,4 @@
-"""Unit tests for nationwide US resort catalog and CONUS grid sampling/outputs."""
+"""Unit tests for the North America resort catalog and CONUS grid sampling/outputs."""
 
 from __future__ import annotations
 
@@ -8,75 +8,130 @@ import time
 from pathlib import Path
 
 import numpy as np
+import pytest
 
 from snowfall.conus.resorts import build_conus_resort_outputs, sample_grid_at_resorts
-from snowfall.nationwide import USResort, load_us_resorts
+from snowfall.nationwide import NAResort, load_na_resorts
+from snowfall.regions import NA_REGIONS
 
 
-def test_load_us_resorts_synthetic_json(tmp_path: Path) -> None:
+def test_load_na_resorts_real_catalog_includes_canada() -> None:
+    resorts = load_na_resorts(allow_elevation_fetch=False)
+    assert len(resorts) == 391
+    assert len({r.slug for r in resorts}) == 391
+    assert sum(1 for r in resorts if r.state in {"AB", "BC", "ON", "QC"}) == 54
+    for r in resorts:
+        assert r.region in {
+            "pnw",
+            "sierra",
+            "wasatch_tetons",
+            "colorado_rockies",
+            "northern_rockies",
+            "northeast",
+            "midwest",
+            "southeast",
+            "canadian_rockies",
+            "other",
+        }
+        assert r.score_region in NA_REGIONS
+        assert 0.0 <= r.base_ft < r.mid_ft < r.summit_ft
+
+    by_slug = {r.slug: r for r in resorts}
+    whistler = by_slug["whistler-blackcomb"]
+    assert (whistler.state, whistler.region, whistler.score_region) == (
+        "BC",
+        "canadian_rockies",
+        "bc_coast",
+    )
+    calabogie = by_slug["calabogie-peaks"]
+    assert (calabogie.state, calabogie.region, calabogie.score_region) == (
+        "ON",
+        "other",
+        "ontario",
+    )
+    powder_king = by_slug["powder-king"]
+    assert (powder_king.region, powder_king.score_region) == ("other", "bc_coast")
+    quebec_corridor = by_slug["mont-orford"]
+    assert (quebec_corridor.state, quebec_corridor.region, quebec_corridor.score_region) == (
+        "QC",
+        "northeast",
+        "quebec",
+    )
+    # The 7 resorts without scraped elevation stats get ordered backfill/fallback values.
+    woodbury = by_slug["woodbury-ski-area"]
+    assert 0.0 <= woodbury.base_ft < woodbury.mid_ft < woodbury.summit_ft
+
+
+def test_load_na_resorts_synthetic_json_and_fallback(tmp_path: Path) -> None:
     resorts_file = tmp_path / "resorts.json"
     resorts_file.write_text(
         json.dumps(
             [
-                # Pilot resort: should merge accurate name and elevations
+                # Pilot resort: should merge catalog_na name and elevations
                 {"id": "alta-ski-area", "lat": 40.5736, "lon": -111.6358, "region": "UT"},
-                # Non-pilot CONUS resorts
-                {"id": "mt-baker-ski-area", "lat": 48.857, "lon": -121.665, "region": "WA"},
-                {"id": "heavenly-mountain", "lat": 38.935, "lon": -119.940, "region": "CA"},
-                {"id": "vail-mountain", "lat": 39.640, "lon": -106.374, "region": "CO"},
-                {"id": "big-sky-resort", "lat": 45.285, "lon": -111.401, "region": "MT"},
-                {"id": "sugarloaf", "lat": 45.031, "lon": -70.313, "region": "ME"},
-                {"id": "lutsen-mountains", "lat": 47.663, "lon": -90.713, "region": "MN"},
-                {"id": "snowshoe-mountain", "lat": 38.412, "lon": -79.994, "region": "WV"},
-                # Canadian resorts: always excluded
+                # Synthetic non-pilot resorts use fallback titles / elevations
+                {"id": "test-baker", "lat": 48.857, "lon": -121.665, "region": "WA"},
+                {"id": "test-heavenly", "lat": 38.935, "lon": -119.940, "region": "CA"},
+                {"id": "test-vail", "lat": 39.640, "lon": -106.374, "region": "CO"},
+                {"id": "test-big-sky", "lat": 45.285, "lon": -111.401, "region": "MT"},
+                {"id": "test-sugarloaf", "lat": 45.031, "lon": -70.313, "region": "ME"},
+                {"id": "test-lutsen", "lat": 47.663, "lon": -90.713, "region": "MN"},
+                {"id": "test-snowshoe", "lat": 38.412, "lon": -79.994, "region": "WV"},
+                # Canadian resorts are included in their map corridors
                 {"id": "whistler-blackcomb", "lat": 50.116, "lon": -122.957, "region": "BC"},
                 {"id": "lake-louise", "lat": 51.453, "lon": -116.131, "region": "AB"},
-                # Alaska resort: excluded when conus_only=True, kept when False
+                {"id": "test-quebec", "lat": 45.6, "lon": -75.85, "region": "QC"},
+                {"id": "test-ontario", "lat": 45.27, "lon": -76.78, "region": "ON"},
+                # Unsupported / out-of-coverage state is excluded
                 {"id": "alyeska-resort", "lat": 60.970, "lon": -149.098, "region": "AK"},
             ]
         ),
         encoding="utf-8",
     )
 
-    conus = load_us_resorts(resorts_file, conus_only=True)
-    by_slug = {r.slug: r for r in conus}
-    assert "whistler-blackcomb" not in by_slug
-    assert "lake-louise" not in by_slug
+    loaded = load_na_resorts(resorts_file, allow_elevation_fetch=False)
+    by_slug = {r.slug: r for r in loaded}
     assert "alyeska-resort" not in by_slug
-    assert len(conus) == 8
+    assert len(loaded) == 12
 
     alta = by_slug["alta-ski-area"]
     assert alta.is_pilot is True
     assert alta.name == "Alta Ski Area"
     assert alta.region == "wasatch_tetons"
+    assert alta.score_region == "wasatch"
     assert alta.base_ft == 8538.0
     assert alta.summit_ft == 10553.0
 
-    baker = by_slug["mt-baker-ski-area"]
+    baker = by_slug["test-baker"]
     assert baker.is_pilot is False
-    assert baker.name == "Mt. Baker Ski Area"
+    assert baker.name == "Test Baker"
     assert baker.region == "pnw"
-    assert by_slug["heavenly-mountain"].region == "sierra"
-    assert by_slug["vail-mountain"].region == "colorado_rockies"
-    assert by_slug["big-sky-resort"].region == "northern_rockies"
-    assert by_slug["sugarloaf"].region == "northeast"
-    assert by_slug["lutsen-mountains"].region == "midwest"
-    assert by_slug["snowshoe-mountain"].region == "southeast"
+    assert baker.score_region == "pacific_northwest"
+    assert by_slug["test-heavenly"].region == "sierra"
+    assert by_slug["test-vail"].region == "colorado_rockies"
+    assert by_slug["test-big-sky"].region == "northern_rockies"
+    assert by_slug["test-sugarloaf"].region == "northeast"
+    assert by_slug["test-lutsen"].region == "midwest"
+    assert by_slug["test-snowshoe"].region == "southeast"
 
-    with_ak = load_us_resorts(resorts_file, conus_only=False)
-    ak_by_slug = {r.slug: r for r in with_ak}
-    assert "alyeska-resort" in ak_by_slug
-    assert ak_by_slug["alyeska-resort"].region == "alaska"
-    assert "whistler-blackcomb" not in ak_by_slug
+    assert by_slug["whistler-blackcomb"].region == "canadian_rockies"
+    assert by_slug["whistler-blackcomb"].score_region == "bc_coast"
+    assert by_slug["lake-louise"].region == "canadian_rockies"
+    assert by_slug["lake-louise"].score_region == "canadian_rockies"
+    assert by_slug["test-quebec"].region == "northeast"
+    assert by_slug["test-quebec"].score_region == "quebec"
+    assert by_slug["test-ontario"].region == "other"
+    assert by_slug["test-ontario"].score_region == "ontario"
 
 
-def test_load_us_resorts_fallback_when_missing(tmp_path: Path) -> None:
+def test_load_na_resorts_fallback_when_missing(tmp_path: Path) -> None:
     missing_path = tmp_path / "does_not_exist.json"
-    resorts = load_us_resorts(missing_path)
+    resorts = load_na_resorts(missing_path)
     assert len(resorts) == 24
     assert all(r.is_pilot for r in resorts)
     assert {r.state for r in resorts} == {"UT", "VT"}
     assert {r.region for r in resorts} == {"wasatch_tetons", "northeast"}
+    assert {r.score_region for r in resorts} == {"wasatch", "green_mountains"}
 
 
 def test_sample_grid_at_resorts_bilinear_linear_ramp() -> None:
@@ -94,10 +149,10 @@ def test_sample_grid_at_resorts_bilinear_linear_ramp() -> None:
     ).astype(np.float32)
 
     resorts = [
-        USResort("p0", "P0", "CO", "colorado_rockies", 40.0, -110.0, 8000, 9500, 11000),
-        USResort("p1", "P1", "CO", "colorado_rockies", 44.0, -106.0, 8000, 9500, 11000),
-        USResort("p2", "P2", "CO", "colorado_rockies", 41.3, -108.7, 8000, 9500, 11000),
-        USResort("p3", "P3", "CO", "colorado_rockies", 43.25, -106.4, 8000, 9500, 11000),
+        NAResort("p0", "P0", "CO", "colorado_rockies", "colorado_rockies", 40.0, -110.0, 8000, 9500, 11000),
+        NAResort("p1", "P1", "CO", "colorado_rockies", "colorado_rockies", 44.0, -106.0, 8000, 9500, 11000),
+        NAResort("p2", "P2", "CO", "colorado_rockies", "colorado_rockies", 41.3, -108.7, 8000, 9500, 11000),
+        NAResort("p3", "P3", "CO", "colorado_rockies", "colorado_rockies", 43.25, -106.4, 8000, 9500, 11000),
     ]
 
     t0 = time.perf_counter()
@@ -118,11 +173,12 @@ def test_build_conus_resort_outputs_300_resorts(tmp_path: Path) -> None:
     n_resorts = 300
     regions = ("pnw", "sierra", "wasatch_tetons", "colorado_rockies", "northern_rockies", "northeast")
     resorts = [
-        USResort(
+        NAResort(
             slug=f"resort-{i:03d}",
             name=f"Resort {i:03d}",
             state="UT" if regions[i % len(regions)] == "wasatch_tetons" else "CO",
             region=regions[i % len(regions)],
+            score_region="wasatch" if regions[i % len(regions)] == "wasatch_tetons" else "colorado_rockies",
             lat=38.0 + (i % 10) * 0.5,
             lon=-115.0 + (i // 10) * 0.4,
             base_ft=6500.0,
@@ -133,7 +189,7 @@ def test_build_conus_resort_outputs_300_resorts(tmp_path: Path) -> None:
         for i in range(n_resorts)
     ]
 
-    lead_hours = [6, 12, 24, 48, 72, 120, 168, 240, 360]
+    lead_hours = [6, 12, 24, 48, 72, 120, 168, 240, 264]
     valid_times = [f"2026-12-24T{lh % 24:02d}:00:00Z" for lh in lead_hours]
     t_len = len(lead_hours)
 
@@ -165,6 +221,7 @@ def test_build_conus_resort_outputs_300_resorts(tmp_path: Path) -> None:
         init_time_utc="2026-12-24T00:00:00Z",
         resorts=resorts,
         out_cycle_dir=out_dir,
+        generated_at_utc="2026-12-24T01:00:00Z",
     )
 
     assert stats["resort_count"] == n_resorts
@@ -176,10 +233,10 @@ def test_build_conus_resort_outputs_300_resorts(tmp_path: Path) -> None:
     summary = json.loads(raw_summary_bytes)
     assert len(summary) == n_resorts
     for row in summary:
-        for win in ("24h", "72h", "7d", "15d"):
+        for win in ("24h", "72h", "7d", "11d"):
             t = row["totals"][win]
             assert 0.0 <= t["p10"] <= t["p50"] <= t["p90"]
-        assert row["totals"]["24h"]["p50"] <= row["totals"]["72h"]["p50"] <= row["totals"]["7d"]["p50"] <= row["totals"]["15d"]["p50"]
+        assert row["totals"]["24h"]["p50"] <= row["totals"]["72h"]["p50"] <= row["totals"]["7d"]["p50"] <= row["totals"]["11d"]["p50"]
 
     resorts_dir = out_dir / "resorts"
     assert len(list(resorts_dir.glob("*.json"))) == n_resorts
@@ -189,19 +246,22 @@ def test_build_conus_resort_outputs_300_resorts(tmp_path: Path) -> None:
     assert oob_detail["resort"]["grid_id"] == "conus"
     sample_detail = json.loads((resorts_dir / "resort-062.json").read_text(encoding="utf-8"))
     assert sample_detail["resort"]["grid_id"] == "wasatch_tetons"
+    assert sample_detail["resort"]["score_region"] == "wasatch"
     assert sample_detail["init_time_utc"] == "2026-12-24T00:00:00Z"
+    assert sample_detail["generated_at_utc"] == "2026-12-24T01:00:00Z"
     assert len(sample_detail["steps"]) == t_len
     for step in sample_detail["steps"]:
+        assert step["nbm_raw_p50_in"] >= 0.0
         for band in ("base", "mid", "summit"):
             b = step[band]
             assert 0.0 <= b["p10_in"] <= b["p50_in"] <= b["p90_in"]
 
     for row in summary:
-        for win in ("24h", "72h", "7d", "15d"):
+        for win in ("24h", "72h", "7d", "11d"):
             t = row["totals"][win]
             assert "prob_6in" in t
             assert 0.0 <= t["prob_6in"] <= 1.0
-    for win in ("24h", "72h", "7d", "15d"):
+    for win in ("24h", "72h", "7d", "11d"):
         for band in ("base", "mid", "summit"):
             w = sample_detail["windows"][win][band]
             assert "prob_6in" in w
@@ -211,14 +271,40 @@ def test_build_conus_resort_outputs_300_resorts(tmp_path: Path) -> None:
             assert w["prob_6in"] == expected_prob
 
 
+def test_build_conus_resort_outputs_raises_outside_all_grids(tmp_path: Path) -> None:
+    resorts = [
+        NAResort("too-far-north", "Too Far North", "BC", "other", "bc_coast", 60.0, -120.0, 3000, 4000, 5000),
+    ]
+    grid = {
+        "snow_p10_in": np.zeros((1, 2, 2), dtype=np.float32),
+        "snow_p50_in": np.ones((1, 2, 2), dtype=np.float32),
+        "snow_p90_in": np.full((1, 2, 2), 2.0, dtype=np.float32),
+        "qpf_in": np.ones((1, 2, 2), dtype=np.float32),
+        "snow_level_ft": np.full((1, 2, 2), 5000.0, dtype=np.float32),
+        "slr": np.full((1, 2, 2), 10.0, dtype=np.float32),
+        "ptype": np.full((1, 2, 2), 255.0, dtype=np.float32),
+        "gust_mph": np.full((1, 2, 2), 15.0, dtype=np.float32),
+    }
+    with pytest.raises(ValueError, match="No covering grid"):
+        build_conus_resort_outputs(
+            conus_grids_dict={"conus": {"bounds": [[24.0, -125.5], [50.0, -66.5]], "fields": grid}},
+            lead_hours=[6],
+            valid_times_utc=["2026-12-24T06:00:00Z"],
+            init_time_utc="2026-12-24T00:00:00Z",
+            resorts=resorts,
+            out_cycle_dir=tmp_path / "out",
+            generated_at_utc="2026-12-24T01:00:00Z",
+        )
+
+
 def test_sample_grid_nearest_preserves_categorical_ptype() -> None:
     bounds = [[40.0, -110.0], [42.0, -108.0]]
     grid = np.array([[[0.0, 85.0], [170.0, 255.0]]], dtype=np.float32)
     resorts = [
-        USResort("r0", "R0", "CO", "colorado_rockies", 41.9, -109.9, 8000, 9000, 10000),
-        USResort("r1", "R1", "CO", "colorado_rockies", 41.2, -108.8, 8000, 9000, 10000),
-        USResort("r2", "R2", "CO", "colorado_rockies", 40.7, -109.4, 8000, 9000, 10000),
-        USResort("r3", "R3", "CO", "colorado_rockies", 40.1, -108.1, 8000, 9000, 10000),
+        NAResort("r0", "R0", "CO", "colorado_rockies", "colorado_rockies", 41.9, -109.9, 8000, 9000, 10000),
+        NAResort("r1", "R1", "CO", "colorado_rockies", "colorado_rockies", 41.2, -108.8, 8000, 9000, 10000),
+        NAResort("r2", "R2", "CO", "colorado_rockies", "colorado_rockies", 40.7, -109.4, 8000, 9000, 10000),
+        NAResort("r3", "R3", "CO", "colorado_rockies", "colorado_rockies", 40.1, -108.1, 8000, 9000, 10000),
     ]
     sampled = sample_grid_at_resorts(bounds, grid, resorts, method="nearest")
     assert sampled.shape == (1, 4)
@@ -228,8 +314,8 @@ def test_sample_grid_nearest_preserves_categorical_ptype() -> None:
 
 def test_snow_level_zero_and_nan_serialization(tmp_path: Path) -> None:
     resorts = [
-        USResort("sl-zero", "SL Zero", "CO", "colorado_rockies", 40.5, -109.5, 6000, 7500, 9000),
-        USResort("sl-nan", "SL NaN", "CO", "colorado_rockies", 41.5, -108.5, 6000, 7500, 9000),
+        NAResort("sl-zero", "SL Zero", "CO", "colorado_rockies", "colorado_rockies", 40.5, -109.5, 6000, 7500, 9000),
+        NAResort("sl-nan", "SL NaN", "CO", "colorado_rockies", "colorado_rockies", 41.5, -108.5, 6000, 7500, 9000),
     ]
     sl_grid = np.array(
         [
@@ -266,7 +352,15 @@ def test_snow_level_zero_and_nan_serialization(tmp_path: Path) -> None:
             "fields": {**grids["conus"]["fields"], "snow_level_ft": np.zeros((1, 2, 2), dtype=np.float32)},
         }
     }
-    build_conus_resort_outputs(grids_zero, [6], ["2026-12-24T06:00:00Z"], "2026-12-24T00:00:00Z", [resorts[0]], out_zero)
+    build_conus_resort_outputs(
+        grids_zero,
+        [6],
+        ["2026-12-24T06:00:00Z"],
+        "2026-12-24T00:00:00Z",
+        [resorts[0]],
+        out_zero,
+        generated_at_utc="2026-12-24T01:00:00Z",
+    )
     summary_zero = json.loads((out_zero / "summary.json").read_text(encoding="utf-8"))
     detail_zero = json.loads((out_zero / "resorts" / "sl-zero.json").read_text(encoding="utf-8"))
     assert summary_zero[0]["snow_level_ft"] == 0
@@ -279,7 +373,15 @@ def test_snow_level_zero_and_nan_serialization(tmp_path: Path) -> None:
             "fields": {**grids["conus"]["fields"], "snow_level_ft": sl_grid_clean},
         }
     }
-    build_conus_resort_outputs(grids_nan, [6], ["2026-12-24T06:00:00Z"], "2026-12-24T00:00:00Z", [resorts[1]], out_nan)
+    build_conus_resort_outputs(
+        grids_nan,
+        [6],
+        ["2026-12-24T06:00:00Z"],
+        "2026-12-24T00:00:00Z",
+        [resorts[1]],
+        out_nan,
+        generated_at_utc="2026-12-24T01:00:00Z",
+    )
     summary_nan = json.loads((out_nan / "summary.json").read_text(encoding="utf-8"))
     detail_nan = json.loads((out_nan / "resorts" / "sl-nan.json").read_text(encoding="utf-8"))
     assert summary_nan[0]["snow_level_ft"] is None

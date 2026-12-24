@@ -235,7 +235,7 @@ function renderTime() {
     notes.push(
       S.layerTarget === 'places'
         ? 'Cities & mountain passes · Click anywhere'
-        : `${S.conusSummary.length} US resorts · Click anywhere`
+        : `${S.conusSummary.length} resorts · Click anywhere`
     );
   } else {
     const levelNote = missingSnowLevelNote();
@@ -508,7 +508,7 @@ function buildPointForecast(lat, lon, place, sample) {
     };
   });
   const totals = {};
-  for (const [winKey, target] of [['24h', 24], ['72h', 72], ['7d', 168], ['15d', 360]]) {
+  for (const [winKey, target] of [['24h', 24], ['72h', 72], ['7d', 168], ['11d', 264]]) {
     let pick = frames[0];
     for (const f of frames) {
       if (f.lead_hours <= target) pick = f;
@@ -726,7 +726,7 @@ function normalizeConusDetail(detail, slug) {
   const elevations = {};
   for (const band of ['base', 'mid', 'summit']) {
     const totals = {};
-    for (const winKey of ['24h', '72h', '7d', '15d']) {
+    for (const winKey of ['24h', '72h', '7d', '11d']) {
       const w = windows[winKey]?.[band];
       if (w) {
         const p10 = toNum(w.p10_in ?? w.p10) ?? 0;

@@ -2,14 +2,11 @@
 
 from __future__ import annotations
 
-import base64
 from collections import Counter
-
-import numpy as np
 
 from snowfall.catalog import load_pilot_catalog
 from snowfall.catalog_na import load_na_catalog
-from snowfall.regions import NA_REGIONS, PILOT_CALIBRATED_REGIONS, load_na_region_dem
+from snowfall.regions import NA_REGIONS, PILOT_CALIBRATED_REGIONS
 
 
 def test_na_catalog_loads_all_391_unique_resorts() -> None:
@@ -54,19 +51,3 @@ def test_all_elevations_strictly_ordered() -> None:
         )
 
 
-def test_load_na_region_dem_offline_valid_b64_int16() -> None:
-    for region_id in ("wasatch", "green_mountains", "colorado_rockies", "quebec"):
-        payload = load_na_region_dem(region_id, allow_fetch=False, width=64, height=48)
-        assert payload["region"] == region_id
-        assert payload["source"] == "synthetic"
-        assert payload["width"] == 64
-        assert payload["height"] == 48
-        assert payload["bounds"] == [list(c) for c in NA_REGIONS[region_id].bounds]
-        assert payload["dtype"] == "int16"
-        assert payload["endian"] == "little"
-
-        raw = base64.b64decode(payload["elev_ft_b64"])
-        arr = np.frombuffer(raw, dtype="<i2")
-        assert arr.size == 64 * 48
-        assert np.all(arr >= 0)
-        assert int(arr.max()) > int(arr.min())

@@ -5,10 +5,12 @@ from __future__ import annotations
 import gzip
 import json
 import time
+import urllib.error
 from datetime import UTC, datetime
 from pathlib import Path
 
 import numpy as np
+import pytest
 from pyproj import Proj
 
 from snowfall.conus.lut import (
@@ -25,6 +27,7 @@ from snowfall.conus.nbm_ingest import (
     ConusGridData,
     derive_ptype,
     derive_slr,
+    find_latest_nbm_cycle,
     parse_idx,
     select_nbm_messages,
 )
@@ -34,6 +37,7 @@ from snowfall.conus.pack import (
     encode_phase_env_rgba8,
     encode_snow_qpf_rgba8,
     write_conus_cycle_bundle,
+    write_latest_cycle,
 )
 from snowfall.conus.regions import CONUS_GRIDS, CORRIDOR_IDS
 
@@ -410,6 +414,44 @@ def test_write_conus_cycle_bundle(tmp_path: Path) -> None:
     np.testing.assert_allclose(dqpf[0], qpf[0], atol=0.05)
     np.testing.assert_allclose(dqpf[1], qpf[1], atol=0.05)
 
-    latest = json.loads((tmp_path / "latest.json").read_text(encoding="utf-8"))
+    assert not (tmp_path / "latest.json").exists()
+    latest_path = write_latest_cycle(cycle_dir, tmp_path)
+    assert latest_path == tmp_path / "latest.json"
+    latest = json.loads(latest_path.read_text(encoding="utf-8"))
     assert latest["cycle_id"] == "20261224T00Z"
     assert latest["manifest_path"] == "cycles/20261224T00Z/manifest.json"
+
+
+@pytest.mark.parametrize("failure", ["unreachable", "empty_index"])
+def test_incomplete_cycle_raises_instead_of_forecasting_zero_snow(monkeypatch, failure) -> None:
+    import snowfall.conus.nbm_ingest as nbm_ingest
+
+    def fake_text(url: str, timeout: float = 30.0) -> str:
+        if failure == "unreachable":
+            raise urllib.error.URLError("offline")
+        return ""
+
+    monkeypatch.setattr(nbm_ingest, "_fetch_text", fake_text)
+    cycle = ("20261224T00Z", datetime(2026, 12, 24, tzinfo=UTC))
+    with pytest.raises((RuntimeError, urllib.error.URLError)):
+        nbm_ingest.fetch_nbm_conus_cycle(lead_hours=(6, 12), corridors=(), cycle=cycle)
+
+
+def test_find_latest_nbm_cycle_requires_f264(monkeypatch) -> None:
+    import snowfall.conus.nbm_ingest as nbm_ingest
+
+    now = datetime(2026, 12, 24, 7, 0, tzinfo=UTC)
+    seen: list[str] = []
+
+    def fake_head(url: str, timeout: float = 10.0) -> bool:
+        seen.append(url)
+        # Only the 00Z cycle has a complete f264 GRIB file.
+        return "blend.t00z.core.f264" in url
+
+    monkeypatch.setattr(nbm_ingest, "_head_exists", fake_head)
+    cycle_id, init_time = find_latest_nbm_cycle(now_utc=now, max_lookback_hours=12)
+    assert cycle_id == "20261224T00Z"
+    assert init_time == datetime(2026, 12, 24, 0, 0, tzinfo=UTC)
+    assert any("blend.t00z.core.f264" in url for url in seen)
+    # 06Z is newer but lacks f264, so it must not be selected.
+    assert any("blend.t06z" in url for url in seen)

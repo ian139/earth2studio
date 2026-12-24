@@ -186,9 +186,7 @@ def test_check_launchd_health_real_plist() -> None:
     assert result["passed"] is True
     assert result["errors"] == []
     assert result["label"] == "com.ski-tracker.snowfall"
-    assert "run-forecast" in result["program_arguments"]
-    assert len(result["schedule"]) == 2
-    assert abs(result["schedule"][1]["Hour"] - result["schedule"][0]["Hour"]) == 12
+    assert result["start_interval_s"] == 3600
     assert isinstance(result["installed"], bool)
 
 
@@ -198,7 +196,7 @@ def test_check_launchd_health_broken_plist(tmp_path: Path) -> None:
         "Label": "",
         "WorkingDirectory": str(tmp_path / "does-not-exist"),
         "ProgramArguments": [str(tmp_path / "missing-python"), "-m", "snowfall.cli", "status"],
-        "StartCalendarInterval": [{"Hour": 3, "Minute": 0}],
+        "StartInterval": 86400,
     }
     broken_path.write_bytes(plistlib.dumps(broken_data))
 
@@ -206,30 +204,9 @@ def test_check_launchd_health_broken_plist(tmp_path: Path) -> None:
     assert result["passed"] is False
     assert any("Label" in err for err in result["errors"])
     assert any("WorkingDirectory" in err for err in result["errors"])
-    assert any("Python executable" in err for err in result["errors"])
-    assert any("run-forecast" in err for err in result["errors"])
-    assert any("StartCalendarInterval" in err for err in result["errors"])
-
-    # Also verify non-12h cadence fails
-    bad_cadence_path = tmp_path / "bad_cadence.plist"
-    bad_cadence_data = {
-        "Label": "com.ski-tracker.test",
-        "WorkingDirectory": str(tmp_path),
-        "ProgramArguments": [
-            "/Users/ian/Projects/earth2studio/.venv/bin/python",
-            "-m",
-            "snowfall.cli",
-            "run-forecast",
-        ],
-        "StartCalendarInterval": [
-            {"Hour": 2, "Minute": 30},
-            {"Hour": 8, "Minute": 30},
-        ],
-    }
-    bad_cadence_path.write_bytes(plistlib.dumps(bad_cadence_data))
-    cadence_result = check_launchd_health(bad_cadence_path)
-    assert cadence_result["passed"] is False
-    assert any("12 hours apart" in err for err in cadence_result["errors"])
+    assert any("Executable does not exist" in err for err in result["errors"])
+    assert any("run_scheduled_forecast.sh" in err for err in result["errors"])
+    assert any("StartInterval" in err for err in result["errors"])
 
 
 def test_build_r2_upload_plan_sha256_and_cache_headers(tmp_path: Path) -> None:
