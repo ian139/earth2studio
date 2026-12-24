@@ -44,6 +44,7 @@ from snowfall.backtest.expand import (
 )
 from snowfall.backtest.pipeline import _rh_from_t_td, _stull_wet_bulb_c, build_pilot_dataset
 from snowfall.backtest.score import REPORTS_DIR, _compute_crps_array, git_short_commit
+from snowfall.backtest.site_current import build_site_current_windows
 from snowfall.backtest.terrain_pilot import TERRAIN_PARQUET
 from snowfall.backtest.truth import BACKTEST_DATA_DIR, BacktestStation, fetch_station_ghcn, load_truth
 from snowfall.backtest.windows import (
@@ -52,18 +53,41 @@ from snowfall.backtest.windows import (
     NBM_ONLY_REGIONS,
     WINDOWS_DAYS,
     build_window_dataset,
+    count_window_monotonicity_violations,
+    enforce_window_monotonicity,
     fit_window_hurdle_model,
     predict_window_hurdle_model,
 )
 
+# v1 paths (immutable, preserved untouched)
 FROZEN_JOBLIB = BACKTEST_DATA_DIR / "frozen_model_v1.joblib"
 FROZEN_MANIFEST = BACKTEST_DATA_DIR / "frozen_model_v1_manifest.json"
 LIVE_DIR = BACKTEST_DATA_DIR / "live_forward"
 LIVE_FC_DIR = LIVE_DIR / "forecasts"
 PROSPECTIVE_CSV = REPORTS_DIR / "prospective_scores.csv"
 
+# v2 paths (never mixed with v1)
+FROZEN_JOBLIB_V2 = BACKTEST_DATA_DIR / "frozen_model_v2.joblib"
+FROZEN_MANIFEST_V2 = BACKTEST_DATA_DIR / "frozen_model_v2_manifest.json"
+LIVE_FC_DIR_V2 = LIVE_DIR / "forecasts_v2"
+PROSPECTIVE_CSV_V2 = REPORTS_DIR / "prospective_scores_v2.csv"
+
+_V2_MONOTONIC_TRIPLETS: list[tuple[str, str, str, str | None]] = [
+    ("snow_p10_in", "snow_p50_in", "snow_p90_in", "snow_in"),
+    ("nbm_err_p10_in", "nbm_err_p50_in", "nbm_err_p90_in", "nbm_total_in"),
+    ("routed_p10_in", "routed_p50_in", "routed_p90_in", "routed_snow_in"),
+]
+
 HISTORICAL_CUTOFF_UTC = "2026-05-31T23:59:59Z"
 PROSPECTIVE_START_UTC = "2026-12-25T12:00:00Z"
+
+
+def _paths_for_version(version: str) -> tuple[Path, Path, Path, Path]:
+    if version == "v1":
+        return FROZEN_JOBLIB, FROZEN_MANIFEST, LIVE_FC_DIR, PROSPECTIVE_CSV
+    if version == "v2":
+        return FROZEN_JOBLIB_V2, FROZEN_MANIFEST_V2, LIVE_FC_DIR_V2, PROSPECTIVE_CSV_V2
+    raise ValueError(f"Unsupported version: {version!r}")
 
 
 def _load_all_stations() -> pd.DataFrame:
@@ -234,25 +258,119 @@ def freeze_model_v1(alphas: dict[int, float] | None = None) -> dict[str, Any]:
     return manifest
 
 
-def issue_live_forecast(init_ymd: str | None = None) -> Path:
+def freeze_model_v2(
+    *,
+    train_scope: str = "all_5",
+    storm_weight: float = 0.50,
+    storm_thr: float = 3.0,
+    alphas: dict[int, float] | None = None,
+) -> dict[str, Any]:
+    """Freeze v2 direct 1/3/7/11d models (monotonicity + distributional storm fix + PNW->NBM)."""
+    if alphas is None:
+        alphas = {1: 0.0, 3: 0.0, 7: 0.0, 11: 0.0}
+    if train_scope not in ("all_5", "model_regions_only"):
+        raise ValueError(f"Invalid train_scope: {train_scope!r}")
+
+    p_df = build_pilot_dataset()
+    b1_df = build_batch_dataset(
+        BATCH1_STATIONS_PARQUET, BATCH1_TRUTH_PARQUET, BATCH1_SPLITS_JSON, BATCH1_FORECASTS_DIR
+    )
+    all_hist = pd.concat([p_df, b1_df], ignore_index=True)
+    all_hist = all_hist[pd.to_datetime(all_hist["valid_end_utc"], utc=True) <= pd.Timestamp(HISTORICAL_CUTOFF_UTC)].copy()
+    if train_scope == "model_regions_only":
+        all_hist = all_hist[all_hist["region"].isin(MODEL_REGIONS)].copy()
+
+    bundles: dict[int, dict[str, Any]] = {}
+    for w in WINDOWS_DAYS:
+        wdf = build_window_dataset(all_hist, w, require_obs=True)
+        print(
+            f"[freeze-v2] Fitting window W={w}d on {len(wdf)} rows "
+            f"(scope={train_scope}, storm_weight={storm_weight}, storm_thr={storm_thr}, alpha={alphas[w]})",
+            flush=True,
+        )
+        bundles[w] = fit_window_hurdle_model(wdf, window_days=w, bigstorm_alpha=alphas[w])
+        # Always fit nbm_err_table on ALL 5 regions so CO/Sierra/PNW have complete empirical ranges.
+        if train_scope == "model_regions_only":
+            full_hist = pd.concat([p_df, b1_df], ignore_index=True)
+            full_hist = full_hist[pd.to_datetime(full_hist["valid_end_utc"], utc=True) <= pd.Timestamp(HISTORICAL_CUTOFF_UTC)].copy()
+            full_wdf = build_window_dataset(full_hist, w, require_obs=True)
+            from snowfall.backtest.baselines_err import fit_nbm_err_range_table
+            bundles[w]["nbm_err_table"] = fit_nbm_err_range_table(
+                full_wdf, target_col="obs_total_in", nbm_col="nbm_total_in",
+                group_col=None, window_days=w,
+            )
+
+    routing = {
+        **{r: "frozen_model_v2" for r in MODEL_REGIONS},
+        **{r: "nbm" for r in NBM_ONLY_REGIONS},
+    }
+    payload = {
+        "version": "frozen_model_v2",
+        "frozen_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "historical_cutoff_utc": HISTORICAL_CUTOFF_UTC,
+        "prospective_start_utc": PROSPECTIVE_START_UTC,
+        "routing": routing,
+        "train_scope": train_scope,
+        "storm_weight": float(storm_weight),
+        "storm_thr": float(storm_thr),
+        "monotonic_across_windows": True,
+        "storm_fix_shifts_quantiles": True,
+        "alphas": alphas,
+        "windows": bundles,
+    }
+    BACKTEST_DATA_DIR.mkdir(parents=True, exist_ok=True)
+    joblib.dump(payload, FROZEN_JOBLIB_V2, compress=3)
+    sha256 = hashlib.sha256(FROZEN_JOBLIB_V2.read_bytes()).hexdigest()
+
+    manifest = {
+        "version": "frozen_model_v2",
+        "frozen_at_utc": payload["frozen_at_utc"],
+        "git_commit": git_short_commit(),
+        "joblib_path": str(FROZEN_JOBLIB_V2),
+        "joblib_sha256": sha256,
+        "joblib_bytes": FROZEN_JOBLIB_V2.stat().st_size,
+        "historical_cutoff_utc": HISTORICAL_CUTOFF_UTC,
+        "prospective_start_utc": PROSPECTIVE_START_UTC,
+        "routing": routing,
+        "train_scope": train_scope,
+        "storm_weight": float(storm_weight),
+        "storm_thr": float(storm_thr),
+        "monotonic_across_windows": True,
+        "storm_fix_shifts_quantiles": True,
+        "bigstorm_alphas": {str(k): v for k, v in alphas.items()},
+        "windows_days": list(WINDOWS_DAYS),
+        "features_by_window": {str(w): bundles[w]["feat_cols"] for w in WINDOWS_DAYS},
+    }
+    FROZEN_MANIFEST_V2.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    print(f"[freeze-v2] Wrote {FROZEN_JOBLIB_V2} ({manifest['joblib_bytes']} bytes, sha256={sha256[:16]}...)", flush=True)
+    return manifest
+
+
+def issue_live_forecast(init_ymd: str | None = None, *, version: str = "v2") -> Path:
     """Fetch today's live 12Z NBM/HRRR/GFS/IFS cycle and write immutable prospective forecast."""
-    if not FROZEN_JOBLIB.exists():
-        raise SystemExit(f"Frozen model missing: {FROZEN_JOBLIB}. Run `freeze` first.")
-    bundle = joblib.load(FROZEN_JOBLIB)
+    joblib_path, _, fc_dir, _ = _paths_for_version(version)
+    if not joblib_path.exists():
+        raise SystemExit(f"Frozen model missing: {joblib_path}. Run `freeze --version {version}` first.")
+    bundle = joblib.load(joblib_path)
     routing: dict[str, str] = bundle["routing"]
+    storm_weight = float(bundle.get("storm_weight", 0.50))
+    storm_thr = float(bundle.get("storm_thr", 3.0))
 
     if init_ymd is None:
         init_ymd = datetime.now(timezone.utc).strftime("%Y%m%d")
     cycle_id = f"{init_ymd}T12Z"
-    LIVE_FC_DIR.mkdir(parents=True, exist_ok=True)
-    out_path = LIVE_FC_DIR / f"{cycle_id}.parquet"
+    fc_dir.mkdir(parents=True, exist_ok=True)
+    out_path = fc_dir / f"{cycle_id}.parquet"
+    if out_path.exists():
+        print(f"[live-{version}] Snapshot already exists (immutable): {out_path}", flush=True)
+        return out_path
 
     stations_df = _load_all_stations()
     elev_df = _load_all_elevations(stations_df)
     lats = stations_df["lat"].to_numpy(dtype=np.float64)
     lons = stations_df["lon"].to_numpy(dtype=np.float64)
 
-    print(f"[live] Fetching live cycle {cycle_id} for {len(stations_df)} stations...", flush=True)
+    print(f"[live-{version}] Fetching live cycle {cycle_id} for {len(stations_df)} stations...", flush=True)
     nbm_rows = _fetch_nbm_cycle(init_ymd, stations_df, _GridSampler(lats, lons))
     if not nbm_rows:
         raise RuntimeError(f"Live NBM cycle {cycle_id} returned zero rows!")
@@ -260,7 +378,7 @@ def issue_live_forecast(init_ymd: str | None = None) -> Path:
     gfs_rows = _fetch_gfs_cycle(init_ymd, stations_df, _GridSampler(lats, lons))
     ifs_rows = _fetch_ifs_cycle(init_ymd, stations_df, _GridSampler(lats, lons))
     print(
-        f"[live] Rows fetched: nbm={len(nbm_rows)} hrrr={len(hrrr_rows)} gfs={len(gfs_rows)} ifs={len(ifs_rows)}",
+        f"[live-{version}] Rows fetched: nbm={len(nbm_rows)} hrrr={len(hrrr_rows)} gfs={len(gfs_rows)} ifs={len(ifs_rows)}",
         flush=True,
     )
 
@@ -277,7 +395,9 @@ def issue_live_forecast(init_ymd: str | None = None) -> Path:
         if wdf.empty:
             continue
         wb = bundle["windows"][w]
-        mp = predict_window_hurdle_model(wb, wdf, anchor_nbm_storms=True)
+        mp = predict_window_hurdle_model(
+            wb, wdf, anchor_nbm_storms=True, storm_thr=storm_thr, storm_weight=storm_weight
+        )
         err_pt, err_p10, err_p50, err_p90 = apply_nbm_err_range_table(
             wb["nbm_err_table"], wdf, nbm_col="nbm_total_in"
         )
@@ -285,33 +405,49 @@ def issue_live_forecast(init_ymd: str | None = None) -> Path:
         mp["nbm_err_p10_in"] = err_p10
         mp["nbm_err_p50_in"] = err_p50
         mp["nbm_err_p90_in"] = err_p90
-        mp["routed_model"] = mp["region"].map(lambda r: routing.get(str(r), "nbm"))
 
-        # Apply frozen routing: CO & Sierra stay on NBM (+ empirical error range)
+        # Attach site_current forecast and range (exact production formula)
+        sc = build_site_current_windows(daily, w).rename(
+            columns={
+                "snow_in": "site_snow_in",
+                "snow_p10_in": "site_p10_in",
+                "snow_p50_in": "site_p50_in",
+                "snow_p90_in": "site_p90_in",
+            }
+        )
+        mp = mp.merge(sc, on=["station_id", "init_time_utc"], how="left")
+
+        mp["routed_model"] = mp["region"].map(lambda r: routing.get(str(r), "nbm"))
         is_nbm = mp["routed_model"] == "nbm"
         mp["routed_snow_in"] = np.where(is_nbm, err_pt, mp["snow_in"])
         mp["routed_p10_in"] = np.where(is_nbm, err_p10, mp["snow_p10_in"])
         mp["routed_p50_in"] = np.where(is_nbm, err_p50, mp["snow_p50_in"])
         mp["routed_p90_in"] = np.where(is_nbm, err_p90, mp["snow_p90_in"])
+        mp["model_version"] = version
         mp["cycle_id"] = cycle_id
         mp["issued_at_utc"] = issued_at
         window_preds.append(mp)
 
     full = pd.concat(window_preds, ignore_index=True)
-    # Immutable append-only per cycle_id
-    if out_path.exists():
-        print(f"[live] Snapshot already exists (immutable): {out_path}", flush=True)
-    else:
-        full.to_parquet(out_path, index=False)
-        print(f"[live] Archived prospective forecast: {out_path} ({len(full)} rows)", flush=True)
+    if version == "v2":
+        full = enforce_window_monotonicity(full, triplets=_V2_MONOTONIC_TRIPLETS)
+        viols = count_window_monotonicity_violations(full, triplets=_V2_MONOTONIC_TRIPLETS)
+        if viols != 0:
+            raise RuntimeError(f"v2 live forecast failed monotonicity check: {viols} violations!")
+        if full[["site_p10_in", "site_p50_in", "site_p90_in"]].isna().any().any():
+            raise RuntimeError("v2 live forecast has NaN site_current columns!")
+
+    full.to_parquet(out_path, index=False)
+    print(f"[live-{version}] Archived prospective forecast: {out_path} ({len(full)} rows, 0 monotonicity violations)", flush=True)
     return out_path
 
 
-def score_prospective() -> pd.DataFrame:
-    """Score all matured prospective forecasts strictly with valid_end_utc >= PROSPECTIVE_START_UTC."""
-    fc_files = sorted(LIVE_FC_DIR.glob("*.parquet"))
+def score_prospective(*, version: str = "v2") -> pd.DataFrame:
+    """Score matured prospective forecasts for a single version (never mixing v1 and v2)."""
+    _, _, fc_dir, out_csv = _paths_for_version(version)
+    fc_files = sorted(fc_dir.glob("*.parquet"))
     if not fc_files:
-        print("[prospective] No archived live forecasts yet.")
+        print(f"[prospective-{version}] No archived live forecasts yet in {fc_dir}.")
         return pd.DataFrame()
     fc = pd.concat([pd.read_parquet(p) for p in fc_files], ignore_index=True)
     fc["init_time_utc"] = pd.to_datetime(fc["init_time_utc"], utc=True)
@@ -323,18 +459,23 @@ def score_prospective() -> pd.DataFrame:
         summary = pd.DataFrame(
             [
                 {
+                    "model_version": version,
                     "status": "awaiting_observations",
                     "archived_cycles": len(fc_files),
                     "total_forecast_rows": int(len(fc)),
                     "earliest_valid_end_utc": str(fc["valid_end_utc"].min()),
+                    "has_site_current": bool({"site_p10_in", "site_p50_in", "site_p90_in"}.issubset(fc.columns)),
                     "checked_at_utc": now_utc.strftime("%Y-%m-%dT%H:%M:%SZ"),
                     "n_mature_rows": 0,
                 }
             ]
         )
         REPORTS_DIR.mkdir(parents=True, exist_ok=True)
-        summary.to_csv(PROSPECTIVE_CSV, index=False)
-        print(f"[prospective] 0 mature windows yet (earliest valid_end: {fc['valid_end_utc'].min()}). Archived {len(fc_files)} cycle(s), {len(fc)} rows.")
+        summary.to_csv(out_csv, index=False)
+        print(
+            f"[prospective-{version}] 0 mature windows yet (earliest valid_end: {fc['valid_end_utc'].min()}). "
+            f"Archived {len(fc_files)} cycle(s), {len(fc)} rows -> {out_csv}"
+        )
         return summary
 
     # Fetch fresh GHCN daily obs for stations with mature windows
@@ -352,14 +493,14 @@ def score_prospective() -> pd.DataFrame:
         except Exception:
             continue
     if not obs_frames:
-        print("[prospective] Failed to fetch GHCN observations.")
+        print(f"[prospective-{version}] Failed to fetch GHCN observations.")
         return pd.DataFrame()
     obs_all = pd.concat(obs_frames, ignore_index=True)
     obs_all["valid_end_utc"] = pd.to_datetime(obs_all["valid_end_utc"], utc=True)
 
+    has_site = {"site_p10_in", "site_p50_in", "site_p90_in"}.issubset(mature.columns)
     rows = []
     for (rg, w), grp in mature.groupby(["region", "window_days"], sort=True):
-        # Compute observed cumulative total strictly requiring all w days present
         obs_tots = []
         for r in grp.itertuples(index=False):
             t0 = r.init_time_utc
@@ -374,7 +515,8 @@ def score_prospective() -> pd.DataFrame:
         c_rt = _compute_crps_array(g.rename(columns={"routed_snow_in": "snow_in", "routed_p10_in": "snow_p10_in", "routed_p50_in": "snow_p50_in", "routed_p90_in": "snow_p90_in"}))
         c_er = _compute_crps_array(g.rename(columns={"nbm_total_in": "snow_in", "nbm_err_p10_in": "snow_p10_in", "nbm_err_p50_in": "snow_p50_in", "nbm_err_p90_in": "snow_p90_in"}))
         c_nb = np.abs(g["nbm_total_in"].to_numpy() - g["obs_snow_in"].to_numpy())
-        rows.append({
+        rec: dict[str, object] = {
+            "model_version": version,
             "region": rg, "window_days": int(w), "routed_model": g["routed_model"].iloc[0],
             "n_pairs": len(g),
             "crps_routed": round(float(c_rt.mean()), 4),
@@ -382,10 +524,20 @@ def score_prospective() -> pd.DataFrame:
             "crps_nbm_err": round(float(c_er.mean()), 4),
             "skill_vs_nbm": round(1.0 - float(c_rt.sum() / c_nb.sum()), 4) if c_nb.sum() > 0 else None,
             "skill_vs_nbm_err": round(1.0 - float(c_rt.sum() / c_er.sum()), 4) if c_er.sum() > 0 else None,
-        })
+        }
+        if has_site and g["site_p50_in"].notna().all():
+            c_sc = _compute_crps_array(
+                g.assign(snow_in=g["site_p50_in"]).rename(
+                    columns={"site_p10_in": "snow_p10_in", "site_p50_in": "snow_p50_in", "site_p90_in": "snow_p90_in"}
+                )
+            )
+            rec["crps_site_current"] = round(float(c_sc.mean()), 4)
+            rec["skill_vs_site_current"] = round(1.0 - float(c_rt.sum() / c_sc.sum()), 4) if c_sc.sum() > 0 else None
+            rec["skill_nbm_err_vs_site_current"] = round(1.0 - float(c_er.sum() / c_sc.sum()), 4) if c_sc.sum() > 0 else None
+        rows.append(rec)
     out = pd.DataFrame(rows)
     REPORTS_DIR.mkdir(parents=True, exist_ok=True)
-    out.to_csv(PROSPECTIVE_CSV, index=False)
+    out.to_csv(out_csv, index=False)
     print(out.to_string(index=False))
     return out
 
@@ -393,14 +545,25 @@ def score_prospective() -> pd.DataFrame:
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("cmd", choices=["freeze", "issue", "score"])
+    parser.add_argument("--version", choices=["v1", "v2"], default="v2")
     parser.add_argument("--init-ymd", default=None)
+    parser.add_argument("--train-scope", choices=["all_5", "model_regions_only"], default="all_5")
+    parser.add_argument("--storm-weight", type=float, default=0.50)
+    parser.add_argument("--storm-thr", type=float, default=3.0)
     args = parser.parse_args()
     if args.cmd == "freeze":
-        freeze_model_v1()
+        if args.version == "v1":
+            freeze_model_v1()
+        else:
+            freeze_model_v2(
+                train_scope=args.train_scope,
+                storm_weight=args.storm_weight,
+                storm_thr=args.storm_thr,
+            )
     elif args.cmd == "issue":
-        issue_live_forecast(init_ymd=args.init_ymd)
+        issue_live_forecast(init_ymd=args.init_ymd, version=args.version)
     else:
-        score_prospective()
+        score_prospective(version=args.version)
 
 
 if __name__ == "__main__":

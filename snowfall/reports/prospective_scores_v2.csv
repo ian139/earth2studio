@@ -1,0 +1,2 @@
+model_version,status,archived_cycles,total_forecast_rows,earliest_valid_end_utc,has_site_current,checked_at_utc,n_mature_rows
+v2,awaiting_observations,1,172,2026-12-25 12:00:00+00:00,True,2026-12-24T21:39:08Z,0
