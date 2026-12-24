@@ -114,3 +114,6 @@ docs/_static/scorecard/eval_scores_*.json
 
 # Skills
 skills/*/evals/results/
+
+# Cloudflare Wrangler local state
+.wrangler/
