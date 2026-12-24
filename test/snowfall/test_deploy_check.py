@@ -1,11 +1,10 @@
-"""Unit tests for snowfall.serve.deploy_check (R2/KV bundle inspection, launchd, and upload plan)."""
+"""Unit tests for snowfall.serve.deploy_check (R2/KV bundle inspection and upload plan)."""
 
 from __future__ import annotations
 
 import gzip
 import hashlib
 import json
-import plistlib
 from pathlib import Path
 
 import pandas as pd
@@ -14,7 +13,6 @@ import pytest
 from snowfall.catalog import load_pilot_catalog
 from snowfall.serve.deploy_check import (
     build_r2_upload_plan,
-    check_launchd_health,
     inspect_payload_bundle,
     main,
 )
@@ -181,34 +179,6 @@ def test_inspect_payload_bundle_fails_on_exceeded_size_budget_and_missing_expect
     assert any("snowbird" in err for err in report["errors"])
 
 
-def test_check_launchd_health_real_plist() -> None:
-    result = check_launchd_health(Path("snowfall/serve/com.ski-tracker.snowfall.plist"))
-    assert result["passed"] is True
-    assert result["errors"] == []
-    assert result["label"] == "com.ski-tracker.snowfall"
-    assert result["start_interval_s"] == 3600
-    assert isinstance(result["installed"], bool)
-
-
-def test_check_launchd_health_broken_plist(tmp_path: Path) -> None:
-    broken_path = tmp_path / "broken.plist"
-    broken_data = {
-        "Label": "",
-        "WorkingDirectory": str(tmp_path / "does-not-exist"),
-        "ProgramArguments": [str(tmp_path / "missing-python"), "-m", "snowfall.cli", "status"],
-        "StartInterval": 86400,
-    }
-    broken_path.write_bytes(plistlib.dumps(broken_data))
-
-    result = check_launchd_health(broken_path)
-    assert result["passed"] is False
-    assert any("Label" in err for err in result["errors"])
-    assert any("WorkingDirectory" in err for err in result["errors"])
-    assert any("Executable does not exist" in err for err in result["errors"])
-    assert any("run_scheduled_forecast.sh" in err for err in result["errors"])
-    assert any("StartInterval" in err for err in result["errors"])
-
-
 def test_build_r2_upload_plan_sha256_and_cache_headers(tmp_path: Path) -> None:
     _write_sample_bundle(tmp_path, degraded_stowe=False)
     report = inspect_payload_bundle(tmp_path)
@@ -247,7 +217,6 @@ def test_cli_main_exit_codes_and_json_output(
     payload = json.loads(capsys.readouterr().out)
     assert payload["passed"] is True
     assert payload["bundle"]["passed"] is True
-    assert payload["launchd"]["passed"] is True
     assert len(payload["upload_plan"]) == 4
 
     # Table output mode
@@ -255,7 +224,6 @@ def test_cli_main_exit_codes_and_json_output(
     assert rc_table == 0
     table_out = capsys.readouterr().out
     assert "Payload Bundle Check: PASS" in table_out
-    assert "Launchd Health Check: PASS" in table_out
 
     # Failure exit code when manifest is removed
     (tmp_path / "manifest.json").unlink()

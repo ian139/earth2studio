@@ -13,7 +13,9 @@ from typing import Any
 from snowfall.catalog import PilotResort, load_pilot_catalog
 from snowfall.regions import assign_na_region, fetch_terrarium_tile_ft
 
-DEFAULT_REGISTRY_PATH = Path("/Users/ian/Projects/ski-tracker/scraper/registry.json")
+#: Checkout of the ski-tracker repo, the source of resort metadata and observations.
+SKI_TRACKER_DIR = Path(os.environ.get("SKI_TRACKER_DIR", "../ski-tracker"))
+DEFAULT_REGISTRY_PATH = SKI_TRACKER_DIR / "scraper" / "registry.json"
 _BACKFILL_FILENAME = "elevation_backfill.json"
 _BACKFILL_ZOOM = 10
 _TILE_SIZE = 256

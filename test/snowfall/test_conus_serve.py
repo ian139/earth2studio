@@ -218,19 +218,12 @@ def test_missing_conus_dir_returns_404_without_breaking_bundle_fast(tmp_path: Pa
 
 
 def test_build_cloudflare_site_copies_conus_artifacts(tmp_path: Path) -> None:
-    payloads_dir = _make_minimal_payloads(tmp_path)
-    conus_dir, _, gz_blob = _make_conus_dir(tmp_path)
+    _, _, gz_blob = _make_conus_dir(tmp_path)
     out_dir = tmp_path / "cf_dist"
 
-    summary = build_cloudflare_site(
-        payloads_dir=payloads_dir,
-        store_dir=tmp_path,
-        conus_dir=conus_dir,
-        out_dir=out_dir,
-        allow_dem_fetch=False,
-    )
+    summary = build_cloudflare_site(tmp_path, out_dir, fetch_vendor=False)
 
-    assert summary["conus_cycle_id"] == "20261224T00Z"
+    assert summary["cycle_id"] == "20261224T00Z"
     assert (out_dir / "api" / "latest.json").is_file()
     assert (out_dir / "cycles" / "20261224T00Z" / "manifest.json").is_file()
     assert (out_dir / "cycles" / "20261224T00Z" / "summary.json").is_file()

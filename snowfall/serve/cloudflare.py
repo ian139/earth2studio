@@ -12,14 +12,9 @@ from http.client import HTTPException
 from pathlib import Path
 from typing import Any
 
-from snowfall.ui.dem_grid import REGION_DEM_BOUNDS, load_region_dem
-from snowfall.ui.server import build_ui_bundle, compact_ui_bundle
-
 DEFAULT_STATIC_DIR = Path(__file__).resolve().parents[1] / "ui" / "static"
 CLOUDFLARE_CONFIG_PATH = Path(__file__).resolve().parent / "cloudflare" / "wrangler.jsonc"
-DEFAULT_CF_DIST_DIR = Path("snowfall/data/cloudflare_dist")
 MAX_CF_ASSET_BYTES = 25 * 1024 * 1024  # Cloudflare Workers Static Assets limit (25 MiB/file)
-DEFAULT_VENDOR_DIR = Path("snowfall/data/vendor")
 
 _MAPLIBRE_URL = "https://unpkg.com/maplibre-gl@4.7.1/dist/"
 _MAPLIBRE_SHA256 = {
@@ -84,10 +79,10 @@ def _resolve_conus_cycle(conus_dir: Path) -> tuple[dict[str, Any], str, Path] | 
     return latest, "/".join(parts), cycle_dir
 
 
-def _copy_conus_artifacts(conus_dir: Path, out_dir: Path) -> tuple[dict[str, int], str | None]:
+def _copy_conus_artifacts(conus_dir: Path, out_dir: Path) -> tuple[dict[str, int], str]:
     resolved = _resolve_conus_cycle(conus_dir)
     if resolved is None:
-        return {}, None
+        raise FileNotFoundError(f"No complete forecast cycle in {conus_dir}")
     latest, cycle_rel, cycle_dir = resolved
     copied: dict[str, int] = {}
 
@@ -168,15 +163,19 @@ def ensure_vendor_maplibre(vendor_dir: Path) -> None:
 
 
 def build_cloudflare_site(
-    payloads_dir: Path,
+    data_dir: Path,
+    out_dir: Path,
     *,
-    store_dir: Path | None = None,
-    conus_dir: Path | None = None,
-    out_dir: Path = DEFAULT_CF_DIST_DIR,
     static_dir: Path = DEFAULT_STATIC_DIR,
-    allow_dem_fetch: bool = True,
+    fetch_vendor: bool = True,
 ) -> dict[str, Any]:
-    """Export static UI and vendor assets plus the pre-built /api/*.json files."""
+    """Export the static UI, MapLibre, the active forecast cycle and the scorecard.
+
+    ``data_dir`` holds ``conus/latest.json`` with its cycle, ``na_scorecard.json``
+    and the ``vendor`` cache. A missing cycle raises ``FileNotFoundError``, so a
+    failed forecast run can never replace the live site with an empty one.
+    """
+    data_dir = Path(data_dir)
     out_dir = Path(out_dir)
     static_dir = Path(static_dir)
     if not static_dir.is_dir():
@@ -187,9 +186,8 @@ def build_cloudflare_site(
         shutil.rmtree(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    files: dict[str, int] = {}
+    files, cycle_id = _copy_conus_artifacts(data_dir / "conus", out_dir)
 
-    # 1. Copy static frontend files
     for src in sorted(static_dir.rglob("*")):
         if src.is_dir():
             continue
@@ -198,10 +196,12 @@ def build_cloudflare_site(
         dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(src, dst)
         files[str(rel)] = dst.stat().st_size
+    (out_dir / "_headers").write_text(_CF_HEADERS, encoding="utf-8")
+    files["_headers"] = len(_CF_HEADERS)
 
-    # 2. Copy MapLibre so it is served from the same origin
-    vendor_dir = Path(store_dir) / "vendor" if store_dir is not None else DEFAULT_VENDOR_DIR
-    if allow_dem_fetch:
+    # MapLibre is served from the same origin.
+    vendor_dir = data_dir / "vendor"
+    if fetch_vendor:
         ensure_vendor_maplibre(vendor_dir)
     if all((vendor_dir / name).is_file() for name in _MAPLIBRE_SHA256):
         (out_dir / "vendor").mkdir(exist_ok=True)
@@ -209,45 +209,14 @@ def build_cloudflare_site(
             dst = out_dir / "vendor" / name
             shutil.copy2(vendor_dir / name, dst)
             files[f"vendor/{name}"] = dst.stat().st_size
-        (out_dir / "_headers").write_text(_CF_HEADERS, encoding="utf-8")
-        files["_headers"] = len(_CF_HEADERS)
 
-    # 3. Export /api/bundle.json, /api/bundle-fast.json and /api/health.json
-    bundle = build_ui_bundle(payloads_dir=payloads_dir, store_dir=store_dir)
-    health = {
-        "status": "ok",
-        "resorts": len(bundle.get("resorts", [])),
-        "stations": len(bundle.get("stations", [])),
-        "generated_at_utc": bundle.get("generated_at_utc"),
-    }
-    files["api/bundle.json"] = _write_json_strict(out_dir / "api" / "bundle.json", bundle)
-    files["api/bundle-fast.json"] = _write_json_strict(
-        out_dir / "api" / "bundle-fast.json", compact_ui_bundle(bundle)
+    summary_path = out_dir / "api" / "conus" / "summary.json"
+    resorts = len(json.loads(summary_path.read_text(encoding="utf-8")))
+    files["api/health.json"] = _write_json_strict(
+        out_dir / "api" / "health.json",
+        {"status": "ok", "cycle_id": cycle_id, "resorts": resorts},
     )
-    files["api/health.json"] = _write_json_strict(out_dir / "api" / "health.json", health)
 
-    # 4. Export /api/dem/<region>.json
-    dem_sources: dict[str, str] = {}
-    for region in sorted(REGION_DEM_BOUNDS):
-        dem = load_region_dem(region, store_dir=store_dir, allow_fetch=allow_dem_fetch)
-        dem_sources[region] = str(dem.get("source", "unknown"))
-        files[f"api/dem/{region}.json"] = _write_json_strict(
-            out_dir / "api" / "dem" / f"{region}.json", dem
-        )
-
-    # 5. Optionally export CONUS latest.json + active cycle artifacts
-    resolved_conus = (
-        Path(conus_dir)
-        if conus_dir is not None
-        else (Path(store_dir) / "conus" if store_dir is not None else None)
-    )
-    conus_cycle_id: str | None = None
-    if resolved_conus is not None:
-        conus_files, conus_cycle_id = _copy_conus_artifacts(resolved_conus, out_dir)
-        files.update(conus_files)
-
-    # 6. Copy the regional verification scorecard when present.
-    data_dir = Path(store_dir) if store_dir is not None else Path(payloads_dir).parent
     scorecard_src = data_dir / "na_scorecard.json"
     if scorecard_src.is_file():
         files["api/conus/scorecard.json"] = _write_json_strict(
@@ -263,37 +232,23 @@ def build_cloudflare_site(
         "out_dir": str(out_dir),
         "n_files": len(files),
         "total_bytes": sum(files.values()),
-        "resorts": health["resorts"],
-        "stations": health["stations"],
-        "dem_sources": dem_sources,
-        "conus_cycle_id": conus_cycle_id,
-        "files": files,
+        "resorts": resorts,
+        "cycle_id": cycle_id,
     }
 
 
 def deploy_cloudflare_site(
-    payloads_dir: Path,
+    data_dir: Path,
+    out_dir: Path,
     *,
-    store_dir: Path | None = None,
-    conus_dir: Path | None = None,
-    out_dir: Path = DEFAULT_CF_DIST_DIR,
     config_path: Path = CLOUDFLARE_CONFIG_PATH,
     dry_run: bool = False,
-    allow_dem_fetch: bool = True,
+    fetch_vendor: bool = True,
 ) -> dict[str, Any]:
-    """Build static + API bundle and deploy to Cloudflare Workers (snow.immemorized.com)."""
-    summary = build_cloudflare_site(
-        payloads_dir=payloads_dir,
-        store_dir=store_dir,
-        conus_dir=conus_dir,
-        out_dir=out_dir,
-        allow_dem_fetch=allow_dem_fetch,
-    )
-    summary["config_path"] = str(config_path)
-    summary["dry_run"] = dry_run
-
+    """Build the site and deploy it to Cloudflare Workers (snow.immemorized.com)."""
+    summary = build_cloudflare_site(data_dir, out_dir, fetch_vendor=fetch_vendor)
+    summary["deployed"] = False
     if dry_run:
-        summary["deployed"] = False
         return summary
 
     wrangler = shutil.which("wrangler")
@@ -319,12 +274,9 @@ def deploy_cloudflare_site(
             text=True,
             check=False,
         )
-    summary["returncode"] = proc.returncode
-    summary["stdout"] = proc.stdout
-    summary["stderr"] = proc.stderr
-    summary["deployed"] = proc.returncode == 0
     if proc.returncode != 0:
         raise RuntimeError(
             f"wrangler deploy failed (exit {proc.returncode}):\n{proc.stderr or proc.stdout}"
         )
+    summary["deployed"] = True
     return summary

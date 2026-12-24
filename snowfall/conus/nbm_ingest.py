@@ -402,14 +402,15 @@ def find_latest_nbm_cycle(
     now_utc: datetime | None = None,
     max_lookback_hours: int = 12,
     timeout: float = 10.0,
-    required_lead_hour: int = max(DEFAULT_LEAD_HOURS),
 ) -> tuple[str, datetime]:
     """Find the latest complete NBM CONUS cycle on AWS PDS.
 
     Prefers synoptic cycles (00/06/12/18Z) within ``max_lookback_hours``,
-    falling back to the latest hourly cycle. A cycle is only considered
-    complete when the final (f264) GRIB file and its .idx sidecar exist.
+    falling back to the latest hourly cycle. NOAA uploads a cycle's files out
+    of order over several minutes, so a cycle only counts as complete when every
+    6-hourly step up to the last lead hour is there.
     """
+    steps = range(6, max(DEFAULT_LEAD_HOURS) + 1, 6)
     base = (now_utc or datetime.now(UTC)).astimezone(UTC)
     base = base.replace(minute=0, second=0, microsecond=0)
 
@@ -418,11 +419,12 @@ def find_latest_nbm_cycle(
     hourly = [dt for dt in candidates if dt.hour not in _SYNOPTIC_HOURS]
 
     for dt in synoptic + hourly:
-        grib_url = nbm_grib_url(dt, required_lead_hour)
-        if _head_exists(f"{grib_url}.idx", timeout=timeout) and _head_exists(
-            grib_url, timeout=timeout
-        ):
-            return format_cycle_id(dt), dt
+        urls = [f"{nbm_grib_url(dt, step)}.idx" for step in steps]
+        if not _head_exists(urls[-1], timeout=timeout):
+            continue
+        with concurrent.futures.ThreadPoolExecutor(max_workers=12) as pool:
+            if all(pool.map(lambda url: _head_exists(url, timeout=timeout), urls)):
+                return format_cycle_id(dt), dt
 
     raise RuntimeError(
         f"No NBM CONUS cycle found within last {max_lookback_hours}h "

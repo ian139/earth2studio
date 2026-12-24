@@ -9,13 +9,13 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from snowfall.catalog import load_pilot_catalog
-from snowfall.catalog_na import load_na_catalog
+from snowfall.catalog_na import SKI_TRACKER_DIR, load_na_catalog
 from snowfall.conus.regions import CONUS_GRIDS
 from snowfall.regions import assign_na_region
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_RESORTS_JSON = Path("/Users/ian/Projects/ski-tracker/worker/resorts.json")
+DEFAULT_RESORTS_JSON = SKI_TRACKER_DIR / "worker" / "resorts.json"
 
 VALID_REGIONS = frozenset(
     {

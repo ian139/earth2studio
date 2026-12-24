@@ -1,4 +1,4 @@
-"""Deployment readiness checks for Snowfall R2/KV payloads and macOS launchd scheduling."""
+"""Deployment readiness checks for Snowfall R2/KV payloads."""
 
 from __future__ import annotations
 
@@ -6,7 +6,6 @@ import argparse
 import gzip
 import hashlib
 import json
-import plistlib
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -14,7 +13,6 @@ from typing import Any
 from snowfall.catalog import load_pilot_catalog
 from snowfall.serve.payload import validate_resort_payload
 
-DEFAULT_PLIST_PATH = Path("snowfall/serve/com.ski-tracker.snowfall.plist")
 DEFAULT_PAYLOADS_DIR = Path("snowfall/data/payloads")
 DEFAULT_R2_BUCKET = "ski-tracker-data"
 DEFAULT_R2_PREFIX = "snowfall/v1"
@@ -284,111 +282,6 @@ def inspect_payload_bundle(
     }
 
 
-def check_launchd_health(
-    plist_path: Path | str = DEFAULT_PLIST_PATH,
-) -> dict[str, Any]:
-    """Validate the macOS launchd plist for the hourly forecast publish job."""
-    path = Path(plist_path)
-    errors: list[str] = []
-    warnings: list[str] = []
-    label: str | None = None
-    working_directory: str | None = None
-    program_arguments: list[str] = []
-    start_interval_s: int | None = None
-    installed = False
-    launch_agent_path: str | None = None
-
-    if not path.is_file():
-        errors.append(f"Launchd plist not found: {path}")
-        return {
-            "passed": False,
-            "plist_path": str(path),
-            "label": label,
-            "working_directory": working_directory,
-            "program_arguments": program_arguments,
-            "start_interval_s": start_interval_s,
-            "installed": installed,
-            "launch_agent_path": launch_agent_path,
-            "errors": errors,
-            "warnings": warnings,
-        }
-
-    try:
-        data = plistlib.loads(path.read_bytes())
-    except Exception as exc:
-        errors.append(f"Failed to parse plist XML: {exc}")
-        return {
-            "passed": False,
-            "plist_path": str(path),
-            "label": label,
-            "working_directory": working_directory,
-            "program_arguments": program_arguments,
-            "start_interval_s": start_interval_s,
-            "installed": installed,
-            "launch_agent_path": launch_agent_path,
-            "errors": errors,
-            "warnings": warnings,
-        }
-
-    if not isinstance(data, dict):
-        errors.append("Plist root must be a <dict>")
-    else:
-        raw_label = data.get("Label")
-        if isinstance(raw_label, str) and raw_label.strip():
-            label = raw_label.strip()
-            agent_plist = Path.home() / "Library" / "LaunchAgents" / f"{label}.plist"
-            launch_agent_path = str(agent_plist)
-            installed = agent_plist.is_file()
-        else:
-            errors.append("Plist missing non-empty string 'Label'")
-
-        raw_wd = data.get("WorkingDirectory")
-        if isinstance(raw_wd, str) and raw_wd.strip():
-            working_directory = raw_wd.strip()
-            if not Path(working_directory).is_dir():
-                errors.append(f"WorkingDirectory does not exist: {working_directory}")
-        else:
-            errors.append("Plist missing non-empty string 'WorkingDirectory'")
-
-        raw_args = data.get("ProgramArguments")
-        if (
-            isinstance(raw_args, list)
-            and len(raw_args) > 0
-            and all(isinstance(a, str) and a for a in raw_args)
-        ):
-            program_arguments = list(raw_args)
-            executable = Path(program_arguments[0])
-            if not executable.is_file():
-                errors.append(f"Executable does not exist: {executable}")
-            if not any("run_scheduled_forecast.sh" in a for a in program_arguments):
-                errors.append("ProgramArguments must run run_scheduled_forecast.sh")
-        else:
-            errors.append("Plist missing non-empty string array 'ProgramArguments'")
-
-        raw_interval = data.get("StartInterval")
-        if (
-            isinstance(raw_interval, bool)
-            or not isinstance(raw_interval, int)
-            or not 0 < raw_interval <= 6 * 3600
-        ):
-            errors.append("StartInterval must be 1 to 21600 seconds to catch every 6 h NBM cycle")
-        else:
-            start_interval_s = raw_interval
-
-    return {
-        "passed": len(errors) == 0,
-        "plist_path": str(path),
-        "label": label,
-        "working_directory": working_directory,
-        "program_arguments": program_arguments,
-        "start_interval_s": start_interval_s,
-        "installed": installed,
-        "launch_agent_path": launch_agent_path,
-        "errors": errors,
-        "warnings": warnings,
-    }
-
-
 def build_r2_upload_plan(
     report: Mapping[str, Any],
     *,
@@ -439,7 +332,6 @@ def build_r2_upload_plan(
 
 def _format_summary_table(
     bundle_report: Mapping[str, Any],
-    launchd_report: Mapping[str, Any] | None,
     upload_plan: Sequence[Mapping[str, Any]],
     *,
     bucket: str,
@@ -468,30 +360,18 @@ def _format_summary_table(
                 f"{f['compression_ratio']:>6.2f}x {status:>8}"
             )
 
-    if launchd_report is not None:
-        launchd_status = "PASS" if launchd_report["passed"] else "FAIL"
-        lines.append("")
-        lines.append(
-            f"Launchd Health Check: {launchd_status} "
-            f"(label={launchd_report['label']}, installed={launchd_report['installed']})"
-        )
-
     lines.append("")
     lines.append(
         f"R2 Dry-Run Upload Plan: {len(upload_plan)} objects -> r2://{bucket}/{prefix.strip('/')}"
     )
 
     all_warnings = list(bundle_report.get("warnings", []))
-    if launchd_report is not None:
-        all_warnings.extend(launchd_report.get("warnings", []))
     if all_warnings:
         lines.append("")
         lines.append("Warnings:")
         lines.extend(f"  - {w}" for w in all_warnings)
 
     all_errors = list(bundle_report.get("errors", []))
-    if launchd_report is not None:
-        all_errors.extend(launchd_report.get("errors", []))
     if all_errors:
         lines.append("")
         lines.append("Errors:")
@@ -503,7 +383,7 @@ def _format_summary_table(
 def _build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="python -m snowfall.serve.deploy_check",
-        description="Verify Snowfall payload bundle, launchd schedule, and R2/KV upload plan.",
+        description="Verify Snowfall payload bundle and R2/KV upload plan.",
     )
     parser.add_argument(
         "--payloads-dir",
@@ -526,17 +406,6 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         type=float,
         default=32.0,
         help="Maximum allowed gzip-level-6 size in KiB per resort payload.",
-    )
-    parser.add_argument(
-        "--plist",
-        type=Path,
-        default=DEFAULT_PLIST_PATH,
-        help="Path to the macOS launchd plist to validate.",
-    )
-    parser.add_argument(
-        "--skip-launchd",
-        action="store_true",
-        help="Skip macOS launchd plist validation.",
     )
     parser.add_argument(
         "--expected-pilot-resorts",
@@ -563,22 +432,18 @@ def main(argv: Sequence[str] | None = None) -> int:
         max_resort_gzip_kb=args.max_resort_gzip_kb,
         expected_resorts=expected,
     )
-    launchd_report = None if args.skip_launchd else check_launchd_health(args.plist)
     upload_plan = build_r2_upload_plan(
         bundle_report,
         bucket=args.bucket,
         prefix=args.prefix,
     )
 
-    overall_passed = bool(bundle_report["passed"]) and (
-        True if launchd_report is None else bool(launchd_report["passed"])
-    )
+    overall_passed = bool(bundle_report["passed"])
 
     if args.json:
         output = {
             "passed": overall_passed,
             "bundle": bundle_report,
-            "launchd": launchd_report,
             "upload_plan": upload_plan,
         }
         print(json.dumps(output, indent=2))
@@ -586,7 +451,6 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(
             _format_summary_table(
                 bundle_report,
-                launchd_report,
                 upload_plan,
                 bucket=args.bucket,
                 prefix=args.prefix,

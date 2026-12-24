@@ -450,7 +450,7 @@ def test_incomplete_cycle_raises_instead_of_forecasting_zero_snow(monkeypatch, f
         nbm_ingest.fetch_nbm_conus_cycle(lead_hours=(6, 12), corridors=(), cycle=cycle)
 
 
-def test_find_latest_nbm_cycle_requires_f264(monkeypatch) -> None:
+def test_find_latest_nbm_cycle_skips_a_cycle_still_uploading(monkeypatch) -> None:
     import snowfall.conus.nbm_ingest as nbm_ingest
 
     now = datetime(2026, 12, 24, 7, 0, tzinfo=UTC)
@@ -458,13 +458,14 @@ def test_find_latest_nbm_cycle_requires_f264(monkeypatch) -> None:
 
     def fake_head(url: str, timeout: float = 10.0) -> bool:
         seen.append(url)
-        # Only the 00Z cycle has a complete f264 GRIB file.
-        return "blend.t00z.core.f264" in url
+        # 06Z has its last file already, but one in the middle is still missing.
+        if "blend.t06z" in url:
+            return "core.f036" not in url
+        return "blend.t00z" in url
 
     monkeypatch.setattr(nbm_ingest, "_head_exists", fake_head)
     cycle_id, init_time = find_latest_nbm_cycle(now_utc=now, max_lookback_hours=12)
     assert cycle_id == "20261224T00Z"
     assert init_time == datetime(2026, 12, 24, 0, 0, tzinfo=UTC)
     assert any("blend.t00z.core.f264" in url for url in seen)
-    # 06Z is newer but lacks f264, so it must not be selected.
-    assert any("blend.t06z" in url for url in seen)
+    assert any("blend.t06z.core.f036" in url for url in seen)

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import time
 from collections import Counter
 from dataclasses import asdict
 from pathlib import Path
@@ -19,12 +18,7 @@ from snowfall.ingest.awdb import fetch_awdb_observations
 from snowfall.ingest.baselines import archive_ski_tracker_forecast
 from snowfall.ingest.ghcn import fetch_ghcn_daily
 from snowfall.ml.models import SnowfallMLBundle
-from snowfall.serve.cloudflare import DEFAULT_CF_DIST_DIR, deploy_cloudflare_site
-from snowfall.serve.deploy_check import (
-    build_r2_upload_plan,
-    check_launchd_health,
-    inspect_payload_bundle,
-)
+from snowfall.serve.deploy_check import build_r2_upload_plan, inspect_payload_bundle
 from snowfall.serve.payload import (
     build_resort_payload,
     write_payload_bundle,
@@ -142,7 +136,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_dep = sub.add_parser(
         "deploy-check",
-        help="Run R2/KV upload dry-run, gzip/schema budget verification, and launchd health checks.",
+        help="Run R2/KV upload dry-run, and gzip/schema budget verification.",
     )
     p_dep.add_argument(
         "--payloads-dir",
@@ -167,68 +161,6 @@ def build_parser() -> argparse.ArgumentParser:
         "--open",
         action="store_true",
         help="Open the UI in the default web browser after starting.",
-    )
-
-    p_cf = sub.add_parser(
-        "deploy-cf",
-        help="Build Snowfall Studio static + API bundle and deploy to Cloudflare (snow.immemorized.com).",
-    )
-    p_cf.add_argument(
-        "--payloads-dir",
-        type=Path,
-        default=Path("snowfall/data/payloads"),
-        help="Directory holding generated forecast payloads.",
-    )
-    p_cf.add_argument(
-        "--out-dir",
-        type=Path,
-        default=DEFAULT_CF_DIST_DIR,
-        help="Output directory for Cloudflare Workers Static Assets.",
-    )
-    p_cf.add_argument(
-        "--dry-run",
-        action="store_true",
-        help="Build the static + API bundle without running wrangler deploy.",
-    )
-
-    p_conus = sub.add_parser(
-        "run-conus",
-        help="Fetch NBM 2.5km CONUS + corridor cycle, pack WebGL2 binary blobs, and sample NA resorts.",
-    )
-    p_conus.add_argument(
-        "--out-dir",
-        type=Path,
-        default=Path("snowfall/data/conus"),
-        help="Output directory for cycles/<cycle_id>/ and latest.json.",
-    )
-    p_conus.add_argument(
-        "--lut-cache",
-        type=Path,
-        default=Path("snowfall/data/conus/luts"),
-        help="Directory for precomputed LCC->LatLon bilinear LUT cache files.",
-    )
-    p_conus.add_argument(
-        "--max-lead-hours",
-        type=int,
-        default=264,
-        help="Maximum forecast lead hour to ingest (default 264).",
-    )
-    p_conus.add_argument(
-        "--corridors",
-        default="all",
-        help='Comma-separated mountain corridor IDs or "all" (default "all").',
-    )
-    p_conus.add_argument(
-        "--resorts-json",
-        type=Path,
-        default=Path("/Users/ian/Projects/ski-tracker/worker/resorts.json"),
-        help="Path to North America resorts JSON catalog (falls back to pilot catalog if missing).",
-    )
-    p_conus.add_argument(
-        "--cycle-id",
-        type=str,
-        default=None,
-        help="Explicit NBM cycle ID (e.g. 20261224T00Z); defaults to the newest complete cycle.",
     )
 
     return parser
@@ -272,98 +204,11 @@ def _publish_snapshot(snapshot: Path, out_dir: Path) -> list[Path]:
     return write_payload_bundle(out_dir, payloads, inputs["scorecard"])
 
 
-def _run_conus_command(args: argparse.Namespace) -> int:
-    from snowfall.conus.nbm_ingest import (
-        DEFAULT_LEAD_HOURS,
-        fetch_nbm_conus_cycle,
-        parse_cycle_id,
-    )
-    from snowfall.conus.pack import (
-        _iso_utc,
-        write_conus_cycle_bundle,
-        write_latest_cycle,
-    )
-    from snowfall.conus.regions import CORRIDOR_IDS
-    from snowfall.conus.resorts import build_conus_resort_outputs
-    from snowfall.nationwide import load_na_resorts
-
-    t0 = time.perf_counter()
-    lead_hours = tuple(h for h in DEFAULT_LEAD_HOURS if h <= int(args.max_lead_hours))
-    if not lead_hours:
-        raise ValueError(f"No lead hours <= {args.max_lead_hours}")
-
-    if args.corridors == "all":
-        corridors: tuple[str, ...] | None = CORRIDOR_IDS
-    else:
-        corridors = tuple(c.strip() for c in str(args.corridors).split(",") if c.strip())
-
-    cycle = None
-    if getattr(args, "cycle_id", None):
-        cycle = (args.cycle_id, parse_cycle_id(args.cycle_id))
-
-    t_fetch = time.perf_counter()
-    cycle_data = fetch_nbm_conus_cycle(
-        lead_hours=lead_hours,
-        corridors=corridors,
-        lut_cache_dir=args.lut_cache,
-        cycle=cycle,
-    )
-    fetch_s = time.perf_counter() - t_fetch
-
-    t_pack = time.perf_counter()
-    cycle_dir = write_conus_cycle_bundle(cycle_data, args.out_dir)
-    pack_s = time.perf_counter() - t_pack
-
-    t_resorts = time.perf_counter()
-    resorts = load_na_resorts(args.resorts_json, store_dir=args.store)
-    conus_grids_dict = {
-        gid: {
-            "bounds": gdata.spec.bounds,
-            "fields": {
-                "snow_p50_in": gdata.snow_p50_in,
-                "snow_p90_in": gdata.snow_p90_in,
-                "snow_p10_in": gdata.snow_p10_in,
-                "qpf_in": gdata.qpf_in,
-                "snow_level_ft": gdata.snow_level_ft,
-                "slr": gdata.slr,
-                "ptype": gdata.ptype,
-                "gust_mph": gdata.gust_mph,
-            },
-        }
-        for gid, gdata in cycle_data.grids.items()
-    }
-    build_conus_resort_outputs(
-        conus_grids_dict=conus_grids_dict,
-        lead_hours=cycle_data.lead_hours,
-        valid_times_utc=[_iso_utc(dt) for dt in cycle_data.valid_times_utc],
-        init_time_utc=_iso_utc(cycle_data.init_time_utc),
-        resorts=resorts,
-        out_cycle_dir=cycle_dir,
-        generated_at_utc=_iso_utc(cycle_data.generated_at_utc),
-    )
-    write_latest_cycle(cycle_dir, args.out_dir)
-    resorts_s = time.perf_counter() - t_resorts
-
-    total_bytes = sum(p.stat().st_size for p in cycle_dir.rglob("*") if p.is_file())
-    summary_path = cycle_dir / "summary.json"
-    summary_kb = summary_path.stat().st_size / 1024.0 if summary_path.is_file() else 0.0
-    total_s = time.perf_counter() - t0
-    print(
-        f"CONUS cycle {cycle_data.cycle_id}: {len(cycle_data.grids)} grids, "
-        f"{len(cycle_data.lead_hours)} frames, {len(resorts)} resorts -> {cycle_dir}\n"
-        f"  timing: fetch={fetch_s:.2f}s pack={pack_s:.2f}s resorts={resorts_s:.2f}s total={total_s:.2f}s\n"
-        f"  bytes:  bundle={total_bytes / (1024.0 * 1024.0):.2f} MiB summary={summary_kb:.1f} KiB"
-    )
-    return 0
-
-
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     if args.cmd == "replay-forecast":
         _publish_snapshot(args.snapshot_dir, args.out_dir)
         return 0
-    if args.cmd == "run-conus":
-        return _run_conus_command(args)
     catalog = load_pilot_catalog(args.ski_tracker if args.ski_tracker.exists() else None)
     store = GroundTruthStore(args.store)
     store.write_catalog(catalog)
@@ -471,35 +316,18 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 0
 
-    if args.cmd == "deploy-cf":
-        res = deploy_cloudflare_site(
-            payloads_dir=args.payloads_dir,
-            store_dir=args.store,
-            out_dir=args.out_dir,
-            dry_run=args.dry_run,
-        )
-        kb = res["total_bytes"] / 1024.0
-        mode = "DRY-RUN" if args.dry_run else "DEPLOYED"
-        print(
-            f"Cloudflare [{mode}]: {res['n_files']} files ({kb:.1f} KB), "
-            f"{res['resorts']} resorts, DEMs={res['dem_sources']} -> {res['out_dir']}"
-        )
-        return 0
-
     if args.cmd == "deploy-check":
         report = inspect_payload_bundle(
             args.payloads_dir,
             expected_resorts=[r.slug for r in catalog.resorts],
         )
-        launchd = check_launchd_health()
         plan = build_r2_upload_plan(report, bucket=args.bucket)
         print(
             f"Bundle: {'PASS' if report['passed'] else 'FAIL'} | "
-            f"Launchd: {'PASS' if launchd['passed'] else 'FAIL'} | "
             f"R2 dry-run objects: {len(plan)} "
             f"({report['total_gzip_bytes'] / 1024.0:.1f} KB gzip, {report['overall_compression_ratio']:.2f}x)"
         )
-        return 0 if (report["passed"] and launchd["passed"]) else 1
+        return 0 if report["passed"] else 1
 
     return 1
 

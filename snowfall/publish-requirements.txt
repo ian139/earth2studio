@@ -1,0 +1,8 @@
+# Everything `python -m snowfall.publish` needs, without the forecasting models.
+httpx==0.28.1
+numpy==2.4.6
+pandas==2.3.3
+pillow==13.0.0
+pygrib==2.1.8
+pyproj==3.7.2
+urllib3==2.8.0

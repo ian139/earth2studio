@@ -10,10 +10,6 @@
 
 const JSON_ROUTES = new Map([
   ["/api/health", { asset: "/api/health.json", cache: "no-store" }],
-  ["/api/bundle", { asset: "/api/bundle.json", cache: "public, max-age=120, stale-while-revalidate=300" }],
-  ["/api/bundle-fast", { asset: "/api/bundle-fast.json", cache: "public, max-age=120, stale-while-revalidate=300" }],
-  ["/api/dem/green_mountains", { asset: "/api/dem/green_mountains.json", cache: "public, max-age=86400, immutable" }],
-  ["/api/dem/wasatch", { asset: "/api/dem/wasatch.json", cache: "public, max-age=86400, immutable" }],
 ]);
 
 const CONUS_LATEST_CACHE = "public, max-age=60, stale-while-revalidate=300";

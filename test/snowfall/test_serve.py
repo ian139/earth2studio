@@ -1,9 +1,8 @@
-"""Unit tests for Phase 4 operational JSON payload generator, scorecard, and launchd plist."""
+"""Unit tests for Phase 4 operational JSON payload generator and scorecard."""
 
 from __future__ import annotations
 
 import json
-import plistlib
 from pathlib import Path
 
 import numpy as np
@@ -88,12 +87,3 @@ def test_build_validate_and_write_resort_payload_bundle(tmp_path: Path) -> None:
     assert (tmp_path / "scorecard.json").exists()
     assert (tmp_path / "manifest.json").exists()
     assert len(written) == 3
-
-
-def test_launchd_plist_is_valid_xml() -> None:
-    plist_path = Path("snowfall/serve/com.ski-tracker.snowfall.plist")
-    data = plistlib.loads(plist_path.read_bytes())
-    assert data["Label"] == "com.ski-tracker.snowfall"
-    assert "run_scheduled_forecast.sh" in data["ProgramArguments"][-1]
-    assert data["StartInterval"] == 3600
-    assert data["EnvironmentVariables"]["SNOWFALL_DEPLOY"] == "1"
