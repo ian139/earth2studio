@@ -7,6 +7,9 @@
   --ink: #111111;
   --text: #1f1f1f;
   --muted: #666666;
+  --accent: #9ecae1;
+  --accent-strong: #2b7cb3;
+  --accent-soft: rgba(158, 202, 225, 0.34);
   --sans: 'Inter', system-ui, -apple-system, 'Segoe UI', sans-serif;
   --mono: 'JetBrains Mono', ui-monospace, 'SF Mono', Menlo, monospace;
   --edge: 18px;
@@ -66,8 +69,13 @@ button:disabled {
   opacity: 0.4;
 }
 
+::selection {
+  background: var(--accent-soft);
+  color: var(--ink);
+}
+
 :focus-visible {
-  outline: 2px solid #2563eb;
+  outline: 2px solid var(--accent-strong);
   outline-offset: 2px;
 }
 
@@ -118,8 +126,23 @@ button:disabled {
   align-items: center;
   gap: 20px;
   max-width: calc(100vw - 2 * var(--edge));
-  padding: 12px 14px 12px 20px;
+  padding: 12px 14px 12px 14px;
   border-radius: 22px;
+}
+
+.header-brand {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+}
+
+.brand-logo {
+  flex: none;
+  width: 36px;
+  height: 36px;
+  border-radius: 9px;
+  box-shadow: 0 0 0 1px var(--line);
 }
 
 .header h1 {
@@ -241,6 +264,8 @@ button:disabled {
 .links a:hover {
   color: var(--text);
   text-decoration: underline;
+  text-decoration-color: var(--accent-strong);
+  text-underline-offset: 3px;
 }
 
 /* -------------------------------- Time bar ------------------------------- */
@@ -302,7 +327,7 @@ button:disabled {
 }
 
 .play:hover {
-  background: #333;
+  background: var(--accent-strong);
 }
 
 .play svg {
@@ -343,20 +368,20 @@ button:disabled {
 #time-slider::-webkit-slider-runnable-track {
   height: 3px;
   border-radius: 2px;
-  background: linear-gradient(to right, var(--ink) var(--progress), rgba(31, 27, 22, 0.14) var(--progress));
+  background: linear-gradient(to right, var(--accent-strong) var(--progress), rgba(31, 27, 22, 0.14) var(--progress));
 }
 
 #time-slider::-moz-range-track {
   height: 3px;
   border-radius: 2px;
-  background: linear-gradient(to right, var(--ink) var(--progress), rgba(31, 27, 22, 0.14) var(--progress));
+  background: linear-gradient(to right, var(--accent-strong) var(--progress), rgba(31, 27, 22, 0.14) var(--progress));
 }
 
 #time-slider::-webkit-slider-thumb {
   width: 16px;
   height: 16px;
   margin-top: -6.5px;
-  border: 2px solid #fff;
+  border: 2px solid var(--accent);
   border-radius: 50%;
   background: var(--ink);
   box-shadow: 0 1px 4px rgba(31, 27, 22, 0.35);
@@ -367,7 +392,7 @@ button:disabled {
 #time-slider::-moz-range-thumb {
   width: 12px;
   height: 12px;
-  border: 2px solid #fff;
+  border: 2px solid var(--accent);
   border-radius: 50%;
   background: var(--ink);
   box-shadow: 0 1px 4px rgba(31, 27, 22, 0.35);
@@ -791,7 +816,17 @@ summary::after {
 
   .header {
     gap: 14px;
-    padding: 10px 10px 10px 16px;
+    padding: 10px 10px 10px 12px;
+  }
+
+  .header-brand {
+    gap: 10px;
+  }
+
+  .brand-logo {
+    width: 32px;
+    height: 32px;
+    border-radius: 8px;
   }
 
   .header h1 {
