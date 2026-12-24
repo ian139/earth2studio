@@ -13,6 +13,7 @@ from snowfall.verify.metrics import (
     deterministic_metrics,
     exceedance_brier_scores,
     fair_crps,
+    interval_coverage,
     rank_histogram,
 )
 from snowfall.verify.splits import HoldoutSplit
@@ -44,6 +45,39 @@ def _pivot_members(
     return piv.to_numpy(dtype=np.float64), truth_series.to_numpy(dtype=np.float64)
 
 
+def _paired_skill(group: pd.DataFrame, nbm: pd.DataFrame) -> dict[str, object]:
+    """Compare case CRPS against the latest eligible NBM cycle for the same interval."""
+    result: dict[str, object] = {
+        "status": "insufficient_baseline_coverage", "n_paired_baseline": 0, "skill_vs_nbm": None
+    }
+    if nbm.empty or group["source"].str.lower().eq("nbm").all():
+        return result
+    keys = ["resort_slug", "valid_end_utc", "window_hours"]
+    cases = [*keys, "init_time_utc", "forecast_cutoff_utc"]
+    reference = nbm.groupby([*keys, "init_time_utc"], as_index=False).agg(
+        nbm_mm=("snowfall_mm", "mean"), available=("availability_utc", "max")
+    )
+    pairs = group.merge(reference.rename(columns={"init_time_utc": "issued"}), on=keys)
+    pairs = pairs[pairs["available"] <= pairs["forecast_cutoff_utc"]]
+    pairs = pairs[pairs["issued"] == pairs.groupby(cases)["issued"].transform("max")]
+    if pairs.empty:
+        return result
+    members, truth = _pivot_members(pairs, "snowfall_mm", cases, sorted(pairs.member_id.unique()))
+    baseline = pairs.groupby(cases)["nbm_mm"].first()
+    index = pairs.groupby(cases)["snowfall_mm"].count()
+    baseline = baseline[index > 0].to_numpy()
+    loss = fair_crps(members, truth)
+    ref_loss = np.abs(baseline - truth)
+    ok = np.isfinite(loss) & np.isfinite(ref_loss)
+    if ok.any():
+        result["n_paired_baseline"] = int(ok.sum())
+        if ref_loss[ok].sum() > 0:
+            result.update(status="ok", skill_vs_nbm=float(1 - loss[ok].sum() / ref_loss[ok].sum()))
+        else:
+            result["status"] = "zero_baseline_error"
+    return result
+
+
 class VerificationHarness:
     """Aligns deterministic or ensemble forecasts with observations and builds scorecards."""
 
@@ -59,8 +93,10 @@ class VerificationHarness:
         self,
         forecasts_df: pd.DataFrame,
         obs_df: pd.DataFrame,
+        *,
+        forecast_cutoff_utc: str | pd.Timestamp | None = None,
     ) -> pd.DataFrame:
-        """Join forecasts to observations on `(resort_slug, valid_end_utc == obs_time_utc)`."""
+        """Join exact valid intervals, excluding issues unavailable at the cutoff."""
         if forecasts_df.empty or obs_df.empty:
             return pd.DataFrame()
 
@@ -68,6 +104,51 @@ class VerificationHarness:
         ob = obs_df.copy()
         fc["valid_end_utc"] = pd.to_datetime(fc["valid_end_utc"], utc=True)
         ob["obs_time_utc"] = pd.to_datetime(ob["obs_time_utc"], utc=True)
+        fc["init_time_utc"] = pd.to_datetime(fc["init_time_utc"], utc=True, errors="coerce")
+        if "valid_start_utc" in ob:
+            observed = (ob.obs_time_utc - pd.to_datetime(ob.valid_start_utc, utc=True)) / pd.Timedelta(hours=1)
+            if "window_hours" in ob:
+                ob = ob[observed.eq(ob.window_hours)].copy()
+            else:
+                ob["window_hours"] = observed
+        elif "window_hours" not in ob:
+            ob["window_hours"] = 24
+        if "valid_start_utc" in fc:
+            duration = (fc.valid_end_utc - pd.to_datetime(fc.valid_start_utc, utc=True)) / pd.Timedelta(hours=1)
+            if "window_hours" in fc:
+                fc = fc[duration.eq(fc.window_hours) | duration.isna()].copy()
+            else:
+                fc["window_hours"] = duration
+        if "window_hours" not in fc:
+            fc["window_hours"] = (
+                pd.to_numeric(fc["lead_hours"], errors="coerce").fillna(24)
+                if "lead_hours" in fc
+                else 24
+            )
+        available = fc.init_time_utc
+        for col in ("issued_at_utc", "available_at_utc"):
+            if col in fc:
+                stamp = pd.to_datetime(fc[col], utc=True)
+                available = available.where(stamp.isna() | (stamp <= available), stamp)
+        fc["availability_utc"] = available
+        cutoff = available
+        if "forecast_cutoff_utc" in fc:
+            cutoff = pd.to_datetime(fc.forecast_cutoff_utc, utc=True).fillna(available)
+        if forecast_cutoff_utc is not None:
+            limit = pd.to_datetime(forecast_cutoff_utc, utc=True)
+            cutoff = cutoff.clip(upper=limit) if "forecast_cutoff_utc" in fc else limit
+        fc["forecast_cutoff_utc"] = cutoff
+        if forecast_cutoff_utc is not None or "forecast_cutoff_utc" in forecasts_df.columns:
+            fc = fc[fc.init_time_utc.notna() & (available <= fc.forecast_cutoff_utc)].copy()
+        else:
+            fc = fc[fc.init_time_utc.isna() | (available <= fc.forecast_cutoff_utc)].copy()
+            if fc["init_time_utc"].isna().any():
+                fc["init_time_utc"] = fc["init_time_utc"].fillna(fc["valid_end_utc"])
+        if "lead_hours" in fc.columns and fc["lead_hours"].isna().any():
+            fc["lead_hours"] = fc["lead_hours"].fillna(-1.0)
+        for col in ("qpf_mm", "slr"):
+            if col not in fc:
+                fc[col] = np.nan
 
         if "member_id" not in fc.columns:
             fc["member_id"] = -1
@@ -78,7 +159,8 @@ class VerificationHarness:
             "qsf_mm": "obs_snowfall_mm",
             "slr": "obs_slr",
         }
-        keep_obs = ["resort_slug", "obs_time_utc"]
+        obs_keys = ["resort_slug", "obs_time_utc", "window_hours"]
+        keep_obs = obs_keys.copy()
         keep_obs.extend(
             extra for extra in ("water_year", "region", "slr_qc_passed") if extra in ob.columns
         )
@@ -90,11 +172,11 @@ class VerificationHarness:
                 ob[dst_col] = np.nan
                 keep_obs.append(dst_col)
 
-        ob_dedup = ob[keep_obs].drop_duplicates(subset=["resort_slug", "obs_time_utc"], keep="last")
+        ob_dedup = ob[keep_obs].drop_duplicates(subset=obs_keys, keep="last")
         merged = fc.merge(
             ob_dedup,
-            left_on=["resort_slug", "valid_end_utc"],
-            right_on=["resort_slug", "obs_time_utc"],
+            left_on=["resort_slug", "valid_end_utc", "window_hours"],
+            right_on=obs_keys,
             how="inner",
             suffixes=("", "_obs"),
         )
@@ -116,6 +198,7 @@ class VerificationHarness:
             ens_qsf, obs_qsf = _pivot_members(grp, "snowfall_mm", key_cols, member_ids)
             ens_qpf, obs_qpf = _pivot_members(grp, "qpf_mm", key_cols, member_ids)
             mean_qsf = np.nanmean(ens_qsf, axis=-1)
+            row["coverage_80"] = interval_coverage(ens_qsf, obs_qsf)
             mean_qpf = np.nanmean(ens_qpf, axis=-1)
 
             qsf_det = deterministic_metrics(mean_qsf, obs_qsf)
@@ -193,22 +276,25 @@ class VerificationHarness:
         obs_df: pd.DataFrame,
         *,
         group_by: Sequence[str] = ("source", "region"),
+        forecast_cutoff_utc: str | pd.Timestamp | None = None,
     ) -> pd.DataFrame:
         """Compute stratified verification scorecard."""
-        aligned = self.align(forecasts_df, obs_df)
+        aligned = self.align(forecasts_df, obs_df, forecast_cutoff_utc=forecast_cutoff_utc)
         if aligned.empty:
             return pd.DataFrame()
 
         group_cols = [c for c in group_by if c in aligned.columns]
         rows: list[dict[str, object]] = []
+        nbm = aligned[aligned["source"].str.lower().eq("nbm")] if "source" in aligned else pd.DataFrame()
         if not group_cols:
-            rows.append(self._score_group(aligned))
+            rows.append({**self._score_group(aligned), **_paired_skill(aligned, nbm)})
         else:
             for keys, grp in aligned.groupby(group_cols, sort=True, dropna=False):
                 if not isinstance(keys, tuple):
                     keys = (keys,)
                 rec: dict[str, object] = dict(zip(group_cols, keys))
                 rec.update(self._score_group(grp))
+                rec.update(_paired_skill(grp, nbm))
                 rows.append(rec)
         return pd.DataFrame(rows)
 

@@ -148,7 +148,9 @@ class SnowfallPhysicsDiagnostic:
 
         tw2m_k = wet_bulb_temperature(t2m, sp, r2m)
         tw2m_c = tw2m_k - KELVIN_OFFSET
-        snow_lvl_out = wet_bulb_snow_level(t_prof, p_prof, r_prof, z_prof, axis=-1)
+        snow_lvl_out = wet_bulb_snow_level(
+            t_prof, p_prof, r_prof, z_prof, surface_p_pa=sp, axis=-1
+        )
         phase = precip_phase_probability(
             tw2m_c,
             snow_lvl_out["max_warm_nose_tw_c"],
@@ -156,7 +158,9 @@ class SnowfallPhysicsDiagnostic:
         )
         p_snow = phase["p_snow"]
 
-        dgz = dgz_overlap_index(t_prof, r_prof, w_prof, p_prof, axis=-1)["dgz_omega_overlap"]
+        dgz = dgz_overlap_index(
+            t_prof, r_prof, w_prof, p_prof, surface_p_pa=sp, axis=-1
+        )["dgz_omega_overlap"]
         kuchera = slr_kuchera(t_prof, p_prof, sfc_p_pa=sp, axis=-1)
         cobb = slr_cobb(t_prof, r_prof, w_prof, p_prof, sfc_p_pa=sp, axis=-1)
         phys_slr = slr_physics_composite(

@@ -10,7 +10,7 @@ import numpy as np
 import pandas as pd
 
 from snowfall.catalog import PilotStation
-from snowfall.store import OBSERVATION_COLUMNS, compute_water_year
+from snowfall.store import OBSERVATION_COLUMNS, observation_intervals
 
 GHCN_BY_STATION_URL = "https://www.ncei.noaa.gov/pub/data/ghcn/daily/by_station"
 
@@ -66,6 +66,12 @@ def parse_ghcn_csv_lines(
             continue
 
         rec = by_date.setdefault(date_str, {})
+        if element in ("PRCP", "SNOW", "SNWD") and len(parts) >= 8:
+            clock = parts[7].strip()
+            if len(clock) == 4 and clock.isdigit():
+                hour, minute = int(clock[:2]), int(clock[2:])
+                if (hour < 24 and minute < 60) or clock == "2400":
+                    rec["minutes"] = hour * 60 + minute
         if element == "PRCP":
             if raw_val >= 0.0:
                 rec["precip_mm"] = raw_val / 10.0
@@ -97,6 +103,12 @@ def parse_ghcn_csv_lines(
                 "network": station.network,
                 "region": station.region,
                 "obs_time_utc": iso,
+                "obs_end_utc": (
+                    pd.Timestamp(iso, tz="UTC")
+                    + pd.Timedelta(hours=5 if station.region == "green_mountains" else 7,
+                                   minutes=vals["minutes"])
+                    if "minutes" in vals else pd.NaT
+                ),
                 "swe_mm": np.nan,
                 "snow_depth_mm": vals.get("snow_depth_mm", np.nan),
                 "snowfall_mm": vals.get("snowfall_mm", np.nan),
@@ -112,10 +124,7 @@ def parse_ghcn_csv_lines(
             }
         )
 
-    df = pd.DataFrame(rows)
-    df["obs_time_utc"] = pd.to_datetime(df["obs_time_utc"], utc=True)
-    df["water_year"] = compute_water_year(df["obs_time_utc"])
-    return df[list(OBSERVATION_COLUMNS)]
+    return observation_intervals(pd.DataFrame(rows))
 
 
 def fetch_ghcn_daily(

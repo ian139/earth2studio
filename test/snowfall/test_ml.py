@@ -94,6 +94,7 @@ def _synthetic_two_region_dataset(n_per_station: int = 45, seed: int = 7) -> pd.
                     "obs_time_utc": dt,
                     "water_year": wy,
                     "qpf_mm": obs_qpf,
+                    "precip_measured_mm": obs_qpf,
                     "qsf_mm": obs_qsf,
                     "delta_swe_mm": obs_qpf,
                     "delta_depth_mm": obs_qsf,
@@ -137,6 +138,8 @@ def test_ml_bundle_quantiles_monotonicity_and_persistence(tmp_path: Path) -> Non
     model_path = tmp_path / "ml_bundle.joblib"
     bundle.save(model_path)
     reloaded = SnowfallMLBundle.load(model_path)
+    assert reloaded.metadata["train_cutoff_utc"] == df["obs_time_utc"].max().isoformat()
+    assert reloaded.qpf_model is not None
     preds2 = reloaded.predict_quantiles(df.head(10))
     np.testing.assert_allclose(preds["qsf_p50_mm"].head(10), preds2["qsf_p50_mm"], rtol=1e-12)
 

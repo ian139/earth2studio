@@ -3,17 +3,18 @@
  *
  * Layer order, bottom to top:
  *   land, hillshade, water   OpenFreeMap vectors over AWS terrain relief
- *   weather                  stepped forecast raster, computed from resort forecasts and the regional DEM
+ *   weather                  stepped forecast colors, computed from resort forecasts and the regional DEM
  *   roads, borders, names    OpenFreeMap vectors
  *   markers                  resort points and stations
  *
- * Raster pipeline:
+ * Weather pipeline:
  *   1. Tabulate each resort's forecast as a function of elevation.
  *   2. Blend resorts at every DEM cell (precomputed inverse-distance weights),
  *      reading each table at that cell's real elevation.
- *   3. Sample the continuous field at screen resolution over the visible area,
- *      then bin it, so band edges stay sharp contours at every zoom.
- * A new time step or layer runs all three; panning and zooming repeat only step 3.
+ *   3. Upload that field as a small texture. A shader interpolates it at every
+ *      screen pixel, then bins it, so band edges stay sharp contours at every zoom.
+ * A new time step or layer runs all three; panning and zooming only redraw one
+ * quad on the GPU.
  */
 
 import {
@@ -31,6 +32,8 @@ import {
   stepIndexAt,
   toNum,
 } from './charts.js';
+import { ConusTextureArrayLayer } from './conus_layer.js';
+import { US_PLACES } from './places.js';
 
 const maplibregl = window.maplibregl;
 
@@ -68,7 +71,7 @@ const PROB_BINS = [
 ];
 
 const SLR_BINS = [
-  { min: 0, color: '#f2a65a', label: '<8:1' },
+  { min: 2, color: '#f2a65a', label: '2–8:1' },
   { min: 8, color: '#fde08b', label: '8–10' },
   { min: 10, color: '#a6dba0', label: '10–12' },
   { min: 12, color: '#67a9cf', label: '12–15' },
@@ -93,7 +96,7 @@ const INTENSITY = [0.05, 0.5, 2];
 /** Rows match intensity class: none, light, moderate, heavy. */
 const PTYPE_COLORS = {
   rain: ['#d3eadd', '#6ee7b7', '#10b981', '#047857'],
-  mix: ['#fbe3b5', '#f59e0b', '#ec4899', '#ec4899'],
+  mix: ['#fbe3b5', '#f59e0b', '#ec4899', '#be185d'],
   snow: ['#dbe8f8', '#93c5fd', '#2563eb', '#1e3a8a'],
 };
 
@@ -105,7 +108,7 @@ const edges = (bins, unit, top) => ({
 
 /** Colorbar content per mode, blocks listed top to bottom. */
 export const COLORBARS = {
-  snowfall: { title: 'Inches', ...edges(SNOW_BINS, '"', '72"+') },
+  snowfall: { title: 'Inches', ...edges(SNOW_BINS, '"', '60"+') },
   prob6: { title: 'Chance', ...edges(PROB_BINS, '%', null) },
   slr: { title: 'SLR', blocks: cells(SLR_BINS) },
   snowlevel: { title: 'Feet', blocks: cells(LEVEL_BINS) },
@@ -115,11 +118,11 @@ export const COLORBARS = {
       { color: PTYPE_COLORS.snow[3], label: 'Heavy snow' },
       { color: PTYPE_COLORS.snow[2], label: 'Moderate' },
       { color: PTYPE_COLORS.snow[1], label: 'Light' },
-      { color: PTYPE_COLORS.snow[0], label: 'Above line' },
+      { color: PTYPE_COLORS.snow[0], label: 'Lightest snow' },
       { color: PTYPE_COLORS.mix[2], label: 'Heavy mix', gap: true },
       { color: PTYPE_COLORS.mix[1], label: 'Light mix' },
-      { color: PTYPE_COLORS.mix[0], label: 'Snow line' },
-      { color: PTYPE_COLORS.rain[0], label: 'Below line', gap: true },
+      { color: PTYPE_COLORS.mix[0], label: 'Lightest mix' },
+      { color: PTYPE_COLORS.rain[0], label: 'Lightest rain', gap: true },
       { color: PTYPE_COLORS.rain[1], label: 'Light' },
       { color: PTYPE_COLORS.rain[2], label: 'Moderate' },
       { color: PTYPE_COLORS.rain[3], label: 'Heavy rain' },
@@ -227,54 +230,14 @@ const ELEV_BIN_FT = 25;
 const DEG = Math.PI / 180;
 
 const mercatorY = (lat) => Math.asinh(Math.tan(lat * DEG));
-const inverseMercatorY = (y) => Math.atan(Math.sinh(y)) / DEG;
-
-/** Pack a CSS hex color as a little-endian RGBA word. */
-function pack(hex, alpha = 255) {
-  const n = parseInt(hex.slice(1), 16);
-  return ((alpha << 24) | ((n & 255) << 16) | (n & 0xff00) | (n >> 16)) >>> 0;
-}
-
-/** Mix two packed colors; `t` runs from 0 (all `a`) to 1 (all `b`). */
-function mixPacked(a, b, t) {
-  const wb = (t * 256) | 0;
-  const wa = 256 - wb;
-  const rb = ((a & 0xff00ff) * wa + (b & 0xff00ff) * wb) >>> 8;
-  const ag = ((a >>> 8) & 0xff00ff) * wa + ((b >>> 8) & 0xff00ff) * wb;
-  return ((rb & 0xff00ff) | (ag & 0xff00ff00)) >>> 0;
-}
-
-/**
- * Edges between consecutive colors. Values under the first bin are transparent.
- * `bias` keeps rounding noise in a flat field from straddling an edge.
- */
-function colorScale(bins, bias) {
-  const colors = bins.map((b) => pack(b.color));
-  const mins = bins.map((b) => b.min);
-  if (mins[0] > 0) colors.unshift(pack(bins[0].color, 0));
-  else mins.shift();
-  return { edges: Float64Array.from(mins), colors: Uint32Array.from(colors), bias };
-}
-
-const SNOW_SCALE = colorScale(SNOW_BINS, 5e-5);
-const PROB_SCALE = colorScale(PROB_BINS, 5e-4);
-const SLR_SCALE = colorScale(SLR_BINS, 5e-5);
-const LEVEL_SCALE = colorScale(LEVEL_BINS, 0.05);
-
-const TYPE_EDGES = Float64Array.of(-MIX_HALF_FT, MIX_HALF_FT);
-const INTENSITY_EDGES = Float64Array.from(INTENSITY);
-const INTENSITY_BIAS = 5e-5;
-const INTENSITY_CLASSES = PTYPE_COLORS.snow.length;
-/** Indexed [type][intensity]. */
-const PTYPE_PALETTE = Uint32Array.from(
-  ['rain', 'mix', 'snow'].flatMap((type) => PTYPE_COLORS[type].map((hex) => pack(hex)))
-);
 
 /** Decode the DEM and precompute everything that does not change with time. */
 function buildTerrain(dem, resorts) {
   const { width: w, height: h, bounds } = dem;
   const [[south, west], [north, east]] = bounds;
-  const bytes = Uint8Array.from(atob(dem.elev_ft_b64), (c) => c.charCodeAt(0));
+  const binary = atob(dem.elev_ft_b64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < bytes.length; i++) bytes[i] = binary.charCodeAt(i);
   const elev = new Int16Array(bytes.buffer);
 
   const count = w * h;
@@ -283,151 +246,59 @@ function buildTerrain(dem, resorts) {
   const latAt = (r) => north - ((north - south) * r) / (h - 1);
   const lonAt = (c) => west + ((east - west) * c) / (w - 1);
 
-  // Inverse-distance weights with an 8 km core, so neighbors blend smoothly.
-  const weights = new Float32Array(count * K);
-  const elevBin = new Uint16Array(count);
+  // Inverse-distance weights with an 8 km core; keep the top 4 nearest resorts
+  // per cell (1/d^3 decays rapidly) for an unrolled 4-tap blend inner loop.
+  const TOP_K = Math.min(4, K);
+  const topW = new Float32Array(count * 4);
+  const topIdx = new Uint8Array(count * 4);
+  const elevOffset = new Uint32Array(count);
+  const tmpW = new Float32Array(K);
   let topBin = 0;
   for (let r = 0, p = 0; r < h; r++) {
+    const lat = latAt(r);
     for (let c = 0; c < w; c++, p++) {
-      let sum = 0;
+      const lon = lonAt(c);
       for (let k = 0; k < K; k++) {
-        const dy = (latAt(r) - resorts[k].lat) * 111.2;
-        const dx = (lonAt(c) - resorts[k].lon) * 111.2 * cosLat;
-        const weight = (dx * dx + dy * dy + 64) ** -1.5;
-        weights[p * K + k] = weight;
-        sum += weight;
+        const dy = (lat - resorts[k].lat) * 111.2;
+        const dx = (lon - resorts[k].lon) * 111.2 * cosLat;
+        const d2 = dx * dx + dy * dy + 64;
+        tmpW[k] = 1 / (d2 * Math.sqrt(d2));
       }
-      for (let k = 0; k < K; k++) weights[p * K + k] /= sum;
-      elevBin[p] = Math.round(Math.max(0, elev[p]) / ELEV_BIN_FT);
-      topBin = Math.max(topBin, elevBin[p]);
+      const base = p * 4;
+      let sum = 0;
+      for (let j = 0; j < TOP_K; j++) {
+        let bestK = 0;
+        let bestW = -1;
+        for (let k = 0; k < K; k++) {
+          if (tmpW[k] > bestW) {
+            bestW = tmpW[k];
+            bestK = k;
+          }
+        }
+        topIdx[base + j] = bestK;
+        topW[base + j] = bestW;
+        sum += bestW;
+        tmpW[bestK] = -1;
+      }
+      const invSum = sum > 0 ? 1 / sum : 0;
+      for (let j = 0; j < TOP_K; j++) topW[base + j] *= invSum;
+      const bin = Math.round(Math.max(0, elev[p]) / ELEV_BIN_FT);
+      elevOffset[p] = bin * K;
+      if (bin > topBin) topBin = bin;
     }
   }
 
+  const { x: x0, y: y0 } = maplibregl.MercatorCoordinate.fromLngLat([west, north]);
+  const { x: x1, y: y1 } = maplibregl.MercatorCoordinate.fromLngLat([east, south]);
+
   return {
-    w, h, K, bounds, weights, elevBin,
+    w, h, K, bounds, topW, topIdx, elevOffset,
+    quad: { x0, y0, dx: x1 - x0, dy: y1 - y0 },
     bins: topBin + 1,
+    table: new Float32Array((topBin + 1) * K),
     fields: [new Float32Array(count), new Float32Array(count)],
-    lines: new Float32Array(w),
+    texels: new Uint8Array(4 * count),
   };
-}
-
-/* -------------------------------------------------------------------------- */
-/* Screen-resolution sampling                                                 */
-/* -------------------------------------------------------------------------- */
-
-/** Part of the DEM's width and height over which the raster fades out at its edge. */
-const EDGE_FADE = 0.05;
-/** Half the width of a blended contour edge, in output pixels. */
-const FEATHER = 0.6;
-
-const edgeFade = (t) => clamp(Math.min(t, 1 - t) / EDGE_FADE, 0, 1);
-
-/**
- * Where each output pixel falls on the DEM grid. Rows are evenly spaced in Web
- * Mercator, as the map draws them. One extra row and column let the painters
- * measure the field's slope at the last pixel.
- */
-function buildGrid(terrain, clip, outW, outH) {
-  const { w, h, bounds } = terrain;
-  const [[south, west], [north, east]] = bounds;
-
-  const colCell = new Uint16Array(4 * (outW + 1));
-  const colWeight = new Float32Array(4 * (outW + 1));
-  const fadeX = new Float32Array(outW);
-  for (let x = 0; x <= outW; x++) {
-    const t = (clip.west - west + ((x + 0.5) / outW) * (clip.east - clip.west)) / (east - west);
-    const u = clamp(t, 0, 1) * (w - 1);
-    const cell = Math.min(w - 2, Math.floor(u));
-    const f = u - cell;
-    const f2 = f * f;
-    const f3 = f2 * f;
-    colCell.set([Math.max(0, cell - 1), cell, cell + 1, Math.min(w - 1, cell + 2)], 4 * x);
-    colWeight.set(
-      [(2 * f2 - f - f3) / 2, (2 - 5 * f2 + 3 * f3) / 2, (f + 4 * f2 - 3 * f3) / 2, (f3 - f2) / 2],
-      4 * x
-    );
-    if (x < outW) fadeX[x] = edgeFade(t);
-  }
-
-  const rowCell = new Uint16Array(outH + 1);
-  const rowFrac = new Float32Array(outH + 1);
-  const fadeY = new Float32Array(outH);
-  const yNorth = mercatorY(north);
-  const ySouth = mercatorY(south);
-  const yTop = mercatorY(clip.north);
-  const ySpan = yTop - mercatorY(clip.south);
-  for (let y = 0; y <= outH; y++) {
-    const my = yTop - ((y + 0.5) / outH) * ySpan;
-    const v = clamp((north - inverseMercatorY(my)) / (north - south), 0, 1) * (h - 1);
-    rowCell[y] = Math.min(h - 2, Math.floor(v));
-    rowFrac[y] = v - rowCell[y];
-    if (y < outH) fadeY[y] = edgeFade((yNorth - my) / (yNorth - ySouth));
-  }
-
-  const row = () => new Float32Array(outW + 1);
-  return {
-    clip, outW, outH, colCell, colWeight, fadeX, rowCell, rowFrac, fadeY,
-    rows: [row(), row(), row(), row()],
-  };
-}
-
-/** 1D Catmull-Rom cubic interpolation between p1 and p2 at t in [0, 1]. */
-function catmullRom(p0, p1, p2, p3, t) {
-  const t2 = t * t;
-  const t3 = t2 * t;
-  return (
-    0.5 *
-    (2 * p1 +
-      (-p0 + p2) * t +
-      (2 * p0 - 5 * p1 + 4 * p2 - p3) * t2 +
-      (-p0 + 3 * p1 - 3 * p2 + p3) * t3)
-  );
-}
-
-/** Bicubically (Catmull-Rom) sample one output row of `field` into `out`. */
-function sampleRow(terrain, grid, field, y, out) {
-  const { w, h, lines } = terrain;
-  const { outW, colCell, colWeight, rowCell, rowFrac } = grid;
-  const r = rowCell[y];
-  const o0 = Math.max(0, r - 1) * w;
-  const o1 = r * w;
-  const o2 = o1 + w;
-  const o3 = Math.min(h - 1, r + 2) * w;
-  const fy = rowFrac[y];
-  const lastCell = colCell[4 * outW + 3];
-  for (let c = colCell[0]; c <= lastCell; c++) {
-    lines[c] = catmullRom(field[o0 + c], field[o1 + c], field[o2 + c], field[o3 + c], fy);
-  }
-  for (let x = 0, i = 0; x <= outW; x++, i += 4) {
-    out[x] =
-      lines[colCell[i]] * colWeight[i] +
-      lines[colCell[i + 1]] * colWeight[i + 1] +
-      lines[colCell[i + 2]] * colWeight[i + 2] +
-      lines[colCell[i + 3]] * colWeight[i + 3];
-  }
-}
-
-/** Half-width of an edge's blend, in field units, from the slope at pixel `x`. */
-function featherAt(line, next, x) {
-  const dx = line[x + 1] - line[x];
-  const dy = next[x] - line[x];
-  return FEATHER * Math.sqrt(dx * dx + dy * dy);
-}
-
-/**
- * Bin index of `v`, fractional within `half` of an edge: 2.3 is 30% of the way
- * from color 2 to color 3. The search starts at `hint`, the previous pixel's bin.
- */
-function binPosition(edges, v, half, hint) {
-  let i = hint;
-  while (i < edges.length && v >= edges[i]) i++;
-  while (i > 0 && v < edges[i - 1]) i--;
-  const above = i > 0 ? v - edges[i - 1] : Infinity;
-  const below = i < edges.length ? edges[i] - v : Infinity;
-  const reach = Math.min(half, (above + below) / 2);
-  if (above < reach) return i - 0.5 + above / (2 * reach);
-  if (below < reach) return i + 0.5 - below / (2 * reach);
-  return i;
 }
 
 /**
@@ -435,124 +306,71 @@ function binPosition(edges, v, half, hint) {
  * or null for a resort with no forecast at this time.
  */
 function blend(terrain, sources, out) {
-  const { K, bins, weights, elevBin } = terrain;
-  const table = new Float32Array(bins * K);
-  const active = sources.map((s) => (s === null ? 0 : 1));
+  const { K, bins, topW, topIdx, elevOffset, table } = terrain;
+  const active = new Uint8Array(K);
+  let complete = true;
+  let fallbackK = 0;
   for (let k = 0; k < K; k++) {
     const source = sources[k];
-    if (source === null) continue;
-    for (let b = 0; b < bins; b++) {
-      table[b * K + k] = typeof source === 'function' ? source(b * ELEV_BIN_FT) : source;
+    if (source === null) {
+      complete = false;
+    } else {
+      active[k] = 1;
+      fallbackK = k;
+    }
+    const isFn = typeof source === 'function';
+    const val = isFn ? 0 : (source ?? 0);
+    for (let b = 0, off = k; b < bins; b++, off += K) {
+      table[off] = isFn ? source(b * ELEV_BIN_FT) : val;
     }
   }
-  const complete = active.every(Boolean);
-  for (let p = 0, i = 0; p < out.length; p++) {
-    let t = elevBin[p] * K;
-    let sum = 0;
-    if (complete) {
-      for (let k = 0; k < K; k++) sum += weights[i++] * table[t++];
-      out[p] = sum;
-    } else {
-      let norm = 0;
-      for (let k = 0; k < K; k++, i++, t++) {
-        sum += weights[i] * table[t];
-        norm += weights[i] * active[k];
-      }
-      out[p] = sum / norm;
+  const len = out.length;
+  if (complete) {
+    for (let p = 0, i = 0; p < len; p++, i += 4) {
+      const off = elevOffset[p];
+      out[p] =
+        topW[i] * table[off + topIdx[i]] +
+        topW[i + 1] * table[off + topIdx[i + 1]] +
+        topW[i + 2] * table[off + topIdx[i + 2]] +
+        topW[i + 3] * table[off + topIdx[i + 3]];
+    }
+  } else {
+    for (let p = 0, i = 0; p < len; p++, i += 4) {
+      const off = elevOffset[p];
+      const k0 = topIdx[i], k1 = topIdx[i + 1], k2 = topIdx[i + 2], k3 = topIdx[i + 3];
+      const w0 = active[k0] ? topW[i] : 0;
+      const w1 = active[k1] ? topW[i + 1] : 0;
+      const w2 = active[k2] ? topW[i + 2] : 0;
+      const w3 = active[k3] ? topW[i + 3] : 0;
+      const norm = w0 + w1 + w2 + w3;
+      out[p] =
+        norm > 0
+          ? (w0 * table[off + k0] + w1 * table[off + k1] + w2 * table[off + k2] + w3 * table[off + k3]) / norm
+          : table[off + fallbackK];
     }
   }
   return out;
 }
 
-function paintBins(terrain, grid, field, scale, pixels) {
-  const { outW, outH, rows } = grid;
-  const { edges, colors, bias } = scale;
-  let [line, next] = rows;
-  let i = 0;
-  sampleRow(terrain, grid, field, 0, line);
-  for (let y = 0, o = 0; y < outH; y++) {
-    sampleRow(terrain, grid, field, y + 1, next);
-    for (let x = 0; x < outW; x++, o++) {
-      const at = binPosition(edges, line[x] + bias, featherAt(line, next, x), i);
-      i = at | 0;
-      pixels[o] = at === i ? colors[i] : mixPacked(colors[i], colors[i + 1], at - i);
-    }
-    [line, next] = [next, line];
-  }
-}
-
-function paintPtype(terrain, grid, height, intensity, pixels) {
-  const { outW, outH, rows } = grid;
-  let [above, aboveNext, rate, rateNext] = rows;
-  let type = 0;
-  let level = 0;
-  sampleRow(terrain, grid, height, 0, above);
-  sampleRow(terrain, grid, intensity, 0, rate);
-  for (let y = 0, o = 0; y < outH; y++) {
-    sampleRow(terrain, grid, height, y + 1, aboveNext);
-    sampleRow(terrain, grid, intensity, y + 1, rateNext);
-    for (let x = 0; x < outW; x++, o++) {
-      const typeAt = binPosition(TYPE_EDGES, above[x], featherAt(above, aboveNext, x), type);
-      const levelAt = binPosition(INTENSITY_EDGES, rate[x] + INTENSITY_BIAS, featherAt(rate, rateNext, x), level);
-      type = typeAt | 0;
-      level = levelAt | 0;
-      const p = type * INTENSITY_CLASSES + level;
-      const q = p + INTENSITY_CLASSES;
-      let color = PTYPE_PALETTE[p];
-      if (levelAt !== level) color = mixPacked(color, PTYPE_PALETTE[p + 1], levelAt - level);
-      if (typeAt !== type) {
-        let other = PTYPE_PALETTE[q];
-        if (levelAt !== level) other = mixPacked(other, PTYPE_PALETTE[q + 1], levelAt - level);
-        color = mixPacked(color, other, typeAt - type);
-      }
-      pixels[o] = color;
-    }
-    [above, aboveNext] = [aboveNext, above];
-    [rate, rateNext] = [rateNext, rate];
-  }
-}
-
-/** Fade the raster's outer edge so the DEM boundary is not a hard rectangle. */
-function fadeEdges(grid, pixels) {
-  const { outW, outH, fadeX, fadeY } = grid;
-  const inner = fadeX.findIndex((f) => f === 1);
-  const outer = fadeX.findLastIndex((f) => f === 1);
-  for (let y = 0; y < outH; y++) {
-    const fy = fadeY[y];
-    for (let x = 0; x < outW; x++) {
-      if (fy === 1 && x === inner) x = outer + 1;
-      if (x >= outW) break;
-      const o = y * outW + x;
-      const alpha = Math.round((pixels[o] >>> 24) * fy * fadeX[x]);
-      pixels[o] = (pixels[o] & 0xffffff) | (alpha << 24);
-    }
-  }
-}
-
 /**
- * Blend one view's forecast over the DEM. Returns a painter that draws it for
- * any grid, valid until the terrain's next blend.
+ * Each resort's forecast for one view, as `blend` sources: one list per texture
+ * channel pair.
  */
-function forecastPainter(terrain, resorts, view) {
-  const { fields } = terrain;
+function forecastSources(resorts, view) {
   const { mode, lead } = view;
   const steps = resorts.map((r) => r.timeline[stepIndexAt(r, lead)] ?? null);
-  const elevations = resorts.map((r) => [r.base_ft, r.mid_ft, r.summit_ft]);
-  const binned = (sources, scale) => {
-    const field = blend(terrain, sources, fields[0]);
-    return (grid, pixels) => paintBins(terrain, grid, field, scale, pixels);
-  };
 
   if (mode === 'snowfall' || mode === 'prob6') {
-    const sources = resorts.map((r, k) => {
+    const sources = resorts.map((r) => {
       const values = mode === 'prob6' ? probProfile(r, lead) : snowProfile(r, view);
       if (!values) return null;
       const i = stepIndexAt(r, lead);
       const single = mode === 'snowfall' && view.accum === 'step';
       const line = stormSnowLine(r, single ? i : 0, i);
-      return (z) => valueAtElevation(elevations[k], values, line, z);
+      const elevations = [r.base_ft, r.mid_ft, r.summit_ft];
+      return (z) => valueAtElevation(elevations, values, line, z);
     });
-    return binned(sources, mode === 'prob6' ? PROB_SCALE : SNOW_SCALE);
+    return [sources];
   }
 
   if (mode === 'slr') {
@@ -563,17 +381,374 @@ function forecastPainter(terrain, resorts, view) {
       const atMid = slrLift(resorts[k].mid_ft, line);
       return (z) => Math.max(0, s.slr + slrLift(z, line) - atMid);
     });
-    return binned(sources, SLR_SCALE);
+    return [sources];
   }
 
-  if (mode === 'snowlevel') {
-    const levels = steps.map((s) => s && snowLevelAt(s));
-    if (levels.every((v) => v === null)) return (grid, pixels) => pixels.fill(0);
-    return binned(levels, LEVEL_SCALE);
+  if (mode === 'snowlevel') return [steps.map((s) => s && snowLevelAt(s))];
+
+  return [
+    steps.map((s, k) => s && heightAboveLine(resorts[k], s)),
+    steps.map((s) => s && intensityOf(s)),
+  ];
+}
+
+/**
+ * Blend one view's forecast over the DEM into `terrain.texels`. Returns false
+ * when no resort has a forecast to draw.
+ */
+function renderField(terrain, resorts, view) {
+  const channels = forecastSources(resorts, view);
+  if (channels[0].every((s) => s === null)) return false;
+  const { min, span } = SCALES[view.mode];
+  channels.forEach((sources, c) => {
+    packField(blend(terrain, sources, terrain.fields[c]), min[c], span[c], terrain.texels, 2 * c);
+  });
+  return true;
+}
+
+/** Write `field` as big-endian 16-bit fixed point at byte `offset` of each RGBA texel. */
+function packField(field, min, span, texels, offset) {
+  const scale = FIXED_MAX / span;
+  for (let p = 0, o = offset; p < field.length; p++, o += 4) {
+    const q = clamp((field[p] - min) * scale, 0, FIXED_MAX) + 0.5;
+    texels[o] = q >> 8;
+    texels[o + 1] = q;
   }
-  const height = blend(terrain, steps.map((s, k) => s && heightAboveLine(resorts[k], s)), fields[0]);
-  const intensity = blend(terrain, steps.map((s) => s && intensityOf(s)), fields[1]);
-  return (grid, pixels) => paintPtype(terrain, grid, height, intensity, pixels);
+}
+
+/* -------------------------------------------------------------------------- */
+/* Weather layer                                                              */
+/* -------------------------------------------------------------------------- */
+
+const FIXED_MAX = 65535;
+const WEATHER_OPACITY = 0.78;
+/** Part of the DEM's width and height over which the colors fade out at its edge. */
+const EDGE_FADE = 0.05;
+const MAX_COLORS = 16;
+
+/** CSS hex color as RGBA in 0..1. */
+function rgba(hex, alpha = 1) {
+  const n = parseInt(hex.slice(1), 16);
+  return [(n >> 16) / 255, ((n >> 8) & 255) / 255, (n & 255) / 255, alpha];
+}
+
+/**
+ * Shader inputs for one mode. `domains` are the [min, max] each channel pair
+ * encodes. `biased` nudges a channel up by one fixed-point step, so a flat
+ * field sitting on a bin's lower bound rounds into that bin.
+ */
+function shaderScale(edges, colors, domains, biased) {
+  const pair = (read) => Float32Array.from([0, 1], (c) => (domains[c] ? read(domains[c], c) : 0));
+  const span = pair(([lo, hi]) => hi - lo);
+  const paddedEdges = new Float32Array(MAX_COLORS);
+  paddedEdges.set(edges);
+  const paddedColors = new Float32Array(4 * MAX_COLORS);
+  paddedColors.set(colors.flat());
+  return {
+    edges: paddedEdges,
+    edgeCount: edges.length,
+    colors: paddedColors,
+    min: pair(([lo]) => lo),
+    span,
+    bias: span.map((s, c) => (biased[c] ? s / FIXED_MAX : 0)),
+    // Only keeps the blend width above zero where the field is flat.
+    minFeather: span.map((s) => Math.max(s, 1) * 3e-7),
+  };
+}
+
+/** Values under a first bin that starts above zero are transparent. */
+function binScale(bins, max) {
+  const colors = bins.map((b) => rgba(b.color));
+  const mins = bins.map((b) => b.min);
+  if (mins[0] > 0) colors.unshift(rgba(bins[0].color, 0));
+  else mins.shift();
+  return shaderScale(mins, colors, [[0, max]], [true]);
+}
+
+const SCALES = {
+  snowfall: binScale(SNOW_BINS, 80),
+  prob6: binScale(PROB_BINS, 100),
+  slr: binScale(SLR_BINS, 30),
+  snowlevel: binScale(LEVEL_BINS, 16000),
+  // Two type edges, then three intensity edges; colors indexed [type * 4 + intensity].
+  precip: shaderScale(
+    [-MIX_HALF_FT, MIX_HALF_FT, ...INTENSITY],
+    ['rain', 'mix', 'snow'].flatMap((type) => PTYPE_COLORS[type].map((hex) => rgba(hex))),
+    [[-4000, 4000], [0, 4]],
+    [false, true]
+  ),
+};
+
+const VERTEX_SHADER = `
+uniform mat4 u_matrix;
+attribute vec2 a_uv;
+varying vec2 v_uv;
+void main() {
+  v_uv = a_uv;
+  gl_Position = u_matrix * vec4(a_uv, 0.0, 1.0);
+}`;
+
+const FRAGMENT_SHADER = `
+uniform sampler2D u_field;
+uniform vec2 u_size;
+uniform float u_latSpan;
+uniform float u_mercSpan;
+uniform float u_sinhNorth;
+uniform float u_coshNorth;
+uniform vec2 u_min;
+uniform vec2 u_span;
+uniform vec2 u_bias;
+uniform vec2 u_minFeather;
+uniform bool u_precip;
+uniform int u_edgeCount;
+uniform float u_edges[${MAX_COLORS}];
+uniform vec4 u_colors[${MAX_COLORS}];
+varying vec2 v_uv;
+
+// Fraction of the way down the DEM's evenly spaced latitudes, from the fraction
+// down its Mercator height. This is atan(sinh(y)) taken as a difference from the
+// north edge: subtracting two latitudes in 32-bit floats would jitter by a pixel
+// at high zoom. The series are exact to float precision over a few degrees.
+float latFraction(float v) {
+  float h = 0.5 * u_mercSpan * v;
+  float h2 = h * h;
+  float sinhH = h * (1.0 + h2 / 6.0 * (1.0 + h2 / 20.0));
+  float coshH = 1.0 + h2 / 2.0 * (1.0 + h2 / 12.0);
+  float t = sinhH / (u_coshNorth * coshH - u_sinhNorth * sinhH);
+  float t2 = t * t;
+  return 2.0 * t * (1.0 - t2 * (1.0 / 3.0 - t2 / 5.0)) / u_latSpan;
+}
+
+vec2 fieldAt(vec2 cell) {
+  vec4 b = floor(texture2D(u_field, (cell + 0.5) / u_size) * 255.0 + 0.5);
+  return (b.rb * 256.0 + b.ga) / ${FIXED_MAX}.0;
+}
+
+vec4 catmullRom(float f) {
+  float f2 = f * f;
+  float f3 = f2 * f;
+  return 0.5 * vec4(2.0 * f2 - f - f3, 2.0 - 5.0 * f2 + 3.0 * f3, f + 4.0 * f2 - 3.0 * f3, f3 - f2);
+}
+
+vec2 sampleField(vec2 at) {
+  vec2 cell = min(floor(at), u_size - 2.0);
+  vec4 wx = catmullRom(at.x - cell.x);
+  vec4 wy = catmullRom(at.y - cell.y);
+  vec2 sum = vec2(0.0);
+  for (int r = 0; r < 4; r++) {
+    vec2 row = vec2(0.0);
+    for (int c = 0; c < 4; c++) row += wx[c] * fieldAt(cell + vec2(float(c) - 1.0, float(r) - 1.0));
+    sum += wy[r] * row;
+  }
+  return sum;
+}
+
+// 0 below an edge, 1 above it, blended over about a pixel.
+float crossing(float edge, float value, float feather) {
+  return smoothstep(edge - feather, edge + feather, value);
+}
+
+vec4 binColor(float value, float feather) {
+  vec4 color = u_colors[0];
+  for (int i = 0; i < ${MAX_COLORS - 1}; i++) {
+    if (i >= u_edgeCount) break;
+    color = mix(color, u_colors[i + 1], crossing(u_edges[i], value, feather));
+  }
+  return color;
+}
+
+vec4 precipColor(vec2 value, vec2 feather) {
+  vec3 rate = vec3(
+    crossing(u_edges[2], value.y, feather.y),
+    crossing(u_edges[3], value.y, feather.y),
+    crossing(u_edges[4], value.y, feather.y)
+  );
+  vec4 rain = mix(mix(mix(u_colors[0], u_colors[1], rate.x), u_colors[2], rate.y), u_colors[3], rate.z);
+  vec4 mixed = mix(mix(mix(u_colors[4], u_colors[5], rate.x), u_colors[6], rate.y), u_colors[7], rate.z);
+  vec4 snow = mix(mix(mix(u_colors[8], u_colors[9], rate.x), u_colors[10], rate.y), u_colors[11], rate.z);
+  vec4 color = mix(rain, mixed, crossing(u_edges[0], value.x, feather.x));
+  return mix(color, snow, crossing(u_edges[1], value.x, feather.x));
+}
+
+void main() {
+  vec2 uv = clamp(v_uv, 0.0, 1.0);
+  vec2 at = clamp(vec2(uv.x, latFraction(uv.y)), 0.0, 1.0) * (u_size - 1.0);
+  vec2 value = u_min + u_span * sampleField(at);
+  vec2 feather = max(fwidth(value) * 0.75, u_minFeather);
+  value += u_bias;
+  vec4 color = u_precip ? precipColor(value, feather) : binColor(value.x, feather.x);
+
+  vec2 fade = clamp(min(uv, 1.0 - uv) / ${EDGE_FADE}, 0.0, 1.0);
+  float alpha = color.a * fade.x * fade.y * ${WEATHER_OPACITY};
+  gl_FragColor = vec4(color.rgb * alpha, alpha);
+}`;
+
+/** The shaders are written in GLSL ES 1.00; WebGL2 needs 3.00 for `fwidth`. */
+const WEBGL2_VERTEX_HEADER = `#version 300 es
+#define attribute in
+#define varying out
+`;
+const WEBGL2_FRAGMENT_HEADER = `#version 300 es
+precision highp float;
+#define varying in
+#define texture2D texture
+#define gl_FragColor fragColor
+out vec4 fragColor;
+`;
+const WEBGL1_FRAGMENT_HEADER = `#extension GL_OES_standard_derivatives : require
+precision highp float;
+`;
+
+function buildProgram(gl) {
+  const webgl2 = 'texStorage2D' in gl;
+  if (!webgl2) gl.getExtension('OES_standard_derivatives');
+  const program = gl.createProgram();
+  const attach = (type, source) => {
+    const shader = gl.createShader(type);
+    gl.shaderSource(shader, source);
+    gl.compileShader(shader);
+    gl.attachShader(program, shader);
+    return shader;
+  };
+  const shaders = [
+    attach(gl.VERTEX_SHADER, (webgl2 ? WEBGL2_VERTEX_HEADER : '') + VERTEX_SHADER),
+    attach(gl.FRAGMENT_SHADER, (webgl2 ? WEBGL2_FRAGMENT_HEADER : WEBGL1_FRAGMENT_HEADER) + FRAGMENT_SHADER),
+  ];
+  gl.bindAttribLocation(program, 0, 'a_uv');
+  gl.linkProgram(program);
+  if (!gl.getProgramParameter(program, gl.LINK_STATUS) && !gl.isContextLost()) {
+    const log = [gl.getProgramInfoLog(program), ...shaders.map((s) => gl.getShaderInfoLog(s))];
+    throw new Error(`Weather shader failed: ${log.filter(Boolean).join('\n')}`);
+  }
+  for (const shader of shaders) gl.deleteShader(shader);
+  return program;
+}
+
+/**
+ * MapLibre custom layer that draws a terrain's `texels` as one quad. GL uploads
+ * wait for the next frame, where MapLibre expects custom layers to change state.
+ */
+function createWeatherLayer(id) {
+  let map = null;
+  let program = null;
+  let buffer = null;
+  let texture = null;
+  let textureSize = '';
+  let uniforms = null;
+  let shownTerrain = null;
+  let shownMode = null;
+  let stale = false;
+  const matrix = new Float32Array(16);
+
+  function init(gl) {
+    program = buildProgram(gl);
+    uniforms = {};
+    const count = gl.getProgramParameter(program, gl.ACTIVE_UNIFORMS);
+    for (let i = 0; i < count; i++) {
+      const name = gl.getActiveUniform(program, i).name.replace('[0]', '');
+      uniforms[name] = gl.getUniformLocation(program, name);
+    }
+    buffer = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([0, 0, 1, 0, 0, 1, 1, 1]), gl.STATIC_DRAW);
+    texture = gl.createTexture();
+    textureSize = '';
+    stale = true;
+  }
+
+  /** Send the field and everything else that is constant between data changes. */
+  function upload(gl) {
+    const { w, h, bounds, texels } = shownTerrain;
+    if (textureSize === `${w}x${h}`) {
+      gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, w, h, gl.RGBA, gl.UNSIGNED_BYTE, texels);
+    } else {
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, texels);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+      textureSize = `${w}x${h}`;
+    }
+
+    const south = bounds[0][0];
+    const north = bounds[1][0];
+    const yNorth = mercatorY(north);
+    const scale = SCALES[shownMode];
+    gl.uniform1i(uniforms.u_field, 0);
+    gl.uniform2f(uniforms.u_size, w, h);
+    gl.uniform1f(uniforms.u_latSpan, (north - south) * DEG);
+    gl.uniform1f(uniforms.u_mercSpan, yNorth - mercatorY(south));
+    gl.uniform1f(uniforms.u_sinhNorth, Math.sinh(yNorth));
+    gl.uniform1f(uniforms.u_coshNorth, Math.cosh(yNorth));
+    gl.uniform2fv(uniforms.u_min, scale.min);
+    gl.uniform2fv(uniforms.u_span, scale.span);
+    gl.uniform2fv(uniforms.u_bias, scale.bias);
+    gl.uniform2fv(uniforms.u_minFeather, scale.minFeather);
+    gl.uniform1i(uniforms.u_precip, shownMode === 'precip' ? 1 : 0);
+    gl.uniform1i(uniforms.u_edgeCount, scale.edgeCount);
+    gl.uniform1fv(uniforms.u_edges, scale.edges);
+    gl.uniform4fv(uniforms.u_colors, scale.colors);
+    stale = false;
+  }
+
+  /**
+   * Compose MapLibre's Mercator matrix with the quad's origin and size in 64-bit
+   * floats, so the quad does not shake at high zoom.
+   */
+  function setQuadMatrix(m) {
+    const { x0, y0, dx, dy } = shownTerrain.quad;
+    for (let i = 0; i < 4; i++) {
+      matrix[i] = m[i] * dx;
+      matrix[4 + i] = m[4 + i] * dy;
+      matrix[8 + i] = m[8 + i];
+      matrix[12 + i] = m[i] * x0 + m[4 + i] * y0 + m[12 + i];
+    }
+  }
+
+  return {
+    id,
+    type: 'custom',
+    renderingMode: '2d',
+
+    onAdd(owner, gl) {
+      map = owner;
+      init(gl);
+      // A restored context has lost every GL object.
+      map.on('webglcontextrestored', () => {
+        init(gl);
+        map.triggerRepaint();
+      });
+    },
+
+    // MapLibre marks its cached GL state dirty after this call, so bindings need no restoring.
+    render(gl, args) {
+      if (!shownTerrain) return;
+      gl.useProgram(program);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, texture);
+      if (stale) upload(gl);
+
+      const isMatrix = Array.isArray(args) || ArrayBuffer.isView(args);
+      setQuadMatrix(isMatrix ? args : args.defaultProjectionData?.mainMatrix ?? args.modelViewProjectionMatrix);
+      gl.uniformMatrix4fv(uniforms.u_matrix, false, matrix);
+
+      gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
+      gl.enableVertexAttribArray(0);
+      gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+      gl.enable(gl.BLEND);
+      gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+      gl.disableVertexAttribArray(0);
+    },
+
+    /** Draw `terrain`'s current texels with `mode`'s colors, or nothing when `terrain` is null. */
+    show(terrain, mode) {
+      shownTerrain = terrain;
+      shownMode = mode;
+      stale = true;
+      map?.triggerRepaint();
+    },
+  };
 }
 
 /* -------------------------------------------------------------------------- */
@@ -646,13 +821,22 @@ function stationPopup(station) {
 /* Controller                                                                 */
 /* -------------------------------------------------------------------------- */
 
-/** Raster resolution limits, which keep a repaint within a few milliseconds. */
-const MAX_PIXEL_RATIO = 1.5;
-const MIN_RASTER = 128;
-const MAX_RASTER_W = 1100;
-const MAX_RASTER_H = 900;
-/** Extra raster drawn past each side of the screen, as a fraction of its size. */
-const VIEW_PAD = 0.08;
+/** View settings that change the forecast field; anything else only touches markers. */
+const FIELD_KEYS = ['region', 'mode', 'lead', 'percentile', 'accum'];
+
+/** Regional DEM, from the page's early request when there is one. */
+async function fetchDem(region) {
+  const key = `dem_${region}`;
+  const early = window.__PREFETCH?.[key];
+  if (early) {
+    delete window.__PREFETCH[key];
+    const dem = await early;
+    if (dem) return dem;
+  }
+  const response = await fetch(`/api/dem/${region}`);
+  if (!response.ok) throw new Error(`HTTP ${response.status}`);
+  return response.json();
+}
 
 /** Returns null when MapLibre failed to load or the browser has no WebGL. */
 export function createMap({ container, resorts, stations, onResortSelect, onBackgroundClick, onTerrain, onTerrainError }) {
@@ -685,8 +869,7 @@ export function createMap({ container, resorts, stations, onResortSelect, onBack
     })
   );
 
-  const canvas = document.createElement('canvas');
-  const context = canvas.getContext('2d');
+  const weather = createWeatherLayer('weather-layer');
   const demRequests = new Set();
   const terrains = new Map();
 
@@ -695,21 +878,12 @@ export function createMap({ container, resorts, stations, onResortSelect, onBack
   let points = [];
   let stationMarkers = [];
   let stationsShown = false;
-  let weatherSource = null;
-  let painter = null;
-  let grid = null;
-  let image = null;
-  let pixels = null;
 
-  /* ------------------------------- raster -------------------------------- */
+  /* ------------------------------- weather ------------------------------- */
 
   function loadTerrain(region) {
     if (demRequests.has(region)) return;
-    fetch(`/api/dem/${region}`)
-      .then((response) => {
-        if (!response.ok) throw new Error(`HTTP ${response.status}`);
-        return response.json();
-      })
+    fetchDem(region)
       .then((dem) => {
         const list = resorts.filter((r) => r.region === region);
         terrains.set(region, buildTerrain(dem, list));
@@ -749,80 +923,13 @@ export function createMap({ container, resorts, stations, onResortSelect, onBack
       water?.id
     );
 
-    // Hidden until the first draw sets its real position.
-    const [[west, south], [east, north]] = map.getBounds().toArray();
-    map.addSource('weather-src', { type: 'canvas', canvas, coordinates: corners({ west, south, east, north }), animate: false });
-    map.addLayer(
-      {
-        id: 'weather-layer',
-        type: 'raster',
-        source: 'weather-src',
-        layout: { visibility: 'none' },
-        paint: { 'raster-opacity': 0.78, 'raster-resampling': 'linear', 'raster-fade-duration': 0 },
-      },
-      lines?.id
-    );
-    weatherSource = map.getSource('weather-src');
-    drawWeather();
-  }
-
-  const corners = ({ west, south, east, north }) => [[west, north], [east, north], [east, south], [west, south]];
-
-  /** Grid over the visible part of the DEM at screen resolution, or null when off screen. */
-  function visibleGrid(terrain) {
-    const [[west, south], [east, north]] = map.getBounds().toArray();
-    const [[minLat, minLon], [maxLat, maxLon]] = terrain.bounds;
-    const padX = (east - west) * VIEW_PAD;
-    const padY = (north - south) * VIEW_PAD;
-    const clip = {
-      west: Math.max(west - padX, minLon),
-      east: Math.min(east + padX, maxLon),
-      south: Math.max(south - padY, minLat),
-      north: Math.min(north + padY, maxLat),
-    };
-    if (clip.west >= clip.east || clip.south >= clip.north) return null;
-
-    const topLeft = map.project([clip.west, clip.north]);
-    const bottomRight = map.project([clip.east, clip.south]);
-    const ratio = Math.min(window.devicePixelRatio || 1, MAX_PIXEL_RATIO);
-    const outW = clamp(Math.round((bottomRight.x - topLeft.x) * ratio), MIN_RASTER, MAX_RASTER_W);
-    const outH = clamp(Math.round((bottomRight.y - topLeft.y) * ratio), MIN_RASTER, MAX_RASTER_H);
-    const unchanged =
-      grid?.terrain === terrain &&
-      grid.outW === outW &&
-      grid.outH === outH &&
-      Object.keys(clip).every((side) => grid.clip[side] === clip[side]);
-    return unchanged ? grid : { ...buildGrid(terrain, clip, outW, outH), terrain };
-  }
-
-  /** Draw the blended forecast for the current view. */
-  function drawWeather({ onlyIfMoved = false } = {}) {
-    if (!weatherSource) return;
-    const previous = grid;
-    grid = painter && visibleGrid(terrains.get(view.region));
-    map.setLayoutProperty('weather-layer', 'visibility', grid ? 'visible' : 'none');
-    if (!grid || (onlyIfMoved && grid === previous)) return;
-
-    const { outW, outH } = grid;
-    if (image?.width !== outW || image.height !== outH) {
-      canvas.width = outW;
-      canvas.height = outH;
-      image = new ImageData(outW, outH);
-      pixels = new Uint32Array(image.data.buffer);
-    }
-    painter(grid, pixels);
-    fadeEdges(grid, pixels);
-    context.putImageData(image, 0, 0);
-    if (grid !== previous) weatherSource.setCoordinates(corners(grid.clip));
-    // A static canvas source uploads its pixels only when paused from playing.
-    weatherSource.play();
-    weatherSource.pause();
+    map.addLayer(weather, lines?.id);
   }
 
   function paint() {
     const terrain = terrains.get(view.region);
-    painter = terrain ? forecastPainter(terrain, shown, view) : null;
-    drawWeather();
+    const drawn = terrain && renderField(terrain, shown, view);
+    weather.show(drawn ? terrain : null, view.mode);
     if (!terrain) loadTerrain(view.region);
   }
 
@@ -842,7 +949,13 @@ export function createMap({ container, resorts, stations, onResortSelect, onBack
       node.innerHTML = `<i></i><span class="pt-label"><b></b><em>${escapeHtml(name)}</em></span>`;
       node.addEventListener('click', () => onResortSelect(resort.resort_slug));
       const marker = createMarker(node, resort).addTo(map);
-      return { resort, name, marker, node, value: node.querySelector('b') };
+      return {
+        resort, marker, node,
+        nameW: name.length * LABEL_CHAR_W,
+        value: node.querySelector('b'),
+        lastText: null,
+        lastPlace: null,
+      };
     });
     // Tallest mountains claim label space first, so labels never swap mid-scrub.
     points.sort((a, b) => b.resort.summit_ft - b.resort.base_ft - (a.resort.summit_ft - a.resort.base_ft));
@@ -859,16 +972,18 @@ export function createMap({ container, resorts, stations, onResortSelect, onBack
     for (const p of selectedFirst) {
       const { x, y } = at.get(p);
       const others = points.filter((q) => q !== p).map(dotBox);
-      const nameW = p.name.length * LABEL_CHAR_W;
       const fit = Object.entries(PLACEMENTS).find(([, boxes]) =>
-        boxes(nameW).every((b) => {
+        boxes(p.nameW).every((b) => {
           const box = [b[0] + x, b[1] + y, b[2] + x, b[3] + y];
           return !taken.some((t) => overlaps(box, t)) && !others.some((t) => overlaps(box, t));
         })
       );
       const place = fit ? fit[0] : 'dot';
-      p.node.dataset.place = place;
-      if (fit) taken.push(...fit[1](nameW).map((b) => [b[0] + x, b[1] + y, b[2] + x, b[3] + y]));
+      if (p.lastPlace !== place) {
+        p.node.dataset.place = place;
+        p.lastPlace = place;
+      }
+      if (fit) taken.push(...fit[1](p.nameW).map((b) => [b[0] + x, b[1] + y, b[2] + x, b[3] + y]));
     }
   }
 
@@ -877,8 +992,11 @@ export function createMap({ container, resorts, stations, onResortSelect, onBack
   function updatePoints() {
     for (const p of points) {
       const text = markerText(p.resort, view);
-      p.value.textContent = text;
-      p.node.setAttribute('aria-label', `${p.resort.name}: ${text}`);
+      if (p.lastText !== text) {
+        p.value.textContent = text;
+        p.node.setAttribute('aria-label', `${p.resort.name}: ${text}`);
+        p.lastText = text;
+      }
       p.node.classList.toggle('is-selected', isSelected(p));
     }
   }
@@ -929,14 +1047,9 @@ export function createMap({ container, resorts, stations, onResortSelect, onBack
     );
   }
 
-  function settleView() {
-    drawWeather({ onlyIfMoved: true });
-    placeLabels();
-  }
-
   map.once('style.load', addLayers);
-  map.on('zoomend', settleView);
-  map.on('moveend', settleView);
+  // Panning moves every label alike, so only a zoom can change what collides.
+  map.on('zoomend', placeLabels);
   map.on('click', (event) => {
     if (!event.originalEvent.target.closest('.pt, .station')) onBackgroundClick();
   });
@@ -957,7 +1070,7 @@ export function createMap({ container, resorts, stations, onResortSelect, onBack
       }
       showStations(Boolean(view.showStations));
       updatePoints();
-      paint();
+      if (FIELD_KEYS.some((key) => view[key] !== previous?.[key])) paint();
     },
 
     /** Horizontal screen position of a resort, 0 (left) to 1 (right). */
@@ -968,6 +1081,596 @@ export function createMap({ container, resorts, stations, onResortSelect, onBack
 
     focusResort(slug) {
       points.find((q) => q.resort.resort_slug === slug)?.node.focus({ preventScroll: true });
+    },
+  };
+}
+
+/* -------------------------------------------------------------------------- */
+/* Full-USA CONUS map controller                                              */
+/* -------------------------------------------------------------------------- */
+
+export const CONUS_CAMERAS = {
+  usa: { label: 'USA', center: [-98.5, 39.2], zoom: 4.1, bounds: [[24.5, -125.0], [49.5, -67.0]] },
+  pnw: { label: 'PNW', center: [-121.6, 46.2], zoom: 6.9, bounds: [[42.0, -124.2], [49.2, -116.5]] },
+  sierra: { label: 'Sierra', center: [-119.9, 38.6], zoom: 7.4, bounds: [[36.0, -121.8], [40.8, -118.0]] },
+  wasatch: { label: 'Wasatch', center: [-111.5, 41.2], zoom: 7.2, bounds: [[39.8, -112.6], [44.6, -109.6]] },
+  rockies: { label: 'Rockies', center: [-106.4, 39.5], zoom: 7.0, bounds: [[37.2, -109.0], [41.2, -104.8]] },
+  northeast: { label: 'Northeast', center: [-72.2, 43.8], zoom: 6.8, bounds: [[41.2, -76.5], [46.5, -68.5]] },
+};
+
+function summarySnowValue(resort, leadHours, stat = 'p50') {
+  const totals = resort.totals ?? resort;
+  const pick = (win, flat) => {
+    const obj = totals?.[win];
+    if (obj && typeof obj === 'object') {
+      return toNum(obj[stat] ?? obj[`${stat}_in`] ?? obj.p50 ?? obj.p50_in);
+    }
+    return toNum(flat);
+  };
+  if (leadHours <= 24) return pick('24h', totals.snow_24h_in ?? totals.p50_24h_in ?? resort.snow_24h_in);
+  if (leadHours <= 72) return pick('72h', totals.snow_72h_in ?? totals.p50_72h_in ?? resort.snow_72h_in);
+  if (leadHours <= 168) return pick('7d', totals.snow_7d_in ?? totals.p50_7d_in ?? resort.snow_7d_in);
+  return pick('15d', totals.snow_15d_in ?? totals.p50_15d_in ?? totals.snow_7d_in ?? resort.snow_15d_in);
+}
+
+function resortPriority(r) {
+  const vert = (toNum(r.summit_ft) ?? 0) - (toNum(r.base_ft) ?? 0);
+  const snow = summarySnowValue(r, 72) ?? 0;
+  return (r.tier === 1 || r.featured ? 5000 : 0) + vert * 1.2 + snow * 120;
+}
+
+function formatPlaceValue(sample, view) {
+  if (!sample) return '—';
+  if (view.mode === 'snowfall') {
+    const key = `${view.accum === 'step' ? 'step' : 'cum'}_${view.percentile}_in`;
+    return fmtSnow(sample[key] ?? sample.cum_p50_in);
+  }
+  if (view.mode === 'precip') {
+    const map = { snow: 'Snow', mix: 'Mix', rain: 'Rain', none: '—' };
+    return map[sample.ptype] ?? '—';
+  }
+  if (view.mode === 'snowlevel') {
+    const ft = sample.snow_level_ft;
+    if (!Number.isFinite(ft) || ft < 0) return '—';
+    return ft < 1000 ? `${Math.round(ft)} ft` : `${(ft / 1000).toFixed(1)}k`;
+  }
+  if (view.mode === 'slr') {
+    const slr = sample.slr;
+    return Number.isFinite(slr) && slr >= 2 ? `${Math.round(slr)}:1` : '—';
+  }
+  return `${Math.round(sample.prob6 ?? 0)}%`;
+}
+
+/**
+ * Full-USA map backed by a WebGL2 TEXTURE_2D_ARRAY layer and decluttered
+ * city/pass or nationwide resort markers.
+ */
+export function createConusMap({
+  container,
+  manifest,
+  resorts,
+  layerTarget = 'places',
+  onResortSelect,
+  onPointClick,
+  onBackgroundClick,
+  onCorridorStatus,
+}) {
+  if (!maplibregl) return null;
+
+  let map;
+  try {
+    map = new maplibregl.Map({
+      container,
+      style: BASEMAP_STYLE,
+      center: CONUS_CAMERAS.usa.center,
+      zoom: CONUS_CAMERAS.usa.zoom,
+      minZoom: 3,
+      maxZoom: 14.5,
+      dragRotate: false,
+      pitchWithRotate: false,
+      touchPitch: false,
+      attributionControl: false,
+    });
+  } catch (error) {
+    console.error(error);
+    return null;
+  }
+  map.touchZoomRotate.disableRotation();
+  map.keyboard.disableRotation();
+  map.addControl(
+    new maplibregl.AttributionControl({
+      compact: false,
+      customAttribution: 'NBM 2.5km · WebGL2 Texture Array',
+    })
+  );
+
+  const weatherLayer = new ConusTextureArrayLayer({
+    id: 'conus-weather-layer',
+    manifest,
+    onCorridorStatus,
+    onGridLoaded: () => {
+      if (view.layerTarget === 'places') updatePlaceValues();
+      else updateMarkerValues();
+    },
+  });
+
+  // Sort once by priority so decluttering always favors major mountains / places.
+  const rankedResorts = (resorts ?? []).slice().sort((a, b) => resortPriority(b) - resortPriority(a));
+  const rankedPlaces = US_PLACES.slice().sort((a, b) => a.priority - b.priority || (a.kind === 'pass' ? -1 : 1));
+  const markerMap = new Map();
+  const placeMarkerMap = new Map();
+  let pinMarker = null;
+  let view = {
+    mode: 'snowfall',
+    percentile: 'p50',
+    accum: 'total',
+    frame: 0,
+    lead: 72,
+    layerTarget,
+    selectedSlug: null,
+    selectedPlaceId: null,
+  };
+
+  function setPin(lat, lon) {
+    if (!pinMarker) {
+      const node = document.createElement('div');
+      node.className = 'map-pin';
+      node.setAttribute('aria-label', 'Selected point');
+      node.innerHTML = '<i></i>';
+      pinMarker = new maplibregl.Marker({ element: node, anchor: 'center' });
+    }
+    pinMarker.setLngLat([lon, lat]).addTo(map);
+  }
+
+  function clearPin() {
+    pinMarker?.remove();
+  }
+
+  function getOrCreatePlaceEntry(place) {
+    let entry = placeMarkerMap.get(place.id);
+    if (entry) return entry;
+    const node = document.createElement('button');
+    node.type = 'button';
+    node.className = `pt pt-conus pt-place ${place.kind === 'pass' ? 'pt-pass' : 'pt-city'}`;
+    node.innerHTML = `<i></i><span class="pt-label"><b></b><em>${escapeHtml(place.name)}</em></span>`;
+    node.addEventListener('click', (event) => {
+      event.stopPropagation();
+      clearPin();
+      onPointClick?.({ lat: place.lat, lon: place.lon, place });
+    });
+    const marker = new maplibregl.Marker({ element: node, anchor: 'center' }).setLngLat([
+      place.lon,
+      place.lat,
+    ]);
+    entry = {
+      place,
+      id: place.id,
+      node,
+      marker,
+      value: node.querySelector('b'),
+      nameW: place.name.length * LABEL_CHAR_W,
+      mounted: false,
+      lastText: null,
+      lastPlace: null,
+    };
+    placeMarkerMap.set(place.id, entry);
+    return entry;
+  }
+
+  function updatePlaceValues() {
+    for (const entry of placeMarkerMap.values()) {
+      if (!entry.mounted) continue;
+      const sample = weatherLayer.samplePointAtFrame(entry.place.lat, entry.place.lon, view.frame);
+      const text = formatPlaceValue(sample, view);
+      if (entry.lastText !== text) {
+        entry.value.textContent = text;
+        entry.node.setAttribute('aria-label', `${entry.place.name}, ${entry.place.state}: ${text}`);
+        entry.lastText = text;
+      }
+      entry.node.classList.toggle('is-selected', entry.id === view.selectedPlaceId);
+    }
+  }
+
+  function unmountAllResorts() {
+    for (const entry of markerMap.values()) {
+      if (entry.mounted) {
+        entry.marker.remove();
+        entry.mounted = false;
+      }
+    }
+  }
+
+  function unmountAllPlaces() {
+    for (const entry of placeMarkerMap.values()) {
+      if (entry.mounted) {
+        entry.marker.remove();
+        entry.mounted = false;
+      }
+    }
+  }
+
+  function getOrCreateEntry(resort) {
+    const slug = resort.resort_slug ?? resort.slug;
+    let entry = markerMap.get(slug);
+    if (entry) return entry;
+    const name = shortName(resort.name ?? slug);
+    const node = document.createElement('button');
+    node.type = 'button';
+    node.className = 'pt pt-conus';
+    node.innerHTML = `<i></i><span class="pt-label"><b></b><em>${escapeHtml(name)}</em></span>`;
+    node.addEventListener('click', () => onResortSelect(slug));
+    const marker = new maplibregl.Marker({ element: node, anchor: 'center' }).setLngLat([
+      resort.lon,
+      resort.lat,
+    ]);
+    entry = {
+      resort,
+      slug,
+      node,
+      marker,
+      value: node.querySelector('b'),
+      nameW: name.length * LABEL_CHAR_W,
+      mounted: false,
+      lastText: null,
+      lastPlace: null,
+    };
+    markerMap.set(slug, entry);
+    return entry;
+  }
+
+  function updateMarkerValues() {
+    for (const entry of markerMap.values()) {
+      if (!entry.mounted) continue;
+      const sample = weatherLayer.samplePointAtFrame(entry.resort.lat, entry.resort.lon, view.frame);
+      let text = '—';
+      if (sample) {
+        text = formatPlaceValue(sample, view);
+      } else if (view.mode === 'prob6') {
+        const p = toNum(entry.resort.totals?.[nearestWindow(view.lead).key]?.prob_6in);
+        text = p === null ? '—' : `${Math.round(p * 100)}%`;
+      } else if (view.mode === 'precip') {
+        const ptypeMap = { snow: 'Snow', mix: 'Mix', rain: 'Rain', none: '—' };
+        text = ptypeMap[entry.resort.ptype] ?? '—';
+      } else if (view.mode === 'snowlevel') {
+        const ft = toNum(entry.resort.snow_level_ft);
+        text = ft === null || ft < 0 ? '—' : ft < 1000 ? `${Math.round(ft)} ft` : `${(ft / 1000).toFixed(1)}k`;
+      } else {
+        const snow = summarySnowValue(entry.resort, view.lead);
+        text = snow === null ? '—' : fmtSnow(snow);
+      }
+      if (entry.lastText !== text) {
+        entry.value.textContent = text;
+        entry.node.setAttribute('aria-label', `${entry.resort.name ?? entry.slug}: ${text}`);
+        entry.lastText = text;
+      }
+      entry.node.classList.toggle('is-selected', entry.slug === view.selectedSlug);
+    }
+  }
+
+  function layoutPlaces() {
+    if (!map) return;
+    const zoom = map.getZoom();
+    const bounds = map.getBounds();
+    const padLon = (bounds.getEast() - bounds.getWest()) * 0.1;
+    const padLat = (bounds.getNorth() - bounds.getSouth()) * 0.1;
+    const w = bounds.getWest() - padLon;
+    const e = bounds.getEast() + padLon;
+    const s = bounds.getSouth() - padLat;
+    const n = bounds.getNorth() + padLat;
+
+    const minSpacingPx = zoom < 4.6 ? 90 : zoom < 5.8 ? 72 : zoom < 7.0 ? 52 : zoom < 8.4 ? 34 : 0;
+    const maxVisible = zoom < 4.6 ? 26 : zoom < 5.8 ? 48 : zoom < 7.0 ? 80 : 120;
+
+    const accepted = [];
+    const nextMounted = new Set();
+
+    if (view.selectedPlaceId) {
+      const sel = rankedPlaces.find((p) => p.id === view.selectedPlaceId);
+      if (sel) {
+        accepted.push(map.project([sel.lon, sel.lat]));
+        nextMounted.add(sel.id);
+      }
+    }
+
+    for (const p of rankedPlaces) {
+      if (nextMounted.size >= maxVisible) break;
+      if (nextMounted.has(p.id)) continue;
+      if (p.lon < w || p.lon > e || p.lat < s || p.lat > n) continue;
+      const pt = map.project([p.lon, p.lat]);
+      if (minSpacingPx > 0) {
+        let tooClose = false;
+        for (const a of accepted) {
+          const dx = pt.x - a.x;
+          const dy = pt.y - a.y;
+          if (dx * dx + dy * dy < minSpacingPx * minSpacingPx) {
+            tooClose = true;
+            break;
+          }
+        }
+        if (tooClose) continue;
+      }
+      accepted.push(pt);
+      nextMounted.add(p.id);
+    }
+
+    for (const [id, entry] of placeMarkerMap.entries()) {
+      if (!nextMounted.has(id) && entry.mounted) {
+        entry.marker.remove();
+        entry.mounted = false;
+      }
+    }
+
+    const taken = [];
+    const entries = [];
+    for (const id of nextMounted) {
+      const place = rankedPlaces.find((p) => p.id === id);
+      if (!place) continue;
+      const entry = getOrCreatePlaceEntry(place);
+      if (!entry.mounted) {
+        entry.marker.addTo(map);
+        entry.mounted = true;
+      }
+      entries.push(entry);
+    }
+
+    entries.sort((a, b) => (b.id === view.selectedPlaceId) - (a.id === view.selectedPlaceId));
+    const at = new Map(entries.map((p) => [p, map.project([p.place.lon, p.place.lat])]));
+    const dotBox = (p) => [at.get(p).x - 6, at.get(p).y - 6, at.get(p).x + 6, at.get(p).y + 6];
+
+    for (const p of entries) {
+      const { x, y } = at.get(p);
+      const others = entries.filter((q) => q !== p).map(dotBox);
+      const allowedPlacements = zoom < 5.0 ? [['value', PLACEMENTS.value], ['right', PLACEMENTS.right]] : Object.entries(PLACEMENTS);
+      const fit = allowedPlacements.find(([, boxes]) =>
+        boxes(p.nameW).every((b) => {
+          const box = [b[0] + x, b[1] + y, b[2] + x, b[3] + y];
+          return !taken.some((t) => overlaps(box, t)) && !others.some((t) => overlaps(box, t));
+        })
+      );
+      const placePos = fit ? fit[0] : 'dot';
+      if (p.lastPlace !== placePos) {
+        p.node.dataset.place = placePos;
+        p.lastPlace = placePos;
+      }
+      if (fit) taken.push(...fit[1](p.nameW).map((b) => [b[0] + x, b[1] + y, b[2] + x, b[3] + y]));
+    }
+
+    updatePlaceValues();
+  }
+
+  function layoutMarkers() {
+    if (!map) return;
+    if (view.layerTarget === 'places') {
+      unmountAllResorts();
+      layoutPlaces();
+      return;
+    }
+    unmountAllPlaces();
+    const zoom = map.getZoom();
+    const bounds = map.getBounds();
+    const padLon = (bounds.getEast() - bounds.getWest()) * 0.1;
+    const padLat = (bounds.getNorth() - bounds.getSouth()) * 0.1;
+    const w = bounds.getWest() - padLon;
+    const e = bounds.getEast() + padLon;
+    const s = bounds.getSouth() - padLat;
+    const n = bounds.getNorth() + padLat;
+
+    // Spatial grid decluttering tuned by zoom level.
+    const minSpacingPx = zoom < 4.8 ? 84 : zoom < 6.2 ? 62 : zoom < 7.6 ? 44 : zoom < 9.0 ? 28 : 0;
+    const maxVisible = zoom < 4.8 ? 28 : zoom < 6.2 ? 60 : zoom < 7.6 ? 130 : 400;
+
+    const accepted = [];
+    const nextMounted = new Set();
+
+    // Always keep the selected resort mounted if it exists.
+    if (view.selectedSlug) {
+      const sel = rankedResorts.find((r) => (r.resort_slug ?? r.slug) === view.selectedSlug);
+      if (sel) {
+        const pt = map.project([sel.lon, sel.lat]);
+        accepted.push(pt);
+        nextMounted.add(sel.resort_slug ?? sel.slug);
+      }
+    }
+
+    for (const r of rankedResorts) {
+      if (nextMounted.size >= maxVisible) break;
+      const slug = r.resort_slug ?? r.slug;
+      if (nextMounted.has(slug)) continue;
+      if (r.lon < w || r.lon > e || r.lat < s || r.lat > n) continue;
+      const pt = map.project([r.lon, r.lat]);
+      if (minSpacingPx > 0) {
+        let tooClose = false;
+        for (const a of accepted) {
+          const dx = pt.x - a.x;
+          const dy = pt.y - a.y;
+          if (dx * dx + dy * dy < minSpacingPx * minSpacingPx) {
+            tooClose = true;
+            break;
+          }
+        }
+        if (tooClose) continue;
+      }
+      accepted.push(pt);
+      nextMounted.add(slug);
+    }
+
+    // Unmount markers no longer visible.
+    for (const [slug, entry] of markerMap.entries()) {
+      if (!nextMounted.has(slug) && entry.mounted) {
+        entry.marker.remove();
+        entry.mounted = false;
+      }
+    }
+
+    // Mount newly visible markers and assign collision-free label placements.
+    const taken = [];
+    const entries = [];
+    for (const slug of nextMounted) {
+      const resort = rankedResorts.find((r) => (r.resort_slug ?? r.slug) === slug);
+      if (!resort) continue;
+      const entry = getOrCreateEntry(resort);
+      if (!entry.mounted) {
+        entry.marker.addTo(map);
+        entry.mounted = true;
+      }
+      entries.push(entry);
+    }
+
+    entries.sort((a, b) => (b.slug === view.selectedSlug) - (a.slug === view.selectedSlug));
+    const at = new Map(entries.map((p) => [p, map.project([p.resort.lon, p.resort.lat])]));
+    const dotBox = (p) => [at.get(p).x - 6, at.get(p).y - 6, at.get(p).x + 6, at.get(p).y + 6];
+
+    for (const p of entries) {
+      const { x, y } = at.get(p);
+      const others = entries.filter((q) => q !== p).map(dotBox);
+      const allowedPlacements =
+        zoom < 5.5
+          ? [['value', PLACEMENTS.value]]
+          : Object.entries(PLACEMENTS);
+      const fit = allowedPlacements.find(([, boxes]) =>
+        boxes(p.nameW).every((b) => {
+          const box = [b[0] + x, b[1] + y, b[2] + x, b[3] + y];
+          return !taken.some((t) => overlaps(box, t)) && !others.some((t) => overlaps(box, t));
+        })
+      );
+      const place = fit ? fit[0] : zoom < 5.5 ? 'dot' : 'dot';
+      if (p.lastPlace !== place) {
+        p.node.dataset.place = place;
+        p.lastPlace = place;
+      }
+      if (fit) taken.push(...fit[1](p.nameW).map((b) => [b[0] + x, b[1] + y, b[2] + x, b[3] + y]));
+    }
+
+    updateMarkerValues();
+  }
+
+  function addLayers() {
+    const { layers } = map.getStyle();
+    const water = layers.find((l) => l.id === 'water') ?? layers.find((l) => l.id === 'waterway');
+    const lines = layers.find(
+      (l) => l['source-layer'] === 'transportation' || l['source-layer'] === 'boundary' || l.type === 'symbol'
+    );
+
+    map.addSource('terrain-dem', {
+      type: 'raster-dem',
+      tiles: [TERRAIN_TILES],
+      encoding: 'terrarium',
+      tileSize: 256,
+      maxzoom: 15,
+    });
+    map.addLayer(
+      {
+        id: 'terrain-hillshade',
+        type: 'hillshade',
+        source: 'terrain-dem',
+        paint: {
+          'hillshade-exaggeration': 0.42,
+          'hillshade-shadow-color': '#64748b',
+          'hillshade-highlight-color': '#ffffff',
+          'hillshade-accent-color': '#475569',
+        },
+      },
+      water?.id
+    );
+    map.addLayer(weatherLayer, lines?.id);
+  }
+
+  function flyToPreset(presetId, animate = true) {
+    const preset = CONUS_CAMERAS[presetId] ?? CONUS_CAMERAS.usa;
+    const { clientWidth: width, clientHeight: height } = container;
+    let padding = { left: 56, top: 140, right: 90, bottom: 112 };
+    if (width <= 720) {
+      padding = { left: 24, top: 205, right: 24, bottom: 112 };
+    } else if (width > 1100 && height < 780) {
+      padding = { ...padding, left: 480, top: 80 };
+    }
+    if (preset.bounds) {
+      const [[south, west], [north, east]] = preset.bounds;
+      map.fitBounds(
+        [
+          [west, south],
+          [east, north],
+        ],
+        { padding, duration: animate ? 650 : 0, maxZoom: presetId === 'usa' ? 5.2 : 8.5 }
+      );
+    } else {
+      map.flyTo({ center: preset.center, zoom: preset.zoom, duration: animate ? 650 : 0 });
+    }
+  }
+
+  map.once('style.load', () => {
+    addLayers();
+    layoutMarkers();
+  });
+  map.on('moveend', layoutMarkers);
+  map.on('zoomend', layoutMarkers);
+  map.on('click', (event) => {
+    if (event.originalEvent.target.closest('.pt, .station, .map-pin')) return;
+    if (onPointClick) {
+      const { lat, lng } = event.lngLat;
+      setPin(lat, lng);
+      onPointClick({ lat, lon: lng });
+    } else {
+      onBackgroundClick?.();
+    }
+  });
+
+  return {
+    update(next) {
+      const prev = view;
+      view = { ...view, ...next };
+      weatherLayer.setState({
+        mode: view.mode,
+        percentile: view.percentile,
+        accum: view.accum,
+        frame: view.frame,
+      });
+      if (
+        view.layerTarget !== prev.layerTarget ||
+        view.selectedSlug !== prev.selectedSlug ||
+        view.selectedPlaceId !== prev.selectedPlaceId
+      ) {
+        layoutMarkers();
+      } else if (
+        view.layerTarget === 'places' &&
+        (view.frame !== prev.frame ||
+          view.mode !== prev.mode ||
+          view.percentile !== prev.percentile ||
+          view.accum !== prev.accum)
+      ) {
+        updatePlaceValues();
+      } else if (view.layerTarget === 'resorts' && view.lead !== prev.lead) {
+        updateMarkerValues();
+      }
+    },
+
+    setFrame(frame) {
+      view.frame = frame;
+      weatherLayer.setFrame(frame);
+      if (view.layerTarget === 'places') updatePlaceValues();
+    },
+
+    setPin,
+    clearPin,
+
+    samplePoint(lat, lon) {
+      return weatherLayer.samplePoint(lat, lon);
+    },
+
+    flyToPreset,
+
+    pointScreenFraction(lat, lon) {
+      return map.project([lon, lat]).x / container.clientWidth;
+    },
+
+    screenFraction(slug) {
+      const resort = rankedResorts.find((r) => (r.resort_slug ?? r.slug) === slug);
+      if (!resort) return 0.5;
+      return map.project([resort.lon, resort.lat]).x / container.clientWidth;
+    },
+
+    focusResort(slug) {
+      markerMap.get(slug)?.node.focus({ preventScroll: true });
     },
   };
 }

@@ -6,10 +6,32 @@
   <meta name="theme-color" content="#f4f5f7" />
   <meta name="description" content="Snowfall, rain/snow line, snow level and snow ratio forecast maps for the Green Mountains and the Wasatch." />
   <title>Snowfall Studio</title>
+  <!-- Runs before any stylesheet so the data requests are never blocked on CSS. -->
+  <script>
+    window.__PREFETCH = {
+      conusManifest: fetch('/api/conus/manifest')
+        .then((r) => (r.ok ? r.json() : null))
+        .catch(() => null),
+      bundle: fetch('/api/bundle-fast')
+        .then((r) => (r.ok ? r.json() : fetch('/api/bundle').then((x) => (x.ok ? x.json() : null))))
+        .catch(() => null),
+      dem_green_mountains: fetch('/api/dem/green_mountains')
+        .then((r) => (r.ok ? r.json() : null))
+        .catch(() => null),
+    };
+  </script>
+  <link rel="preconnect" href="https://tiles.openfreemap.org" crossorigin />
+  <link rel="preconnect" href="https://s3.amazonaws.com" crossorigin />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@500;600&family=Newsreader:opsz,wght@6..72,400;6..72,500&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.css" crossorigin="" />
+  <link rel="modulepreload" href="./app.js" />
+  <link rel="modulepreload" href="./map.js" />
+  <link rel="modulepreload" href="./charts.js" />
+  <link rel="modulepreload" href="./conus_layer.js" />
+  <link rel="modulepreload" href="./places.js" />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@500;600&family=Newsreader:opsz,wght@6..72,400;6..72,500&display=swap" rel="stylesheet" media="print" onload="this.media='all'" />
+  <noscript><link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@500;600&family=Newsreader:opsz,wght@6..72,400;6..72,500&display=swap" rel="stylesheet" /></noscript>
+  <link rel="stylesheet" href="./vendor/maplibre-gl.css?v=4.7.1" onerror="this.onerror=null;this.href='https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.css'" />
   <link rel="stylesheet" href="./styles.css" />
 </head>
 <body>
@@ -46,10 +68,23 @@
         <button type="button" data-value="green_mountains">Green Mtns</button>
         <button type="button" data-value="wasatch">Wasatch</button>
       </div>
+      <div class="pills" id="conus-camera-switch" role="group" aria-label="Camera region" hidden>
+        <button type="button" data-value="usa">USA</button>
+        <button type="button" data-value="pnw">PNW</button>
+        <button type="button" data-value="sierra">Sierra</button>
+        <button type="button" data-value="wasatch">Wasatch</button>
+        <button type="button" data-value="rockies">Rockies</button>
+        <button type="button" data-value="northeast">Northeast</button>
+      </div>
     </nav>
   </header>
 
   <div class="surface utility">
+    <div class="pills is-small" id="target-switch" role="group" aria-label="Map pins" hidden>
+      <button type="button" data-value="places">Places</button>
+      <button type="button" data-value="resorts">Resorts</button>
+    </div>
+    <a class="text-pill ski-link" id="ski-tracker-link" href="https://ski.immemorized.com/" target="_blank" rel="noopener" hidden>Ski Tracker ↗</a>
     <button type="button" class="text-pill" id="scorecard-open">Scorecard</button>
     <button type="button" class="text-pill" id="stations-toggle" aria-pressed="false">Stations</button>
     <span class="calibration" id="calibration"></span>
@@ -66,13 +101,11 @@
       <button type="button" class="close" id="card-close" aria-label="Close resort details">×</button>
     </div>
     <div class="bands" id="card-bands" role="group" aria-label="Elevation band for the snowfall plume"></div>
+    <div class="point-windows" id="card-windows" aria-label="Point snowfall windows" hidden></div>
     <dl class="facts" id="card-facts"></dl>
     <div class="chart-head">
       <h3>Rain / snow line</h3>
-      <div class="pills is-small" id="zoom-switch" role="group" aria-label="Chart range">
-        <button type="button" data-value="72h">72h</button>
-        <button type="button" data-value="15d">15d</button>
-      </div>
+      <span class="chart-key" id="cross-range"></span>
     </div>
     <div id="card-cross"></div>
     <div class="chart-head">
@@ -121,7 +154,11 @@
 
   <noscript>Snowfall Studio needs JavaScript to draw the forecast map.</noscript>
 
-  <script src="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.js" crossorigin=""></script>
+  <script src="./vendor/maplibre-gl.js?v=4.7.1"></script>
+  <!-- document.write keeps the fallback parser-blocking: map.js reads window.maplibregl as it loads. -->
+  <script>
+    window.maplibregl || document.write('<script src="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.js" crossorigin=""><\/script>');
+  </script>
   <script type="module" src="./app.js"></script>
 </body>
 </html>

@@ -108,6 +108,11 @@ def test_parse_ghcn_csv_lines_drops_q_flagged_values_and_scales_units() -> None:
     d10 = df.iloc[0]
     assert d10["precip_mm"] == pytest.approx(15.2)
     assert d10["snowfall_mm"] == pytest.approx(254.0)
+    assert d10["new_snow_cm"] == pytest.approx(25.4)
+    assert d10["measurement_type"] == "new_snow"
+    assert d10["precip_measured_mm"] == pytest.approx(15.2)
+    assert d10["obs_end_utc"].hour == 12
+    assert (d10["obs_end_utc"] - d10["obs_start_utc"]).total_seconds() == 86400
     assert d10["snow_depth_mm"] == pytest.approx(1100.0)
     assert d10["temp_min_c"] == pytest.approx(-12.0)
     assert d10["temp_max_c"] == pytest.approx(-4.0)

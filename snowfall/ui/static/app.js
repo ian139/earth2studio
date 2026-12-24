@@ -4,6 +4,7 @@
 
 import {
   BANDS,
+  cumulativeSeries,
   escapeHtml,
   fmtFt,
   fmtSnow,
@@ -15,7 +16,8 @@ import {
   stepIndexAt,
   toNum,
 } from './charts.js';
-import { COLORBARS, createMap, nearestWindow, probProfile, snowProfile } from './map.js';
+import { normCdf } from './conus_layer.js';
+import { COLORBARS, createConusMap, createMap, snowProfile } from './map.js';
 
 const TITLES = {
   snowfall: 'Expected Snowfall',
@@ -27,6 +29,12 @@ const TITLES = {
 const REGION_NAMES = {
   green_mountains: 'Green Mountains, Vermont',
   wasatch: 'Wasatch Range, Utah',
+  pnw: 'Pacific Northwest',
+  sierra: 'Sierra Nevada',
+  wasatch_tetons: 'Wasatch & Tetons',
+  colorado_rockies: 'Colorado Rockies',
+  northern_rockies: 'Northern Rockies',
+  northeast: 'Northeast',
 };
 const BAND_NAMES = { base: 'Base', mid: 'Mid', summit: 'Summit' };
 const DEFAULT_LEAD = 72;
@@ -35,10 +43,11 @@ const PLAY_INTERVAL_MS = 450;
 const el = Object.fromEntries(
   [
     'map', 'layer-title', 'valid-window', 'issued', 'snow-options',
-    'percentile-switch', 'accum-switch', 'mode-switch', 'region-switch',
+    'percentile-switch', 'accum-switch', 'mode-switch', 'region-switch', 'conus-camera-switch',
+    'target-switch', 'ski-tracker-link',
     'scorecard-open', 'stations-toggle', 'calibration', 'colorbar',
-    'card', 'card-name', 'card-sub', 'card-close', 'card-bands', 'card-facts',
-    'zoom-switch', 'card-cross', 'plume-title', 'card-plume',
+    'card', 'card-name', 'card-sub', 'card-close', 'card-bands', 'card-windows', 'card-facts',
+    'cross-range', 'card-cross', 'plume-title', 'card-plume',
     'play', 'time-label', 'jump-switch', 'time-slider',
     'scorecard', 'scorecard-sub', 'scorecard-close', 'scorecard-body',
     'notice', 'notice-text', 'notice-retry',
@@ -47,14 +56,19 @@ const el = Object.fromEntries(
 
 const S = {
   bundle: null,
+  conusMode: false,
+  conusManifest: null,
+  conusSummary: [],
+  layerTarget: 'places',
+  camera: 'usa',
   region: 'green_mountains',
   mode: 'snowfall',
   percentile: 'p50',
   accum: 'total',
   timeIndex: 0,
   selectedSlug: null,
+  selectedPoint: null,
   band: 'summit',
-  zoom: '72h',
   showStations: false,
 };
 
@@ -64,40 +78,72 @@ let charts = [];
 let playTimer = null;
 let noticeTimer = null;
 let frameRequest = null;
+let colorbarMode = null;
+let lastChartMaxLead = null;
+/** Jump buttons with the timeline index each one selects. */
+let jumps = [];
 const syntheticTerrain = new Set();
+const conusResortCache = new Map();
 
-const lead = () => timeline[S.timeIndex].lead_hours;
-const regionResorts = () => S.bundle.resorts.filter((r) => r.region === S.region);
-const selectedResort = () => S.bundle.resorts.find((r) => r.resort_slug === S.selectedSlug);
+const lead = () => timeline[S.timeIndex]?.lead_hours ?? 0;
+const regionResorts = () => S.bundle?.resorts.filter((r) => r.region === S.region) ?? [];
+const selectedResort = () => {
+  if (S.selectedPoint?.forecast) return S.selectedPoint.forecast;
+  if (!S.selectedSlug) return null;
+  if (S.conusMode) return conusResortCache.get(S.selectedSlug) ?? null;
+  return S.bundle?.resorts.find((r) => r.resort_slug === S.selectedSlug) ?? null;
+};
+
+function fmtCoords(lat, lon) {
+  const ns = lat >= 0 ? 'N' : 'S';
+  const ew = lon >= 0 ? 'E' : 'W';
+  return `${Math.abs(lat).toFixed(2)}°${ns}, ${Math.abs(lon).toFixed(2)}°${ew}`;
+}
+const activeInitTime = () => (S.conusMode ? S.conusManifest.init_time_utc : S.bundle.init_time_utc);
+const activeGeneratedTime = () =>
+  S.conusMode ? S.conusManifest.generated_at_utc ?? S.conusManifest.init_time_utc : S.bundle.generated_at_utc;
+const isReady = () => Boolean(S.conusMode ? S.conusManifest : S.bundle);
 
 /* -------------------------------------------------------------------------- */
 /* Time formatting (always in the region's local time)                        */
 /* -------------------------------------------------------------------------- */
 
-function timeParts(date, options) {
-  const parts = new Intl.DateTimeFormat('en-US', { timeZone: regionTimeZone(S.region), ...options })
-    .formatToParts(date);
-  return Object.fromEntries(parts.map((p) => [p.type, p.value]));
+const TIME_FORMATS = {
+  hour: { weekday: 'short', month: 'short', day: 'numeric', hour: 'numeric' },
+  issued: { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' },
+  step: {
+    weekday: 'short', month: 'short', day: 'numeric',
+    hour: 'numeric', minute: '2-digit', timeZoneName: 'short',
+  },
+};
+const formatters = new Map();
+
+function timeParts(date, format) {
+  const timeZone = regionTimeZone(S.region);
+  const key = `${timeZone}|${format}`;
+  let formatter = formatters.get(key);
+  if (!formatter) {
+    formatter = new Intl.DateTimeFormat('en-US', { timeZone, ...TIME_FORMATS[format] });
+    formatters.set(key, formatter);
+  }
+  return Object.fromEntries(formatter.formatToParts(date).map((p) => [p.type, p.value]));
 }
 
 /** "Wed Dec 23 7 PM" */
 function fmtHour(date) {
-  const p = timeParts(date, { weekday: 'short', month: 'short', day: 'numeric', hour: 'numeric' });
+  const p = timeParts(date, 'hour');
   return `${p.weekday} ${p.month} ${p.day} ${p.hour} ${p.dayPeriod}`;
 }
 
 /** "Dec 23 6:11 PM" */
 function fmtIssued(date) {
-  const p = timeParts(date, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
+  const p = timeParts(date, 'issued');
   return `${p.month} ${p.day} ${p.hour}:${p.minute} ${p.dayPeriod}`;
 }
 
 /** "Fri Dec 25 · 1:00 AM EST" */
 function fmtStep(date) {
-  const p = timeParts(date, {
-    weekday: 'short', month: 'short', day: 'numeric',
-    hour: 'numeric', minute: '2-digit', timeZoneName: 'short',
-  });
+  const p = timeParts(date, 'step');
   return `${p.weekday} ${p.month} ${p.day} · ${p.hour}:${p.minute} ${p.dayPeriod} ${p.timeZoneName}`;
 }
 
@@ -105,7 +151,7 @@ const hoursAfter = (date, hours) => new Date(date.getTime() + hours * 3600e3);
 
 /** The period the current map describes. */
 function validWindow() {
-  const init = new Date(S.bundle.init_time_utc);
+  const init = new Date(activeInitTime());
   const end = new Date(timeline[S.timeIndex].valid_end_utc);
   if (S.mode === 'snowfall' && S.accum === 'total') return [init, end];
   if (S.mode === 'prob6') {
@@ -129,12 +175,24 @@ function renderControls() {
   el.layerTitle.textContent = TITLES[S.mode];
   document.title = `${TITLES[S.mode]} · Snowfall Studio`;
   el.snowOptions.hidden = S.mode !== 'snowfall';
+  el.regionSwitch.hidden = S.conusMode;
+  el.conusCameraSwitch.hidden = !S.conusMode;
+  el.targetSwitch.hidden = !S.conusMode;
+  el.skiTrackerLink.hidden = !S.conusMode;
+  el.stationsToggle.hidden = S.conusMode;
+  el.scorecardOpen.hidden = S.conusMode && !S.bundle;
   press(el.modeSwitch, S.mode);
   press(el.regionSwitch, S.region);
+  press(el.conusCameraSwitch, S.camera);
+  press(el.targetSwitch, S.layerTarget);
   press(el.percentileSwitch, S.percentile);
   press(el.accumSwitch, S.accum);
   el.stationsToggle.setAttribute('aria-pressed', String(S.showStations));
+  if (colorbarMode !== S.mode) renderColorbar();
+}
 
+function renderColorbar() {
+  colorbarMode = S.mode;
   const { title, blocks, top } = COLORBARS[S.mode];
   const onEdges = top !== undefined;
   el.colorbar.className = `surface colorbar${onEdges ? ' is-edges' : ''}`;
@@ -169,22 +227,30 @@ function missingSnowLevelNote() {
 }
 
 function renderTime() {
+  if (!timeline.length) return;
   const [start, end] = validWindow();
   el.validWindow.textContent = `${fmtHour(start)} – ${fmtHour(end)}`;
-  const notes = [`Issued ${fmtIssued(new Date(S.bundle.generated_at_utc))}`];
-  const levelNote = missingSnowLevelNote();
-  if (levelNote) notes.push(levelNote);
-  if (syntheticTerrain.has(S.region)) notes.push('approximate terrain');
+  const notes = [`Issued ${fmtIssued(new Date(activeGeneratedTime()))}`];
+  if (S.conusMode) {
+    notes.push(
+      S.layerTarget === 'places'
+        ? 'Cities & mountain passes · Click anywhere'
+        : `${S.conusSummary.length} US resorts · Click anywhere`
+    );
+  } else {
+    const levelNote = missingSnowLevelNote();
+    if (levelNote) notes.push(levelNote);
+    if (syntheticTerrain.has(S.region)) notes.push('approximate terrain');
+  }
   el.issued.textContent = ` · ${notes.join(' · ')}`;
 
   const label = `${fmtStep(new Date(timeline[S.timeIndex].valid_end_utc))} · +${lead()}h`;
   el.timeLabel.textContent = label;
   el.timeSlider.value = String(S.timeIndex);
   el.timeSlider.setAttribute('aria-valuetext', label);
-  el.timeSlider.style.setProperty('--progress', `${(S.timeIndex / (timeline.length - 1)) * 100}%`);
-  for (const btn of el.jumpSwitch.querySelectorAll('button')) {
-    btn.setAttribute('aria-pressed', String(indexNearLead(Number(btn.dataset.value)) === S.timeIndex));
-  }
+  const denom = Math.max(1, timeline.length - 1);
+  el.timeSlider.style.setProperty('--progress', `${(S.timeIndex / denom) * 100}%`);
+  for (const { btn, index } of jumps) btn.setAttribute('aria-pressed', String(index === S.timeIndex));
 }
 
 /** Redraw everything that depends on state, at most once per frame. */
@@ -193,8 +259,17 @@ function render() {
   frameRequest = requestAnimationFrame(() => {
     frameRequest = null;
     renderTime();
-    map?.update({ ...S, lead: lead() });
-    if (S.selectedSlug) renderCardValues();
+    if (S.conusMode) {
+      map?.update({
+        ...S,
+        frame: S.timeIndex,
+        lead: lead(),
+        selectedPlaceId: S.selectedPoint?.place?.id ?? null,
+      });
+    } else {
+      map?.update({ ...S, lead: lead() });
+    }
+    if ((S.selectedSlug || S.selectedPoint) && selectedResort()) renderCardValues();
   });
 }
 
@@ -210,11 +285,26 @@ function indexNearLead(target) {
   return best;
 }
 
+function syncJumpButtons() {
+  const maxLead = timeline[timeline.length - 1]?.lead_hours;
+  const btns = Array.from(el.jumpSwitch.querySelectorAll('button'));
+  if (btns.length && Number.isFinite(maxLead)) {
+    const lastBtn = btns[btns.length - 1];
+    lastBtn.dataset.value = String(maxLead);
+    lastBtn.textContent = `${Math.max(1, Math.round(maxLead / 24))}d`;
+  }
+  jumps = btns.map((btn) => ({
+    btn,
+    index: indexNearLead(Number(btn.dataset.value)),
+  }));
+}
+
 /** Use the region's longest timeline; some resorts end early. */
 function selectTimeline(targetLead) {
   timeline = regionResorts().reduce((a, r) => (r.timeline.length > a.length ? r.timeline : a), []);
   S.timeIndex = indexNearLead(targetLead);
   el.timeSlider.max = String(timeline.length - 1);
+  syncJumpButtons();
 }
 
 function setTime(index) {
@@ -235,12 +325,91 @@ function setPlaying(on) {
 /* Resort card                                                                */
 /* -------------------------------------------------------------------------- */
 
+function renderPointWindows(sample) {
+  const frames = sample?.frames ?? [];
+  if (!frames.length) {
+    el.cardWindows.innerHTML = '';
+    return;
+  }
+  const maxLead = frames[frames.length - 1].lead_hours;
+  const specs = [
+    { label: '24h', target: 24 },
+    { label: '72h', target: 72 },
+    { label: '7d', target: 168 },
+    { label: `${Math.max(1, Math.round(maxLead / 24))}d`, target: maxLead },
+  ];
+  const pickFrame = (target) => {
+    let best = frames[0];
+    for (const f of frames) {
+      if (f.lead_hours <= target) best = f;
+    }
+    return best;
+  };
+  el.cardWindows.innerHTML = specs
+    .map(({ label, target }) => {
+      const f = pickFrame(target);
+      return `<div>
+        <span>${escapeHtml(label)}</span>
+        <b>${escapeHtml(fmtSnow(f.cum_p50_in))}</b>
+        <small>${escapeHtml(fmtSnow(f.cum_p10_in))}–${escapeHtml(fmtSnow(f.cum_p90_in))}</small>
+      </div>`;
+    })
+    .join('');
+}
+
+function fmtSlr(slr) {
+  const n = toNum(slr);
+  return n !== null && n >= 2 ? `${Math.round(n)}:1` : '—';
+}
+
+function prob6Pct(p10, p50, p90) {
+  const sigma = Math.max(0.25, ((toNum(p90) ?? 0) - (toNum(p10) ?? 0)) / 2.5631);
+  return Math.round(100 * (1 - normCdf((6 - (toNum(p50) ?? 0)) / sigma)));
+}
+
 function renderCardValues() {
   const resort = selectedResort();
+  if (!resort?.timeline?.length) return;
+  const chartMaxLead = Math.max(24, lead());
+  if (!el.card.hidden && chartMaxLead !== lastChartMaxLead) {
+    renderCardCharts();
+  }
   const i = stepIndexAt(resort, lead());
   const step = resort.timeline[i];
+  const stepH =
+    i > 0
+      ? resort.timeline[i].lead_hours - resort.timeline[i - 1].lead_hours
+      : (resort.timeline[0]?.lead_hours ?? 6);
+  const span = S.accum === 'step' ? `in ${stepH} h` : `to +${lead()}h`;
+
+  if (S.selectedPoint) {
+    el.cardBands.hidden = true;
+    el.cardWindows.hidden = false;
+    renderPointWindows(S.selectedPoint.sample);
+    const frame = S.selectedPoint.sample?.frames?.[i];
+    const snowKey = `${S.accum === 'step' ? 'step' : 'cum'}_${S.percentile}_in`;
+    const ptype = normalizePtype(step?.mid?.precip_type);
+    const facts = step
+      ? [
+          ['Snowfall', frame ? fmtSnow(frame[snowKey]) : '—'],
+          ['Snow level', fmtFt(snowLevelAt(step))],
+          ['SLR', fmtSlr(step.slr)],
+          ['Gusts', `${Math.round(step.wind_gust_mph)} mph`],
+          ['Type', ptype === 'unknown' ? 'dry' : ptype],
+          ['Liquid', `${(toNum(S.accum === 'step' ? step.step_qpf_in : step.cum_qpf_in) ?? 0).toFixed(2)}"`],
+          [`6"+ to +${lead()}h`, frame ? `${prob6Pct(frame.cum_p10_in, frame.cum_p50_in, frame.cum_p90_in)}%` : '—'],
+        ]
+      : [['Forecast ends', `+${resort.timeline[resort.timeline.length - 1].lead_hours}h`]];
+    el.cardFacts.innerHTML = facts
+      .map(([k, v]) => `<div><dt>${escapeHtml(k)}</dt><dd>${escapeHtml(v)}</dd></div>`)
+      .join('');
+    for (const chart of charts) chart.updateStep(i);
+    return;
+  }
+
+  el.cardBands.hidden = false;
+  el.cardWindows.hidden = true;
   const snow = snowProfile(resort, { ...S, lead: lead() });
-  const span = S.accum === 'step' ? 'in 6 h' : `to +${lead()}h`;
 
   el.cardBands.innerHTML = BANDS.map((band, b) => {
     const ptype = normalizePtype(step?.[band]?.precip_type);
@@ -252,14 +421,17 @@ function renderCardValues() {
     </button>`;
   }).join('');
 
-  const prob = probProfile(resort, lead());
+  const cum = i >= 0 ? cumulativeSeries(resort) : null;
+  const p6 = cum
+    ? prob6Pct(cum.p10[S.band][i], cum.p50[S.band][i], cum.p90[S.band][i])
+    : null;
   const facts = step
     ? [
         ['Snowfall', `${S.percentile.toUpperCase()} ${span}`],
         ['Snow level', fmtFt(snowLevelAt(step))],
-        ['SLR', `${Math.round(step.slr)}:1`],
+        ['SLR', fmtSlr(step.slr)],
         ['Gusts', `${Math.round(step.wind_gust_mph)} mph`],
-        [`6"+ in ${nearestWindow(lead()).label}`, `${Math.round(prob[2])}%`],
+        [`6"+ to +${lead()}h`, p6 === null ? '—' : `${p6}%`],
       ]
     : [['Forecast ends', `+${resort.timeline[resort.timeline.length - 1].lead_hours}h`]];
   el.cardFacts.innerHTML = facts
@@ -271,13 +443,18 @@ function renderCardValues() {
 
 function renderCardCharts() {
   const resort = selectedResort();
-  press(el.zoomSwitch, S.zoom);
-  el.plumeTitle.textContent = `${BAND_NAMES[S.band]} snowfall`;
+  const chartMaxLead = Math.max(24, lead());
+  lastChartMaxLead = chartMaxLead;
+  if (el.crossRange) {
+    el.crossRange.textContent =
+      chartMaxLead > 72 ? `to +${Math.round(chartMaxLead / 24)}d` : `to +${chartMaxLead}h`;
+  }
+  el.plumeTitle.textContent = S.selectedPoint ? 'Snowfall plume' : `${BAND_NAMES[S.band]} snowfall`;
   for (const chart of charts) chart.destroy();
   const options = {
     resort,
     band: S.band,
-    zoom: S.zoom,
+    maxLead: chartMaxLead,
     activeStep: stepIndexAt(resort, lead()),
     onSelectStep: (index) => {
       setPlaying(false);
@@ -287,31 +464,315 @@ function renderCardCharts() {
   charts = [renderCrossSection(el.cardCross, options), renderPlume(el.cardPlume, options)];
 }
 
-function openResort(slug) {
-  S.selectedSlug = slug;
-  const resort = selectedResort();
+function showResortCard(resort, onRight, alreadyOpen) {
+  const slug = resort.resort_slug ?? resort.slug;
   el.cardName.textContent = resort.name;
   const warnings = [];
-  if (S.bundle.degraded_resorts.includes(slug)) warnings.push('degraded forecast');
+  if (S.bundle?.degraded_resorts?.includes(slug)) warnings.push('degraded forecast');
   if (resort.metadata?.stale_feeds?.length) warnings.push('stale model feed');
-  el.cardSub.textContent = [REGION_NAMES[resort.region], ...warnings].join(' · ');
+  const loc = resort.state ? `${resort.state}` : REGION_NAMES[resort.region] ?? humanize(resort.region);
+  el.cardSub.textContent = [loc, ...warnings].filter(Boolean).join(' · ');
   // Keep the card on the side of the map away from the resort.
-  el.card.classList.toggle('is-left', Boolean(map) && map.screenFraction(slug) > 0.55);
+  el.card.classList.toggle('is-left', onRight);
   el.card.hidden = false;
+  if (!alreadyOpen) {
+    renderCardCharts();
+    render(); // Fills in the card values before the next paint.
+  }
   el.card.scrollTop = 0;
-  renderCardCharts();
-  renderCardValues();
   el.card.focus({ preventScroll: true });
+}
+
+function buildPointForecast(lat, lon, place, sample) {
+  const elevFt = toNum(place?.elev_ft) ?? 0;
+  const frames = sample.frames;
+  const tl = frames.map((f) => {
+    const bandData = {
+      p10_in: f.step_p10_in,
+      p50_in: f.step_p50_in,
+      p90_in: f.step_p90_in,
+      precip_type: f.ptype,
+    };
+    return {
+      lead_hours: f.lead_hours,
+      valid_time_utc: f.valid_time_utc,
+      valid_end_utc: f.valid_time_utc,
+      snow_level_ft: f.snow_level_ft,
+      slr: f.slr,
+      wind_gust_mph: f.gust_mph,
+      step_qpf_in: f.step_qpf_in,
+      cum_qpf_in: f.cum_qpf_in,
+      base: bandData,
+      mid: bandData,
+      summit: bandData,
+    };
+  });
+  const totals = {};
+  for (const [winKey, target] of [['24h', 24], ['72h', 72], ['7d', 168], ['15d', 360]]) {
+    let pick = frames[0];
+    for (const f of frames) {
+      if (f.lead_hours <= target) pick = f;
+    }
+    if (pick) {
+      totals[winKey] = {
+        p10_in: pick.cum_p10_in,
+        p50_in: pick.cum_p50_in,
+        p90_in: pick.cum_p90_in,
+      };
+    }
+  }
+  const elev = { elevation_ft: elevFt, totals };
+  return {
+    resort_slug: place?.id ?? `pin-${lat.toFixed(3)}-${lon.toFixed(3)}`,
+    name: place ? place.name : fmtCoords(lat, lon),
+    region: 'usa',
+    state: place?.state ?? '',
+    lat,
+    lon,
+    base_ft: elevFt,
+    mid_ft: elevFt,
+    summit_ft: elevFt,
+    init_time_utc: S.conusManifest?.init_time_utc,
+    timeline: tl,
+    elevations: { base: elev, mid: elev, summit: elev },
+  };
+}
+
+const TERRARIUM_TILE_ZOOM = 12;
+const terrariumTileCache = new Map();
+
+function loadTerrariumTile(tx, ty) {
+  const key = `${TERRARIUM_TILE_ZOOM}/${tx}/${ty}`;
+  if (terrariumTileCache.has(key)) return terrariumTileCache.get(key);
+  const promise = new Promise((resolve, reject) => {
+    const img = new Image();
+    img.crossOrigin = 'anonymous';
+    img.onload = () => {
+      try {
+        const canvas = document.createElement('canvas');
+        canvas.width = img.width;
+        canvas.height = img.height;
+        const ctx = canvas.getContext('2d');
+        ctx.drawImage(img, 0, 0);
+        resolve(ctx.getImageData(0, 0, img.width, img.height));
+      } catch (err) {
+        reject(err);
+      }
+    };
+    img.onerror = reject;
+    img.src = `https://s3.amazonaws.com/elevation-tiles-prod/terrarium/${key}.png`;
+  });
+  terrariumTileCache.set(key, promise);
+  promise.catch(() => terrariumTileCache.delete(key));
+  return promise;
+}
+
+async function fetchPointElevationFt(lat, lon) {
+  const n = 2 ** TERRARIUM_TILE_ZOOM;
+  const xFloat = ((lon + 180) / 360) * n;
+  const latRad = (lat * Math.PI) / 180;
+  const yFloat = ((1 - Math.log(Math.tan(latRad) + 1 / Math.cos(latRad)) / Math.PI) / 2) * n;
+  const tx = Math.floor(xFloat);
+  const ty = Math.floor(yFloat);
+  if (ty < 0 || ty >= n) return null;
+  const tile = await loadTerrariumTile(((tx % n) + n) % n, ty);
+  const px = Math.min(tile.width - 1, Math.max(0, Math.floor((xFloat - tx) * tile.width)));
+  const py = Math.min(tile.height - 1, Math.max(0, Math.floor((yFloat - ty) * tile.height)));
+  const idx = (py * tile.width + px) * 4;
+  const r = tile.data[idx];
+  const g = tile.data[idx + 1];
+  const b = tile.data[idx + 2];
+  const meters = r * 256 + g + b / 256 - 32768;
+  return Math.max(0, Math.round(meters * 3.28084));
+}
+
+function pointCardSubtitle(place, sample, lat, lon, elevFt) {
+  const elevText = elevFt > 0 ? `${Math.round(elevFt).toLocaleString('en-US')} ft` : '';
+  return place
+    ? [place.state, elevText, place.kind === 'pass' ? 'Mountain pass' : '', fmtCoords(lat, lon)]
+        .filter(Boolean)
+        .join(' · ')
+    : [elevText, `${sample.gridId === 'conus' ? 'CONUS 2.5km' : sample.gridId} grid`, 'Point forecast']
+        .filter(Boolean)
+        .join(' · ');
+}
+
+function openPoint({ lat, lon, place = null }) {
+  const sample = map?.samplePoint?.(lat, lon);
+  const onRight = Boolean(map?.pointScreenFraction) && map.pointScreenFraction(lat, lon) > 0.55;
+  S.selectedSlug = null;
+  if (place) map?.clearPin?.();
+  if (!sample) {
+    S.selectedPoint = { lat, lon, place, sample: null, forecast: null };
+    el.cardName.textContent = place ? place.name : fmtCoords(lat, lon);
+    el.cardSub.textContent = 'Forecast grid is still loading…';
+    el.cardBands.hidden = true;
+    el.cardWindows.hidden = true;
+    el.cardFacts.innerHTML = '';
+    el.cardCross.innerHTML = '';
+    el.cardPlume.innerHTML = '';
+    el.card.classList.toggle('is-left', onRight);
+    el.card.hidden = false;
+    return;
+  }
+
+  const knownElev = toNum(place?.elev_ft) ?? 0;
+  const forecast = buildPointForecast(lat, lon, place, sample);
+  S.selectedPoint = { lat, lon, place, sample, forecast };
+  el.cardName.textContent = forecast.name;
+  el.cardSub.textContent = pointCardSubtitle(place, sample, lat, lon, knownElev);
+  el.card.classList.toggle('is-left', onRight);
+  el.card.hidden = false;
+  renderCardCharts();
   render();
+  el.card.scrollTop = 0;
+  el.card.focus({ preventScroll: true });
+
+  if (knownElev <= 0) {
+    fetchPointElevationFt(lat, lon)
+      .then((elevFt) => {
+        if (!elevFt || elevFt <= 0) return;
+        if (S.selectedPoint?.lat !== lat || S.selectedPoint?.lon !== lon) return;
+        const fc = S.selectedPoint.forecast;
+        if (!fc) return;
+        fc.base_ft = elevFt;
+        fc.mid_ft = elevFt;
+        fc.summit_ft = elevFt;
+        for (const band of BANDS) {
+          if (fc.elevations?.[band]) fc.elevations[band].elevation_ft = elevFt;
+        }
+        el.cardSub.textContent = pointCardSubtitle(place, sample, lat, lon, elevFt);
+        renderCardCharts();
+      })
+      .catch(() => {});
+  }
+}
+
+async function openResort(slug) {
+  // Measure the map before touching the DOM so opening costs one layout.
+  const onRight = Boolean(map) && map.screenFraction(slug) > 0.55;
+  const alreadyOpen = S.selectedSlug === slug;
+  S.selectedPoint = null;
+  map?.clearPin?.();
+  S.selectedSlug = slug;
+
+  if (S.conusMode && !conusResortCache.has(slug)) {
+    const summary = S.conusSummary.find((r) => (r.resort_slug ?? r.slug) === slug);
+    el.cardName.textContent = summary?.name ?? slug;
+    el.cardSub.textContent = 'Loading forecast…';
+    el.cardBands.innerHTML = '';
+    el.cardFacts.innerHTML = '';
+    el.cardCross.innerHTML = '';
+    el.cardPlume.innerHTML = '';
+    el.card.classList.toggle('is-left', onRight);
+    el.card.hidden = false;
+    try {
+      const response = await fetch(`/api/conus/resort/${encodeURIComponent(slug)}`);
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      const detail = await response.json();
+      const normalized = normalizeConusDetail(detail, slug);
+      conusResortCache.set(slug, normalized);
+    } catch (error) {
+      if (S.selectedSlug === slug) {
+        el.cardSub.textContent = `Could not load detail (${error.message})`;
+      }
+      return;
+    }
+    if (S.selectedSlug !== slug) return; // User clicked another resort while loading.
+  }
+
+  const resort = selectedResort();
+  if (!resort) return;
+  showResortCard(resort, onRight, alreadyOpen && !S.conusMode);
+}
+
+function normalizeConusDetail(detail, slug) {
+  if (detail.compact) {
+    const out = expandBundle({
+      compact: true,
+      resorts: [detail],
+      init_time_utc: detail.init_time_utc ?? S.conusManifest?.init_time_utc,
+    }).resorts[0];
+    out.resort_slug ??= out.slug ?? slug;
+    return out;
+  }
+  if (Array.isArray(detail.timeline)) {
+    detail.resort_slug ??= detail.slug ?? slug;
+    return detail;
+  }
+  const meta = detail.resort ?? {};
+  const rawSteps = Array.isArray(detail.steps) ? detail.steps : [];
+  const windows = detail.windows ?? {};
+  const timeline = rawSteps.map((s) => {
+    const row = {
+      lead_hours: s.lead_hours,
+      valid_time_utc: s.valid_time_utc,
+      snow_level_ft: toNum(s.snow_level_ft),
+      slr: toNum(s.slr) ?? 0,
+      wind_gust_mph: toNum(s.gust_mph) ?? 0,
+      qpf_in: toNum(s.qpf_in) ?? 0,
+    };
+    for (const band of ['base', 'mid', 'summit']) {
+      const b = s[band] ?? {};
+      row[band] = {
+        p10_in: toNum(b.p10_in ?? b.p10) ?? 0,
+        p50_in: toNum(b.p50_in ?? b.p50) ?? 0,
+        p90_in: toNum(b.p90_in ?? b.p90) ?? 0,
+        precip_type: s.ptype ?? 'none',
+      };
+    }
+    return row;
+  });
+  const elevations = {};
+  for (const band of ['base', 'mid', 'summit']) {
+    const totals = {};
+    for (const winKey of ['24h', '72h', '7d', '15d']) {
+      const w = windows[winKey]?.[band];
+      if (w) {
+        const p10 = toNum(w.p10_in ?? w.p10) ?? 0;
+        const p50 = toNum(w.p50_in ?? w.p50) ?? 0;
+        const p90 = toNum(w.p90_in ?? w.p90) ?? 0;
+        const rawProb = toNum(w.prob_6in);
+        const sigma = Math.max(0.25, (p90 - p10) / 2.5631);
+        const prob6 = rawProb !== null ? rawProb : 1 - normCdf((6 - p50) / sigma);
+        totals[winKey] = {
+          p10_in: p10,
+          p50_in: p50,
+          p90_in: p90,
+          snow_p10_in: p10,
+          snow_p50_in: p50,
+          snow_p90_in: p90,
+          prob_6in: prob6,
+        };
+      }
+    }
+    elevations[band] = { elevation_ft: toNum(meta[`${band}_ft`]) ?? 0, totals };
+  }
+  return {
+    resort_slug: meta.slug ?? slug,
+    name: meta.name ?? slug,
+    region: meta.region ?? 'usa',
+    state: meta.state ?? '',
+    lat: meta.lat,
+    lon: meta.lon,
+    base_ft: toNum(meta.base_ft) ?? 0,
+    mid_ft: toNum(meta.mid_ft) ?? 0,
+    summit_ft: toNum(meta.summit_ft) ?? 0,
+    init_time_utc: detail.init_time_utc ?? S.conusManifest?.init_time_utc,
+    timeline,
+    elevations,
+  };
 }
 
 function closeCard() {
-  if (!S.selectedSlug) return;
+  if (!S.selectedSlug && !S.selectedPoint) return;
   const hadFocus = el.card.contains(document.activeElement);
   const slug = S.selectedSlug;
   S.selectedSlug = null;
+  S.selectedPoint = null;
+  map?.clearPin?.();
   el.card.hidden = true;
-  if (hadFocus) map?.focusResort(slug);
+  if (hadFocus && slug) map?.focusResort(slug);
   render();
 }
 
@@ -425,7 +886,7 @@ function notify(text, { retry = false, timeout = 0 } = {}) {
 function onSwitch(group, apply) {
   group.addEventListener('click', (event) => {
     const btn = event.target.closest('button[data-value]');
-    if (btn && S.bundle) apply(btn.dataset.value);
+    if (btn && isReady()) apply(btn.dataset.value);
   });
 }
 
@@ -450,13 +911,21 @@ function bindEvents() {
     renderControls();
     render();
   });
+  onSwitch(el.conusCameraSwitch, (value) => {
+    S.camera = value;
+    press(el.conusCameraSwitch, value);
+    map?.flyToPreset?.(value, true);
+  });
+  onSwitch(el.targetSwitch, (value) => {
+    if (value === S.layerTarget) return;
+    closeCard();
+    S.layerTarget = value;
+    renderControls();
+    render();
+  });
   onSwitch(el.jumpSwitch, (value) => {
     setPlaying(false);
     setTime(indexNearLead(Number(value)));
-  });
-  onSwitch(el.zoomSwitch, (value) => {
-    S.zoom = value;
-    renderCardCharts();
   });
   onSwitch(el.cardBands, (value) => {
     S.band = value;
@@ -473,7 +942,15 @@ function bindEvents() {
   });
   el.timeSlider.addEventListener('input', () => {
     setPlaying(false);
-    setTime(Number(el.timeSlider.value));
+    const idx = Number(el.timeSlider.value);
+    if (S.conusMode) {
+      S.timeIndex = Math.min(timeline.length - 1, Math.max(0, idx));
+      // Fast path: update u_frame directly on the GPU without waiting on layout work.
+      map?.setFrame?.(S.timeIndex);
+      render();
+    } else {
+      setTime(idx);
+    }
   });
   el.play.addEventListener('click', () => setPlaying(playTimer === null));
   el.cardClose.addEventListener('click', closeCard);
@@ -491,7 +968,7 @@ function bindEvents() {
 
   el.noticeRetry.addEventListener('click', load);
   document.addEventListener('keydown', (event) => {
-    if (!S.bundle || el.scorecard.open || event.metaKey || event.ctrlKey || event.altKey) return;
+    if (!isReady() || el.scorecard.open || event.metaKey || event.ctrlKey || event.altKey) return;
     if (event.key === 'Escape') closeCard();
     else if (event.key.toLowerCase() === 'p') setPlaying(playTimer === null);
   });
@@ -500,13 +977,156 @@ function bindEvents() {
   });
 }
 
+const PTYPES = ['snow', 'mix', 'rain']; // Any other code means unknown.
+const RISKS = ['low', 'moderate', 'high'];
+
+/** Inflate a `/api/bundle-fast` response into the shape of `/api/bundle`. */
+function expandBundle(raw) {
+  if (!raw.compact) return raw;
+  const { compact, ...bundle } = raw;
+  const validEnds = new Map(); // Resorts share the same few dozen timestamps.
+  const validEnd = (ms) => {
+    let iso = validEnds.get(ms);
+    if (iso === undefined) {
+      iso = `${new Date(ms).toISOString().slice(0, 19)}+00:00`;
+      validEnds.set(ms, iso);
+    }
+    return iso;
+  };
+  const bandAt = (row, k) => ({
+    p10_in: row[k],
+    p50_in: row[k + 1],
+    p90_in: row[k + 2],
+    precip_type: PTYPES[row[k + 3]] ?? null,
+  });
+  bundle.resorts = raw.resorts.map(({ tl, ...resort }) => {
+    const init = Date.parse(resort.init_time_utc ?? raw.init_time_utc);
+    resort.timeline = tl.map((row) => ({
+      valid_end_utc: validEnd(init + row[0] * 3600_000),
+      lead_hours: row[0],
+      snow_level_ft: row[1],
+      slr: row[2],
+      precip_type: PTYPES[row[3]] ?? null,
+      rime_risk: RISKS[row[4]],
+      wind_gust_mph: row[5],
+      wind_hold_risk: RISKS[row[6]],
+      base: bandAt(row, 7),
+      mid: bandAt(row, 11),
+      summit: bandAt(row, 15),
+    }));
+    return resort;
+  });
+  return bundle;
+}
+
+/** The request index.html already started, or a fresh one when retrying. */
+async function fetchBundle() {
+  const prefetched = window.__PREFETCH?.bundle;
+  if (prefetched) {
+    delete window.__PREFETCH.bundle;
+    const raw = await prefetched;
+    if (raw) return expandBundle(raw);
+  }
+  let response = await fetch('/api/bundle-fast');
+  if (!response.ok) response = await fetch('/api/bundle');
+  if (!response.ok) throw new Error(`the server answered ${response.status}`);
+  return expandBundle(await response.json());
+}
+
+/** Fetch the other region's terrain while idle so switching to it is instant. */
+function prefetchWasatch() {
+  const start = () => {
+    if (S.region === 'wasatch') return; // The map has already requested it.
+    window.__PREFETCH ??= {};
+    window.__PREFETCH.dem_wasatch = fetch('/api/dem/wasatch')
+      .then((r) => (r.ok ? r.json() : null))
+      .catch(() => null);
+  };
+  if (window.requestIdleCallback) requestIdleCallback(start, { timeout: 5000 });
+  else setTimeout(start, 1500);
+}
+
+async function fetchConusManifest() {
+  const prefetched = window.__PREFETCH?.conusManifest;
+  if (prefetched !== undefined) {
+    delete window.__PREFETCH.conusManifest;
+    const raw = await prefetched;
+    if (raw?.grids?.conus) return raw;
+    return null;
+  }
+  try {
+    const response = await fetch('/api/conus/manifest');
+    if (!response.ok) return null;
+    const raw = await response.json();
+    return raw?.grids?.conus ? raw : null;
+  } catch {
+    return null;
+  }
+}
+
+async function fetchConusSummary() {
+  const response = await fetch('/api/conus/summary');
+  if (!response.ok) return [];
+  const data = await response.json();
+  if (Array.isArray(data)) return data;
+  return Array.isArray(data?.resorts) ? data.resorts : [];
+}
+
+function buildConusTimeline(manifest) {
+  const leads = manifest.lead_hours ?? [];
+  const validTimes = manifest.valid_times_utc ?? [];
+  const initMs = Date.parse(manifest.init_time_utc);
+  return leads.map((leadHours, i) => ({
+    lead_hours: leadHours,
+    valid_end_utc: validTimes[i] ?? new Date(initMs + leadHours * 3600_000).toISOString(),
+  }));
+}
+
+async function loadConusMode(manifest) {
+  S.conusMode = true;
+  S.conusManifest = manifest;
+  S.conusSummary = await fetchConusSummary().catch(() => []);
+  timeline = buildConusTimeline(manifest);
+  S.timeIndex = indexNearLead(DEFAULT_LEAD);
+  el.timeSlider.max = String(Math.max(0, timeline.length - 1));
+  el.timeSlider.disabled = timeline.length === 0;
+  el.play.disabled = timeline.length === 0;
+  syncJumpButtons();
+
+  el.calibration.textContent = 'NBM 2.5km';
+  el.calibration.classList.remove('is-off');
+  el.calibration.title = 'Full-USA CONUS WebGL2 texture-array forecast';
+  renderControls();
+
+  map = createConusMap({
+    container: el.map,
+    manifest,
+    resorts: S.conusSummary,
+    layerTarget: S.layerTarget,
+    onResortSelect: openResort,
+    onPointClick: openPoint,
+    onBackgroundClick: closeCard,
+  });
+  if (map) {
+    notify('');
+  } else {
+    notify('The map library could not be loaded. Check your connection.');
+  }
+  render();
+}
+
 async function load() {
   notify('Loading forecast…');
+  const manifest = await fetchConusManifest();
+  if (manifest) {
+    await loadConusMode(manifest);
+    return;
+  }
+
+  // Fallback: existing 2-region pilot mode (/api/bundle-fast + /api/dem/<region>).
   let bundle;
   try {
-    const response = await fetch('/api/bundle');
-    if (!response.ok) throw new Error(`the server answered ${response.status}`);
-    bundle = await response.json();
+    bundle = await fetchBundle();
   } catch (error) {
     notify(`The forecast could not be loaded: ${error.message}.`, { retry: true });
     return;
@@ -517,6 +1137,7 @@ async function load() {
     return;
   }
 
+  S.conusMode = false;
   S.bundle = bundle;
   if (!regionResorts().length) S.region = bundle.resorts[0].region;
   selectTimeline(DEFAULT_LEAD);
@@ -544,6 +1165,8 @@ async function load() {
     notify('The map library could not be loaded. Check your connection.');
   }
   render();
+  // Wait for the frame after the first render, so its paint is not delayed.
+  if (map) requestAnimationFrame(() => requestAnimationFrame(prefetchWasatch));
 }
 
 bindEvents();

@@ -24,7 +24,7 @@ export const TOTAL_WINDOWS = [
   { key: '24h', lead: 24, label: '24 h' },
   { key: '72h', lead: 72, label: '72 h' },
   { key: '7d', lead: 168, label: '7 days' },
-  { key: '15d', lead: 360, label: '15 days' },
+  { key: '15d', lead: 264, label: '11 days' },
 ];
 
 const PRECIP_COLOR = {
@@ -124,15 +124,9 @@ export function stepIndexAt(resort, lead) {
   return resort.timeline.findIndex((s) => s.lead_hours === lead);
 }
 
-/**
- * The payload writes 1500 m (4921 ft) when no model supplied a snow level,
- * which today is every step after +48 h.
- */
-const MISSING_SNOW_LEVEL_FT = 4921;
-
 /** Snow level in feet, or null when the models gave none. */
 export function snowLevelAt(step) {
-  return step.snow_level_ft === MISSING_SNOW_LEVEL_FT ? null : step.snow_level_ft;
+  return toNum(step?.snow_level_ft);
 }
 
 /**
@@ -145,6 +139,7 @@ export function snowLevelAt(step) {
 export function rainSnowLine(resort, step) {
   const level = snowLevelAt(step);
   if (level === null) return null;
+  if ((resort.base_ft ?? 0) <= 0 && (resort.summit_ft ?? 0) <= 0) return level;
   let lo = -Infinity;
   let hi = Infinity;
   for (const band of BANDS) {
@@ -248,11 +243,13 @@ function tipRow(label, value, color) {
 /* Chart frame: plot area, x axis, scrubber, hover and click                  */
 /* -------------------------------------------------------------------------- */
 
-function createFrame(container, { resort, zoom, height, label, onSelectStep }) {
-  const maxLead = zoom === '15d' ? 360 : 72;
+function createFrame(container, { resort, maxLead, height, label, onSelectStep }) {
+  const limit = Number.isFinite(maxLead)
+    ? maxLead
+    : (resort.timeline[resort.timeline.length - 1]?.lead_hours ?? 72);
   const entries = resort.timeline
     .map((step, index) => ({ step, index, lead: step.lead_hours }))
-    .filter((e) => e.lead <= maxLead);
+    .filter((e) => e.lead <= limit);
 
   container.replaceChildren();
   const wrap = document.createElement('div');
@@ -292,7 +289,8 @@ function createFrame(container, { resort, zoom, height, label, onSelectStep }) {
   const overlay = svgEl('g');
   svg.append(body, overlay);
 
-  const tickHours = last - first > 72 ? 72 : 24;
+  const span = last - first;
+  const tickHours = span > 96 ? 72 : span > 48 ? 24 : 12;
   for (let lead = tickHours; lead <= last; lead += tickHours) {
     if (lead < first) continue;
     body.appendChild(svgEl('line', { x1: x(lead), x2: x(lead), y1: plot.y, y2: plot.bottom, class: 'c-grid' }));
@@ -394,10 +392,10 @@ const INERT_CHART = { updateStep() {}, destroy() {} };
 /* Rain / snow elevation cross-section                                        */
 /* -------------------------------------------------------------------------- */
 
-export function renderCrossSection(container, { resort, zoom, activeStep, onSelectStep }) {
+export function renderCrossSection(container, { resort, maxLead, activeStep, onSelectStep }) {
   const frame = createFrame(container, {
     resort,
-    zoom,
+    maxLead,
     height: 156,
     label: `Rain/snow line against mountain elevation at ${resort.name}`,
     onSelectStep,
@@ -408,8 +406,14 @@ export function renderCrossSection(container, { resort, zoom, activeStep, onSele
   const line = (e) => rainSnowLine(resort, e.step);
   const known = entries.filter((e) => line(e) !== null);
   const lines = known.map(line);
-  const lo = Math.max(0, Math.floor((Math.min(resort.base_ft, ...lines) - 500) / 500) * 500);
-  const hi = Math.ceil((Math.max(resort.summit_ft, ...lines) + 500) / 500) * 500;
+  const singleElev = Math.abs((resort.summit_ft ?? 0) - (resort.base_ft ?? 0)) < 1;
+  const elevFt = resort.summit_ft ?? 0;
+  const elevRefs = singleElev ? (elevFt > 0 ? [elevFt] : []) : [resort.base_ft, resort.summit_ft];
+  const allVals = [...elevRefs, ...lines];
+  const minVal = allVals.length ? Math.min(...allVals) : 0;
+  const maxVal = allVals.length ? Math.max(...allVals) : 4000;
+  const lo = Math.max(0, Math.floor((minVal - 500) / 500) * 500);
+  const hi = Math.max(lo + 1000, Math.ceil((maxVal + 500) / 500) * 500);
   const y = (ft) => plot.y + (1 - (ft - lo) / (hi - lo)) * plot.h;
 
   const curveAt = (offset) => known.map((e, i) => [x(e.lead), y(lines[i] + offset)]);
@@ -436,17 +440,32 @@ export function renderCrossSection(container, { resort, zoom, activeStep, onSele
   for (let ft = Math.ceil(lo / step) * step; ft <= hi; ft += step) {
     frame.gridY(ft, y, ft === 0 ? '0' : `${ft / 1000}k`);
   }
-  for (const band of BANDS) {
-    const yy = y(resort[`${band}_ft`]);
-    body.appendChild(svgEl('line', { x1: plot.x, x2: plot.right, y1: yy, y2: yy, class: 'c-ref' }));
-    overlay.appendChild(
-      svgText(band[0].toUpperCase() + band.slice(1), {
-        x: plot.right - 5,
-        y: yy - 4,
-        'text-anchor': 'end',
-        class: 'c-ref-label',
-      })
-    );
+  if (singleElev) {
+    if (elevFt > 0) {
+      const yy = y(elevFt);
+      body.appendChild(svgEl('line', { x1: plot.x, x2: plot.right, y1: yy, y2: yy, class: 'c-ref' }));
+      overlay.appendChild(
+        svgText(fmtFt(elevFt), {
+          x: plot.right - 5,
+          y: Math.max(plot.y + 11, yy - 4),
+          'text-anchor': 'end',
+          class: 'c-ref-label',
+        })
+      );
+    }
+  } else {
+    for (const band of BANDS) {
+      const yy = y(resort[`${band}_ft`]);
+      body.appendChild(svgEl('line', { x1: plot.x, x2: plot.right, y1: yy, y2: yy, class: 'c-ref' }));
+      overlay.appendChild(
+        svgText(band[0].toUpperCase() + band.slice(1), {
+          x: plot.right - 5,
+          y: Math.max(plot.y + 11, yy - 4),
+          'text-anchor': 'end',
+          class: 'c-ref-label',
+        })
+      );
+    }
   }
   // Without a snow level, show the forecast type at each elevation instead.
   const missing = entries.filter((e) => line(e) === null);
@@ -491,10 +510,10 @@ export function renderCrossSection(container, { resort, zoom, activeStep, onSele
 /* Snowfall plume                                                             */
 /* -------------------------------------------------------------------------- */
 
-export function renderPlume(container, { resort, band, zoom, activeStep, onSelectStep }) {
+export function renderPlume(container, { resort, band, maxLead, activeStep, onSelectStep }) {
   const frame = createFrame(container, {
     resort,
-    zoom,
+    maxLead,
     height: 146,
     label: `Cumulative P10, P50 and P90 snowfall at ${resort.name}, ${band}`,
     onSelectStep,

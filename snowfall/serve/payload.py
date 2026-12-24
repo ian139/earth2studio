@@ -18,7 +18,6 @@ from snowfall.ensemble.elevation import (
     FT_TO_M,
     downscale_elevation_profile,
 )
-from snowfall.verify.metrics import INCHES_TO_MM
 
 SCHEMA_VERSION = "1.0"
 SUMMARY_WINDOWS_H: tuple[tuple[str, int], ...] = (
@@ -69,7 +68,7 @@ def build_resort_payload(
     n_members = len(member_ids)
 
     # Track per-member cumulative snowfall per elevation band for window summaries
-    cum_band_mm: dict[str, dict[int, np.ndarray]] = {
+    cum_band_in: dict[str, dict[int, np.ndarray]] = {
         band: {w_h: np.zeros(n_members, dtype=np.float64) for _, w_h in SUMMARY_WINDOWS_H}
         for band in ("base", "mid", "summit")
     }
@@ -96,17 +95,10 @@ def build_resort_payload(
             wind_gust_mps=gust_mps,
         )
 
-        # Accumulate band totals per member (scaling member vector by band p50 ratio)
-        raw_p50 = max(float(np.percentile(snow_m, 50)), 1e-6)
-        for band in ("base", "mid", "summit"):
-            b_p50 = prof["bands"][band]["p50_mm"]
-            if np.any(snow_m > 0.0) and raw_p50 > 1e-6:
-                band_vec = snow_m * (b_p50 / raw_p50)
-            else:
-                band_vec = np.full(n_members, b_p50, dtype=np.float64)
+        for band, band_vec in prof["band_member_snow_in"].items():
             for _, w_h in SUMMARY_WINDOWS_H:
                 if lh_int <= w_h:
-                    cum_band_mm[band][w_h] += band_vec
+                    cum_band_in[band][w_h] += band_vec
 
         valid_end_iso = pd.to_datetime(grp["valid_end_utc"].iloc[0], utc=True).isoformat()
         timeline.append(
@@ -149,19 +141,15 @@ def build_resort_payload(
     for band in ("base", "mid", "summit"):
         windows: dict[str, Any] = {}
         for label, w_h in SUMMARY_WINDOWS_H:
-            vec = cum_band_mm[band][w_h]
-            p10, p50, p90 = (
-                float(np.percentile(vec, 10)),
-                float(np.percentile(vec, 50)),
-                float(np.percentile(vec, 90)),
-            )
+            vec = cum_band_in[band][w_h]
+            p10, p50, p90 = np.percentile(vec, [10, 50, 90])
             windows[label] = {
-                "p10_in": round(p10 / INCHES_TO_MM, 2),
-                "p50_in": round(p50 / INCHES_TO_MM, 2),
-                "p90_in": round(p90 / INCHES_TO_MM, 2),
+                "p10_in": round(float(p10), 2),
+                "p50_in": round(float(p50), 2),
+                "p90_in": round(float(p90), 2),
                 **{
                     f"prob_{thr}in": round(
-                        float(np.mean(vec >= thr * INCHES_TO_MM)), 4
+                        float(np.mean(vec >= thr)), 4
                     )
                     for thr in EXCEEDANCE_THRESHOLDS_IN
                 },

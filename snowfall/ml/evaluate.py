@@ -6,7 +6,8 @@ from typing import Sequence
 
 import pandas as pd
 
-from snowfall.ml.models import SnowfallMLBundle
+from snowfall.ml.models import SnowfallMLBundle, forecast_times
+from snowfall.ml.qpf import QpfBiasModel
 from snowfall.verify.harness import VerificationHarness
 from snowfall.verify.splits import (
     HoldoutSplit,
@@ -19,12 +20,12 @@ from snowfall.verify.splits import (
 def _phase1_forecast_frame(
     df: pd.DataFrame, *, resort_col: str, source: str = "phase1_physics"
 ) -> pd.DataFrame:
-    valid_end = pd.to_datetime(df["obs_time_utc"], utc=True)
+    init, valid_end, lead = forecast_times(df)
     return pd.DataFrame(
         {
-            "init_time_utc": (valid_end - pd.Timedelta(hours=24)).to_numpy(),
+            "init_time_utc": init.to_numpy(),
             "valid_end_utc": valid_end.to_numpy(),
-            "lead_hours": 24,
+            "lead_hours": lead.to_numpy(),
             "resort_slug": df[resort_col].astype(str).to_numpy(),
             "region": df["region"].astype(str).to_numpy(),
             "source": source,
@@ -43,7 +44,7 @@ def _obs_frame(df: pd.DataFrame, *, resort_col: str) -> pd.DataFrame:
             "region": df["region"].astype(str).to_numpy(),
             "obs_time_utc": pd.to_datetime(df["obs_time_utc"], utc=True).to_numpy(),
             "water_year": df["water_year"].to_numpy(dtype=int),
-            "qpf_mm": df["qpf_mm"].to_numpy(dtype=float),
+            "qpf_mm": df["precip_measured_mm" if "precip_measured_mm" in df else "qpf_mm"].to_numpy(dtype=float),
             "qsf_mm": df["qsf_mm"].to_numpy(dtype=float),
             "slr": df["slr"].to_numpy(dtype=float),
             "slr_qc_passed": df["slr_qc_passed"].fillna(False).to_numpy(dtype=bool),
@@ -83,7 +84,6 @@ def evaluate_out_of_sample(
     """
     harness = VerificationHarness()
     obs_all = _obs_frame(training_df, resort_col=resort_col)
-    p1_all = _phase1_forecast_frame(training_df, resort_col=resort_col)
 
     results: dict[str, pd.DataFrame] = {}
     for scheme in schemes:
@@ -94,7 +94,18 @@ def evaluate_out_of_sample(
             test_fold = training_df.loc[split.test_mask]
             if len(train_fold) < 15 or test_fold.empty:
                 continue
+            priors = QpfBiasModel(station_col=resort_col).fit_priors(train_fold)
+            train_fold = priors.apply_priors(train_fold)
+            test_fold = priors.apply_priors(test_fold)
             bundle = SnowfallMLBundle(random_state=random_state).fit(train_fold)
+            physics = _phase1_forecast_frame(test_fold, resort_col=resort_col)
+            # For archives without native snow, name the uncorrected 10:1 baseline explicitly.
+            if "snowfall_mm" in test_fold:
+                raw = physics.assign(source="raw", snowfall_mm=test_fold["snowfall_mm"].to_numpy(),
+                                     slr=float("nan"))
+            else:
+                raw = physics.assign(source="raw_10to1", snowfall_mm=physics["qpf_mm"] * 10, slr=10.)
+            oos_ml_frames.extend([raw, physics])
             oos_ml_frames.append(
                 bundle.predict_ensemble(
                     test_fold,
@@ -107,10 +118,14 @@ def evaluate_out_of_sample(
             results[scheme] = pd.DataFrame()
             continue
 
-        ml_all = pd.concat(oos_ml_frames, ignore_index=True)
-        combined = pd.concat([p1_all, ml_all], ignore_index=True)
-        scorecard = harness.score(combined, obs_all, group_by=("source", "region"))
+        combined = pd.concat(oos_ml_frames, ignore_index=True)
+        combined["lead_bin"] = pd.cut(
+            combined["lead_hours"], [-1, 24, 48, 72, 120, float("inf")],
+            labels=["0-24h", "25-48h", "49-72h", "73-120h", ">120h"],
+        ).astype("string").fillna("unknown")
+        scorecard = harness.score(combined, obs_all, group_by=("source", "region", "lead_bin"))
         overall = harness.score(combined, obs_all, group_by=("source",))
         overall.insert(1, "region", "ALL")
+        overall["lead_bin"] = "ALL"
         results[scheme] = pd.concat([overall, scorecard], ignore_index=True)
     return results

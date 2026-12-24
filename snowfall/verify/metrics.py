@@ -165,6 +165,33 @@ def exceedance_brier_scores(
     return out
 
 
+def interval_coverage(ensemble: np.ndarray, truth: np.ndarray) -> float:
+    """Empirical coverage of the central 80% interval on complete cases."""
+    lo, hi = np.quantile(ensemble, [0.1, 0.9], axis=-1)
+    valid = np.isfinite(lo) & np.isfinite(hi) & np.isfinite(truth)
+    return float(((lo <= truth) & (truth <= hi))[valid].mean()) if valid.any() else float("nan")
+
+
+def storm_block_bootstrap_ci(
+    values: np.ndarray, storm_ids: np.ndarray, *, n_boot: int = 1000, seed: int = 0
+) -> tuple[float, float]:
+    """95% percentile CI for the case mean, resampling entire storms together."""
+    values = np.asarray(values, dtype=float)
+    valid = np.isfinite(values)
+    _, blocks = np.unique(np.asarray(storm_ids)[valid], return_inverse=True)
+    counts = np.bincount(blocks)
+    if len(counts) < 2:
+        return float("nan"), float("nan")
+    sums = np.bincount(blocks, weights=values[valid])
+    rng = np.random.default_rng(seed)
+    means = np.empty(n_boot)
+    for i in range(n_boot):
+        sample = rng.integers(len(counts), size=len(counts))
+        means[i] = sums[sample].sum() / counts[sample].sum()
+    low, high = np.quantile(means, [0.025, 0.975])
+    return float(low), float(high)
+
+
 def rank_histogram(
     ensemble: np.ndarray,
     truth: np.ndarray,

@@ -7,15 +7,29 @@ import numpy as np
 from snowfall.physics.thermodynamics import KELVIN_OFFSET, rh_wrt_ice
 
 
+def _layer_thickness(p: np.ndarray, valid: np.ndarray) -> np.ndarray:
+    """Centered pressure spacing, one-sided at the top and lowest valid level."""
+    gap = np.where(valid[..., 1:] & valid[..., :-1], np.diff(p), 0.0)
+    dp = np.zeros_like(p)
+    dp[..., 1:] = gap
+    dp[..., :-1] += gap
+    dp[..., 1:-1] /= 1 + ((gap[..., :-1] > 0) & (gap[..., 1:] > 0))
+    return dp
+
+
 def dgz_overlap_index(
     t_k_prof: np.ndarray,
     rh_water_prof: np.ndarray,
     omega_pas_prof: np.ndarray,
     p_pa_prof: np.ndarray,
     *,
+    surface_p_pa: np.ndarray | float | None = None,
     axis: int = -1,
 ) -> dict[str, np.ndarray]:
     """Compute Dendritic Growth Zone (-18 C to -12 C) overlap with RH_ice and upward lift.
+
+    When `surface_p_pa` is supplied, subterranean levels (`p_pa > surface_p_pa`) are
+    masked out so they cannot contribute to DGZ depth, RH_ice, or lift overlap.
 
     Returns dict with:
     - `dgz_depth_hpa`: pressure thickness (hPa) of levels in [-18, -12] °C with RH_ice >= 0.85
@@ -27,6 +41,7 @@ def dgz_overlap_index(
     rh = np.moveaxis(np.asarray(rh_water_prof, dtype=np.float64), axis, -1)
     omega = np.moveaxis(np.asarray(omega_pas_prof, dtype=np.float64), axis, -1)
     p = np.moveaxis(np.asarray(p_pa_prof, dtype=np.float64), axis, -1)
+    tk, rh, omega, p = np.broadcast_arrays(tk, rh, omega, p)
 
     order = np.argsort(p, axis=-1)  # ascending pressure (top to bottom)
     tk_s = np.take_along_axis(tk, order, axis=-1)
@@ -34,15 +49,23 @@ def dgz_overlap_index(
     omega_s = np.take_along_axis(omega, order, axis=-1)
     p_s = np.take_along_axis(p, order, axis=-1)
 
-    tc = tk_s - KELVIN_OFFSET
-    rhi = rh_wrt_ice(tk_s, rh_s)
-    lift = np.maximum(-omega_s, 0.0)  # upward motion (-omega > 0)
+    valid = np.isfinite(tk_s) & np.isfinite(rh_s) & np.isfinite(omega_s) & np.isfinite(p_s)
+    if surface_p_pa is not None:
+        p_sfc = np.broadcast_to(
+            np.asarray(surface_p_pa, dtype=np.float64)[..., None], p_s.shape
+        )
+        valid = valid & np.isfinite(p_sfc) & (p_s <= p_sfc)
 
-    # Layer pressure thickness dp (Pa)
-    dp = np.abs(np.gradient(p_s, axis=-1))
+    tc = np.where(valid, tk_s - KELVIN_OFFSET, 0.0)
+    rhi_raw = rh_wrt_ice(np.where(valid, tk_s, KELVIN_OFFSET), np.where(valid, rh_s, 0.0))
+    rhi = np.where(valid, rhi_raw, 0.0)
+    lift = np.where(valid, np.maximum(-omega_s, 0.0), 0.0)  # upward motion (-omega > 0)
+
+    # Layer pressure thickness dp (Pa), zeroed at subterranean / invalid levels
+    dp = _layer_thickness(p_s, valid)
 
     # Smooth Gaussian thermal DGZ weight peaking at -15 C (sigma = 3 C)
-    in_dgz_hard = (tc >= -18.0) & (tc <= -12.0)
+    in_dgz_hard = valid & (tc >= -18.0) & (tc <= -12.0)
     w_dgz = np.exp(-0.5 * ((tc + 15.0) / 3.0) ** 2)
     sat_mask = np.clip((rhi - 0.70) / 0.25, 0.0, 1.0)
 
@@ -83,10 +106,10 @@ def slr_kuchera(
         p_sfc = np.asarray(sfc_p_pa, dtype=np.float64)[..., None]
 
     in_layer = (p <= p_sfc) & (p >= (p_sfc - 50_000.0))
-    tk_masked = np.where(in_layer, tk, -np.inf)
-    t_max = np.max(tk_masked, axis=-1)
-    # Fallback if all levels were above p_sfc - 500 hPa
-    t_max = np.where(np.isfinite(t_max), t_max, np.nanmax(tk, axis=-1))
+    t_max = np.max(np.where(in_layer & np.isfinite(tk), tk, -np.inf), axis=-1)
+    if not np.all(np.isfinite(t_max)):
+        fallback = np.max(np.where((p <= p_sfc) & np.isfinite(tk), tk, -np.inf), axis=-1)
+        t_max = np.where(np.isfinite(t_max), t_max, np.where(np.isfinite(fallback), fallback, np.nan))
 
     slr = np.where(
         t_max > 271.16,
@@ -123,25 +146,24 @@ def slr_cobb(
     omega = np.moveaxis(np.asarray(omega_pas_prof, dtype=np.float64), axis, -1)
     p = np.moveaxis(np.asarray(p_pa_prof, dtype=np.float64), axis, -1)
 
+    tk, rh, omega, p = np.broadcast_arrays(tk, rh, omega, p)
     order = np.argsort(p, axis=-1)
     tk_s = np.take_along_axis(tk, order, axis=-1)
     rh_s = np.take_along_axis(rh, order, axis=-1)
     omega_s = np.take_along_axis(omega, order, axis=-1)
     p_s = np.take_along_axis(p, order, axis=-1)
 
-    tc = tk_s - KELVIN_OFFSET
-    rhi = rh_wrt_ice(tk_s, rh_s)
-    dp = np.abs(np.gradient(p_s, axis=-1))
+    valid = np.isfinite(tk_s) & np.isfinite(rh_s) & np.isfinite(omega_s) & np.isfinite(p_s)
+    if sfc_p_pa is not None:
+        valid &= p_s <= np.asarray(sfc_p_pa)[..., None]
+    tc = np.where(valid, tk_s - KELVIN_OFFSET, 0.0)
+    rhi = rh_wrt_ice(np.where(valid, tk_s, KELVIN_OFFSET), np.where(valid, rh_s, 0.0))
+    dp = _layer_thickness(p_s, valid)
 
     layer_slr = _cobb_layer_slr(tc)
     lift = np.maximum(-omega_s, 0.0)
     sat_w = np.clip((rhi - 0.65) / 0.30, 0.0, 1.0)
-    above_ground = (
-        p_s <= np.asarray(sfc_p_pa, dtype=np.float64)[..., None]
-        if sfc_p_pa is not None
-        else True
-    )
-    weights = np.where(above_ground, lift * dp * sat_w, 0.0)
+    weights = np.where(valid, lift * dp * sat_w, 0.0)
 
     w_sum = np.sum(weights, axis=-1)
     cobb = np.sum(layer_slr * weights, axis=-1) / np.maximum(w_sum, 1e-12)
@@ -227,7 +249,12 @@ def slr_physics_composite(
         t_k_prof, rh_water_prof, omega_pas_prof, p_pa_prof, sfc_p_pa=sfc_p_pa, axis=axis
     )
     dgz = dgz_overlap_index(
-        t_k_prof, rh_water_prof, omega_pas_prof, p_pa_prof, axis=axis
+        t_k_prof,
+        rh_water_prof,
+        omega_pas_prof,
+        p_pa_prof,
+        surface_p_pa=sfc_p_pa,
+        axis=axis,
     )["dgz_omega_overlap"]
     f_wind = wind_compaction_factor(wind_10m_mps, shelter_m=shelter_m)
     f_rime = riming_penalty(tw_sfc_c, dgz, rh_low_level=rh_low_level)

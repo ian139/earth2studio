@@ -15,6 +15,9 @@ from sklearn.ensemble import (
 )
 
 from snowfall.ml.features import FEATURE_COLUMNS
+from snowfall.ml.qpf import QpfBiasModel
+
+FEATURE_VERSION = "v2"
 
 try:
     from lightgbm import LGBMClassifier, LGBMRegressor
@@ -43,19 +46,48 @@ def _monotone_vector(
     return [mapping.get(col, 0) for col in feature_cols]
 
 
+def forecast_times(df: pd.DataFrame) -> tuple[pd.Series, pd.Series, pd.Series]:
+    """Recover missing forecast coordinates only when the others determine them."""
+    valid = pd.to_datetime(df.get("valid_end_utc", df.get("obs_time_utc")), utc=True)
+    init = pd.to_datetime(df.get("init_time_utc", pd.Series(pd.NaT, index=df.index)), utc=True)
+    lead = (valid - init).dt.total_seconds() / 3600
+    if "lead_hours" in df:
+        lead = pd.to_numeric(df["lead_hours"]).fillna(lead)
+        init = init.fillna(valid - pd.to_timedelta(lead, unit="h"))
+    return init, valid, lead
+
+
 @dataclass
 class SnowfallMLBundle:
-    """Trained Phase 2 LightGBM bundle (SLR quantiles, phase classifier, 24h compaction/bias)."""
+    """Trained Phase 2 ML bundle (SLR quantiles, phase classifier, 24h compaction/bias)."""
 
     feature_columns: tuple[str, ...] = FEATURE_COLUMNS
     quantiles: tuple[float, ...] = (0.10, 0.50, 0.90)
     random_state: int = 42
     backend: str = "auto"  # "auto" | "lightgbm" | "hist_gbdt"
+    feature_version: str = FEATURE_VERSION
+    source_kind: str = "reanalysis_daily"
+    accum_hours: float = 24.0
+    lead_range_h: tuple[float, float] = (0.0, 24.0)
+    train_cutoff_utc: str | None = None
     slr_models: dict[float, Any] = field(default_factory=dict)
     phase_model: Any = None
     compaction_models: dict[float, Any] = field(default_factory=dict)
     _fallback_phase_prob: float = 0.5
     _fallback_slr: float = 10.0
+    qpf_model: QpfBiasModel | None = None
+
+    @property
+    def metadata(self) -> dict[str, Any]:
+        """Explicit artifact metadata used for compatibility checks at serving time."""
+        return {
+            "feature_version": self.feature_version,
+            "source_kind": self.source_kind,
+            "accum_hours": self.accum_hours,
+            "lead_range_h": self.lead_range_h,
+            "train_cutoff_utc": self.train_cutoff_utc,
+            "feature_columns": list(self.feature_columns),
+        }
 
     def _use_lightgbm(self) -> bool:
         if self.backend == "lightgbm":
@@ -70,7 +102,10 @@ class SnowfallMLBundle:
         self, q: float, n_rows: int, constraints: list[int], n_estimators: int
     ) -> Any:
         min_leaf = max(5, min(20, n_rows // 10))
-        if self._use_lightgbm():
+        has_monotone = any(c != 0 for c in constraints)
+
+        # LightGBM rejects monotonic constraints for its quantile objective.
+        if not has_monotone and self._use_lightgbm():
             return LGBMRegressor(
                 objective="quantile",
                 alpha=q,
@@ -80,10 +115,10 @@ class SnowfallMLBundle:
                 min_child_samples=min_leaf,
                 subsample=0.85,
                 colsample_bytree=0.85,
-                monotone_constraints=constraints,
                 random_state=self.random_state,
                 verbosity=-1,
             )
+
         return HistGradientBoostingRegressor(
             loss="quantile",
             quantile=q,
@@ -91,7 +126,7 @@ class SnowfallMLBundle:
             learning_rate=0.05,
             max_leaf_nodes=15,
             min_samples_leaf=min_leaf,
-            monotonic_cst=constraints,
+            monotonic_cst=constraints if has_monotone else None,
             random_state=self.random_state,
         )
 
@@ -122,10 +157,49 @@ class SnowfallMLBundle:
         arr = df[list(self.feature_columns)].to_numpy(dtype=np.float64)
         return np.where(np.isfinite(arr), arr, 0.0)
 
-    def fit(self, train_df: pd.DataFrame) -> SnowfallMLBundle:
+    def fit(
+        self,
+        train_df: pd.DataFrame,
+        *,
+        source_kind: str | None = None,
+        accum_hours: float | None = None,
+        lead_range_h: tuple[float, float] | None = None,
+        train_cutoff_utc: str | None = None,
+    ) -> SnowfallMLBundle:
         """Fit SLR quantile models, phase classifier, and QSF/compaction quantile heads."""
         if train_df.empty:
             raise ValueError("Cannot fit SnowfallMLBundle on empty DataFrame")
+
+        if source_kind is not None:
+            self.source_kind = source_kind
+        if "accum_hours" in train_df:
+            windows = train_df["accum_hours"].unique()
+            if len(windows) != 1 or (accum_hours is not None and windows[0] != accum_hours):
+                raise ValueError("Expected a single matching accumulation window")
+            accum_hours = windows[0]
+        if accum_hours is not None:
+            self.accum_hours = float(accum_hours)
+        if lead_range_h is not None:
+            self.lead_range_h = (float(lead_range_h[0]), float(lead_range_h[1]))
+        elif "lead_hours" in train_df.columns:
+            lh_vals = pd.to_numeric(train_df["lead_hours"], errors="coerce").dropna()
+            if not lh_vals.empty:
+                self.lead_range_h = (float(lh_vals.min()), float(lh_vals.max()))
+        if train_cutoff_utc is not None:
+            self.train_cutoff_utc = str(train_cutoff_utc)
+        elif "obs_time_utc" in train_df.columns:
+            obs_ts = pd.to_datetime(train_df["obs_time_utc"], utc=True, errors="coerce").dropna()
+            if not obs_ts.empty:
+                self.train_cutoff_utc = obs_ts.max().isoformat()
+
+        self.qpf_model = None
+        if "precip_measured_mm" in train_df:
+            measured = train_df["precip_measured_mm"]
+            if (np.isfinite(measured) & (measured >= 0) & np.isfinite(train_df["tp_mm"])).any():
+                self.qpf_model = QpfBiasModel(random_state=self.random_state).fit(train_df)
+                train_df = self.qpf_model.apply_priors(train_df)
+                liquid = self.qpf_model.predict_quantiles(train_df)
+                train_df["tp_mm"] = liquid["qpf_p50_mm"]
 
         slr_constraints = _monotone_vector(self.feature_columns, _SLR_MONOTONE_MAP)
         phase_constraints = _monotone_vector(self.feature_columns, _PHASE_MONOTONE_MAP)
@@ -182,6 +256,11 @@ class SnowfallMLBundle:
 
     def predict_quantiles(self, features_df: pd.DataFrame) -> pd.DataFrame:
         """Predict P(snow), SLR P10/P50/P90, effective compaction, and QSF P10/P50/P90 (mm)."""
+        liquid = None
+        if self.qpf_model is not None:
+            liquid = self.qpf_model.predict_quantiles(features_df)
+            features_df = self.qpf_model.apply_priors(features_df)
+            features_df["tp_mm"] = liquid["qpf_p50_mm"]
         x = self._X(features_df)
         n = len(features_df)
 
@@ -221,7 +300,7 @@ class SnowfallMLBundle:
         safe_denom = np.maximum(uncomp_p50, 1.0)
         compaction = np.where(uncomp_p50 > 1.0, np.clip(qsf_p50 / safe_denom, 0.25, 2.5), 1.0)
 
-        return pd.DataFrame(
+        predictions = pd.DataFrame(
             {
                 "p_snow_ml": p_snow,
                 "slr_p10": slr_p10,
@@ -234,6 +313,7 @@ class SnowfallMLBundle:
             },
             index=features_df.index,
         )
+        return predictions if liquid is None else pd.concat([predictions, liquid], axis=1)
 
     def predict_ensemble(
         self,
@@ -254,8 +334,7 @@ class SnowfallMLBundle:
         s50 = preds["slr_p50"].to_numpy(dtype=np.float64)
         s90 = preds["slr_p90"].to_numpy(dtype=np.float64)
         tp = np.maximum(features_df["tp_mm"].to_numpy(dtype=np.float64), 0.0)
-        valid_end = pd.to_datetime(features_df["obs_time_utc"], utc=True)
-        init_time = valid_end - pd.Timedelta(hours=24)
+        init_time, valid_end, lead = forecast_times(features_df)
 
         parts: list[pd.DataFrame] = []
         for m, tau in enumerate(taus):
@@ -268,12 +347,17 @@ class SnowfallMLBundle:
                 qsf_m = np.maximum(q50 + w * (q90 - q50), 0.0)
                 slr_m = np.clip(s50 + w * (s90 - s50), 1.0, 35.0)
 
+            if self.qpf_model is not None:
+                lo, hi = (10, 50) if tau <= 0.5 else (50, 90)
+                lower = preds[f"qpf_p{lo}_mm"].to_numpy()
+                upper = preds[f"qpf_p{hi}_mm"].to_numpy()
+                tp = np.maximum(lower + w * (upper - lower), 0.0)
             parts.append(
                 pd.DataFrame(
                     {
                         "init_time_utc": init_time.to_numpy(),
                         "valid_end_utc": valid_end.to_numpy(),
-                        "lead_hours": 24,
+                        "lead_hours": lead.to_numpy(),
                         "resort_slug": features_df[resort_col].astype(str).to_numpy(),
                         "region": features_df["region"].astype(str).to_numpy(),
                         "source": source,

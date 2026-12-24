@@ -21,6 +21,7 @@ from snowfall.verify.splits import (
     cross_region_splits,
     leave_one_resort_out,
     leave_one_water_year_out,
+    rolling_origin_water_year_splits,
     water_year,
 )
 
@@ -123,6 +124,11 @@ def test_holdout_splits_disjoint_and_complete() -> None:
     wy = water_year(df["obs_time_utc"])
     assert wy.tolist() == [2024, 2025, 2025, 2026]
 
+    rolling = rolling_origin_water_year_splits(df)
+    assert len(rolling) == 2
+    assert rolling[0].train_mask.tolist() == [True, False, False, False]
+    assert rolling[0].train_cutoff_utc == pd.Timestamp("2024-10-01", tz="UTC")
+
     wy_splits = leave_one_water_year_out(df)
     assert [s.holdout_key for s in wy_splits] == ["WY2024", "WY2025", "WY2026"]
     assert sum(int(s.test_mask.sum()) for s in wy_splits) == len(df)
@@ -143,6 +149,29 @@ def test_holdout_splits_disjoint_and_complete() -> None:
             train_mask=np.array([True, False]),
             test_mask=np.array([True, True]),
         )
+
+
+def test_exact_intervals_and_forecast_cutoff() -> None:
+    init = pd.Timestamp("2025-01-01", tz="UTC")
+    end = init + pd.Timedelta(days=1)
+    obs = pd.DataFrame([{"resort_slug": "alta", "obs_time_utc": end, "qsf_mm": 120.0}])
+    model = {"resort_slug": "alta", "valid_end_utc": end, "init_time_utc": init,
+             "source": "live", "snowfall_mm": 110.0, "window_hours": 24}
+    late = dict(model, source="nbm", init_time_utc=init + pd.Timedelta(hours=1))
+    shifted = dict(model, valid_end_utc=end + pd.Timedelta(hours=12))
+    wrong_window = dict(model, valid_start_utc=end - pd.Timedelta(hours=6))
+    harness = VerificationHarness()
+    score = harness.score(pd.DataFrame([model, late, shifted, wrong_window]), obs, forecast_cutoff_utc=init)
+    assert score.source.tolist() == ["live"]
+    assert score.iloc[0]["n"] == 1
+    assert score.iloc[0].status == "insufficient_baseline_coverage"
+    assert score.iloc[0].n_paired_baseline == 0
+    assert score.iloc[0].skill_vs_nbm is None
+    early = dict(model, source="nbm", snowfall_mm=100.0)
+    paired = harness.score(pd.DataFrame([model, early, late]), obs)
+    live = paired[paired.source == "live"].iloc[0]
+    assert live.n_paired_baseline == 1
+    assert live.skill_vs_nbm == pytest.approx(0.5)
 
 
 def test_verification_harness_deterministic_and_ensemble() -> None:

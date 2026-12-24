@@ -28,6 +28,7 @@ class HoldoutSplit:
     holdout_key: str
     train_mask: np.ndarray
     test_mask: np.ndarray
+    train_cutoff_utc: pd.Timestamp | None = None
 
     def __post_init__(self) -> None:
         if self.train_mask.dtype != np.bool_ or self.test_mask.dtype != np.bool_:
@@ -71,6 +72,22 @@ def leave_one_water_year_out(
                 test_mask=test_mask,
             )
         )
+    return splits
+
+
+def rolling_origin_water_year_splits(
+    df: pd.DataFrame, *, time_col: str = "obs_time_utc", water_year_col: str = "water_year"
+) -> list[HoldoutSplit]:
+    """Expanding training history ending strictly before each October 1 origin."""
+    if df.empty:
+        return []
+    times = pd.to_datetime(df[time_col], utc=True) if time_col in df else None
+    years = water_year(times) if times is not None else df[water_year_col].to_numpy()
+    splits = []
+    for year in np.unique(years)[1:]:
+        cutoff = pd.Timestamp(year=int(year) - 1, month=10, day=1, tz="UTC")
+        train = (times < cutoff).to_numpy() if times is not None else years < year
+        splits.append(HoldoutSplit("rolling_origin_water_year", f"WY{year}", train, years == year, cutoff))
     return splits
 
 
