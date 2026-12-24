@@ -71,10 +71,28 @@ mv "${STAGE_DIR}" "${PAYLOADS_DIR}"
 STAGE_DIR="$(mktemp -d "$(dirname "${PAYLOADS_DIR}")/.payloads-stage.XXXXXX")"
 log "Promoted staged payloads to ${PAYLOADS_DIR}"
 
+SCORECARD_BASE_DIR="${STORE_DIR:-${REPO_DIR}/snowfall/data}"
+SCORECARD_PATH="${SCORECARD_BASE_DIR}/na_scorecard.json"
+if [[ -d "${SKI_TRACKER_DIR}/public/history" ]]; then
+    log "Computing regional verification scorecard into ${SCORECARD_PATH}"
+    if ! "${PYTHON_CMD[@]}" -m snowfall.verify.regional_scorecard \
+        --payloads-dir "${PAYLOADS_DIR}" \
+        --archive-dir "${SCORECARD_BASE_DIR}/na_forecast_archive" \
+        --history-dir "${SKI_TRACKER_DIR}/public/history" \
+        --ski-tracker-forecast "${SKI_TRACKER_DIR}/public/data/forecast.json" \
+        --pilot-scorecard "${SCORECARD_BASE_DIR}/payloads/scorecard.json" \
+        --out "${SCORECARD_PATH}"; then
+        log "WARNING: regional_scorecard failed; continuing publish without updated scorecard"
+    fi
+else
+    log "History directory ${SKI_TRACKER_DIR}/public/history missing; skipping regional_scorecard"
+fi
+
 PUBLISH_ARGS=(
     --payloads-dir "${PAYLOADS_DIR}"
     --ski-tracker-dir "${SKI_TRACKER_DIR}"
     --wrangler-config "${WRANGLER_CONFIG}"
+    --scorecard-path "${SCORECARD_PATH}"
 )
 if [[ -n "${STORE_DIR}" ]]; then
     PUBLISH_ARGS+=(--store-dir "${STORE_DIR}")

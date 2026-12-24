@@ -121,13 +121,23 @@ def test_build_split_payloads_schema(tmp_path: Path) -> None:
     region_ids = [r["id"] for r in index_payload["regions"]]
     assert region_ids == ["green_mountains", "wasatch"]
     for region_entry in index_payload["regions"]:
-        assert set(region_entry) == {"id", "name", "tz", "calibrated", "bounds", "resort_count"}
+        assert set(region_entry) == {
+            "id",
+            "name",
+            "tz",
+            "calibrated",
+            "promoted",
+            "bounds",
+            "resort_count",
+        }
         assert region_entry["resort_count"] == 1
         assert region_entry["calibrated"] is True
+        assert region_entry["promoted"] is False
 
     assert index_payload["resorts"]["alta-ski-area"] == {
         "region": "wasatch",
         "calibrated": True,
+        "promoted": False,
         "degraded": False,
         "snow24h_in": 5.0,
         "snow72h_in": 6.5,
@@ -245,6 +255,81 @@ def test_build_kv_bulk_put_cmd_explicit_binary(tmp_path: Path) -> None:
         "--remote",
         str(bulk_path),
     ]
+
+
+def test_publish_ski_tracker_propagates_scorecard_and_uploads_kv(tmp_path: Path) -> None:
+    payloads_dir = tmp_path / "payloads"
+    ski_dir = tmp_path / "ski-tracker"
+    scorecard_path = tmp_path / "na_scorecard.json"
+    _write_sample_payloads(payloads_dir, include_second_region=True)
+
+    scorecard = {
+        "schema_version": "2.0",
+        "generated_at_utc": "2026-12-23T06:00:00+00:00",
+        "regions": [
+            {"region": "wasatch", "promoted": True},
+            {"region": "green_mountains", "promoted": False},
+        ],
+    }
+    scorecard_path.write_text(json.dumps(scorecard), encoding="utf-8")
+
+    wrangler_cfg = tmp_path / "wrangler.jsonc"
+    captured_entries: dict[str, str] = {}
+
+    def fake_run(cmd: list[str], check: bool = False) -> None:
+        assert check is True
+        items = json.loads(Path(cmd[7]).read_text(encoding="utf-8"))
+        for item in items:
+            captured_entries[item["key"]] = item["value"]
+
+    with patch("snowfall.serve.publish_ski_tracker.subprocess.run", side_effect=fake_run) as m:
+        written = publish_ski_tracker(
+            payloads_dir,
+            ski_dir,
+            scorecard_path=scorecard_path,
+            upload_kv=True,
+            wrangler_config=wrangler_cfg,
+            allow_fetch_dem=False,
+        )
+
+    assert m.call_count == 1
+    out_root = ski_dir / "public" / "data" / "snowfall"
+    published_scorecard = out_root / "scorecard.json"
+    assert published_scorecard.exists()
+    assert written["snowfall:scorecard"] == published_scorecard
+    assert "snowfall:scorecard" in captured_entries
+    assert json.loads(captured_entries["snowfall:scorecard"]) == scorecard
+    assert list(out_root.rglob("*.tmp")) == []
+
+    index_data = json.loads((out_root / "index.json").read_text(encoding="utf-8"))
+    by_region = {r["id"]: r for r in index_data["regions"]}
+    assert by_region["wasatch"]["promoted"] is True
+    assert by_region["green_mountains"]["promoted"] is False
+    assert index_data["resorts"]["alta-ski-area"]["promoted"] is True
+    assert index_data["resorts"]["stowe-mountain-resort"]["promoted"] is False
+
+
+def test_publish_ski_tracker_ignores_invalid_scorecard_json(tmp_path: Path) -> None:
+    payloads_dir = tmp_path / "payloads"
+    ski_dir = tmp_path / "ski-tracker"
+    scorecard_path = tmp_path / "bad_scorecard.json"
+    _write_sample_payloads(payloads_dir, include_second_region=False)
+    scorecard_path.write_text("{not valid json", encoding="utf-8")
+
+    written = publish_ski_tracker(
+        payloads_dir,
+        ski_dir,
+        scorecard_path=scorecard_path,
+        upload_kv=False,
+        allow_fetch_dem=False,
+    )
+
+    out_root = ski_dir / "public" / "data" / "snowfall"
+    assert "snowfall:scorecard" not in written
+    assert not (out_root / "scorecard.json").exists()
+    index_data = json.loads((out_root / "index.json").read_text(encoding="utf-8"))
+    assert index_data["regions"][0]["promoted"] is False
+    assert index_data["resorts"]["alta-ski-area"]["promoted"] is False
 
 
 def test_publish_ski_tracker_fails_without_resorts(tmp_path: Path) -> None:

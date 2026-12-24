@@ -201,8 +201,24 @@ def compute_snow_summary(timeline: Sequence[dict[str, Any]]) -> dict[str, float]
     return {k: round(v, 1) for k, v in totals.items()}
 
 
+def _load_promoted_regions(scorecard_data: Any) -> set[str]:
+    """Extract promoted region IDs from a parsed scorecard JSON object."""
+    if not isinstance(scorecard_data, dict):
+        return set()
+    regions = scorecard_data.get("regions")
+    if not isinstance(regions, list):
+        return set()
+    return {
+        str(r["region"])
+        for r in regions
+        if isinstance(r, dict) and r.get("promoted") and r.get("region")
+    }
+
+
 def build_split_payloads(
     payloads_dir: Path,
+    *,
+    promoted_regions: set[str] | frozenset[str] = frozenset(),
 ) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
     """Assemble ``index.json`` and per-region compact bundles from ``payloads_dir``.
 
@@ -293,6 +309,7 @@ def build_split_payloads(
         resort_summaries[slug] = {
             "region": region_id,
             "calibrated": region_spec["calibrated"],
+            "promoted": bool(region_id in promoted_regions),
             "degraded": is_degraded,
             **summary,
         }
@@ -311,6 +328,7 @@ def build_split_payloads(
         regions_list.append(
             {
                 **spec,
+                "promoted": bool(region_id in promoted_regions),
                 "resort_count": len(resorts),
             }
         )
@@ -413,30 +431,44 @@ def publish_ski_tracker(
     ski_tracker_dir: Path,
     *,
     store_dir: Path | None = None,
+    scorecard_path: Path | None = None,
     upload_kv: bool = False,
     wrangler_config: Path | None = None,
     allow_fetch_dem: bool = True,
     binding: str = "HAZARDS",
     max_bulk_bytes: int = _DEFAULT_MAX_BULK_BYTES,
 ) -> dict[str, Path]:
-    """Publish split ``index.json``, ``regions/<r>.json``, and ``dem/<r>.json`` atomically.
+    """Publish split ``index.json``, ``regions/<r>.json``, ``dem/<r>.json``, and optional ``scorecard.json`` atomically.
 
     Returns a mapping of KV key names (``snowfall:index``, ``snowfall:region:<region>``,
-    ``snowfall:dem:<region>``) to their written file paths. When ``upload_kv`` is True,
-    uploads all keys to Cloudflare KV using chunked ``wrangler kv bulk put``.
+    ``snowfall:dem:<region>``, and ``snowfall:scorecard`` when present) to their written file paths.
+    When ``upload_kv`` is True, uploads all keys to Cloudflare KV using chunked ``wrangler kv bulk put``.
     """
     out_root = Path(ski_tracker_dir) / "public" / "data" / "snowfall"
     regions_dir = out_root / "regions"
     dem_dir = out_root / "dem"
     index_path = out_root / "index.json"
 
-    index_payload, region_bundles = build_split_payloads(payloads_dir)
+    scorecard_data: Any | None = None
+    if scorecard_path is not None:
+        scorecard_data = _read_json(Path(scorecard_path))
+    promoted_regions = _load_promoted_regions(scorecard_data)
+
+    index_payload, region_bundles = build_split_payloads(
+        payloads_dir,
+        promoted_regions=promoted_regions,
+    )
     if not region_bundles:
         raise ValueError(f"No resort payloads found under {Path(payloads_dir) / 'resorts'}")
 
     written: dict[str, Path] = {}
     atomic_write_json(index_payload, index_path)
     written["snowfall:index"] = index_path
+
+    if isinstance(scorecard_data, dict):
+        scorecard_out_path = out_root / "scorecard.json"
+        atomic_write_json(sanitize_json(scorecard_data), scorecard_out_path)
+        written["snowfall:scorecard"] = scorecard_out_path
 
     for region_id in sorted(region_bundles):
         region_path = regions_dir / f"{region_id}.json"
@@ -488,6 +520,12 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         help="Optional store directory containing cached ui_dem_<region>.npz files",
     )
     parser.add_argument(
+        "--scorecard-path",
+        type=Path,
+        default=None,
+        help="Optional regional scorecard JSON to publish and use for promotion flags",
+    )
+    parser.add_argument(
         "--no-fetch-dem",
         action="store_true",
         help="Disable AWS Terrarium network fetches and use cache/synthetic DEM fallback",
@@ -512,6 +550,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         args.payloads_dir,
         args.ski_tracker_dir,
         store_dir=args.store_dir,
+        scorecard_path=args.scorecard_path,
         upload_kv=args.upload_kv,
         wrangler_config=args.wrangler_config,
         allow_fetch_dem=not args.no_fetch_dem,
