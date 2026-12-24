@@ -57,13 +57,14 @@ def test_conus_grids_contract() -> None:
         "colorado_rockies",
         "northern_rockies",
         "northeast",
+        "canadian_rockies",
     }
     assert set(CONUS_GRIDS.keys()) == expected_ids
     assert set(CORRIDOR_IDS) == expected_ids - {"conus"}
 
     conus = CONUS_GRIDS["conus"]
     assert (conus.width, conus.height) == (512, 256)
-    assert conus.bounds == ((24.0, -125.5), (50.0, -66.5))
+    assert conus.bounds == ((24.0, -128.0), (55.6, -66.5))
     assert conus.center == (39.5, -98.5)
     assert conus.zoom == 4.2
 
@@ -350,7 +351,7 @@ def test_write_conus_cycle_bundle(tmp_path: Path) -> None:
         "width": 512,
         "height": 256,
         "frames": 2,
-        "bounds": [[24.0, -125.5], [50.0, -66.5]],
+        "bounds": [[24.0, -128.0], [55.6, -66.5]],
         "layers": ["snow_qpf", "phase_env"],
     }
 

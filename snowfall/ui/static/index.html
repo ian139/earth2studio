@@ -28,6 +28,7 @@
   <link rel="modulepreload" href="./map.js" />
   <link rel="modulepreload" href="./charts.js" />
   <link rel="modulepreload" href="./conus_layer.js" />
+  <link rel="modulepreload" href="./places.js" />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@500;600&family=Newsreader:opsz,wght@6..72,400;6..72,500&display=swap" rel="stylesheet" media="print" onload="this.media='all'" />
   <noscript><link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@500;600&family=Newsreader:opsz,wght@6..72,400;6..72,500&display=swap" rel="stylesheet" /></noscript>
   <link rel="stylesheet" href="./vendor/maplibre-gl.css?v=4.7.1" onerror="this.onerror=null;this.href='https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.css'" />
@@ -79,6 +80,11 @@
   </header>
 
   <div class="surface utility">
+    <div class="pills is-small" id="target-switch" role="group" aria-label="Map pins" hidden>
+      <button type="button" data-value="places">Places</button>
+      <button type="button" data-value="resorts">Resorts</button>
+    </div>
+    <a class="text-pill ski-link" id="ski-tracker-link" href="https://ski.immemorized.com/" target="_blank" rel="noopener" hidden>Ski Tracker ↗</a>
     <button type="button" class="text-pill" id="scorecard-open">Scorecard</button>
     <button type="button" class="text-pill" id="stations-toggle" aria-pressed="false">Stations</button>
     <span class="calibration" id="calibration"></span>
@@ -95,6 +101,7 @@
       <button type="button" class="close" id="card-close" aria-label="Close resort details">×</button>
     </div>
     <div class="bands" id="card-bands" role="group" aria-label="Elevation band for the snowfall plume"></div>
+    <div class="point-windows" id="card-windows" aria-label="Point snowfall windows" hidden></div>
     <dl class="facts" id="card-facts"></dl>
     <div class="chart-head">
       <h3>Rain / snow line</h3>

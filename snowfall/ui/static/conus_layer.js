@@ -20,6 +20,7 @@ export const CORRIDOR_IDS = [
   'colorado_rockies',
   'northern_rockies',
   'northeast',
+  'canadian_rockies',
 ];
 
 export const CORRIDOR_MIN_ZOOM = 5.5;
@@ -433,16 +434,103 @@ function compileProgram(gl, webgl2) {
 }
 
 /* -------------------------------------------------------------------------- */
+/* Binary decoding & CPU point sampling                                       */
+/* -------------------------------------------------------------------------- */
+
+const INV_255 = 1 / 255;
+
+function decodePtypeByte(b) {
+  if (b < 43) return 'none';
+  if (b < 128) return 'rain';
+  if (b < 213) return 'mix';
+  return 'snow';
+}
+
+function normCdf(x) {
+  const t = 1 / (1 + 0.2316419 * Math.abs(x));
+  const d = 0.3989423 * Math.exp(-0.5 * x * x);
+  const p = d * t * (0.3193815 + t * (-0.3565638 + t * (1.781478 + t * (-1.821256 + t * 1.330274))));
+  return x > 0 ? 1 - p : p;
+}
+
+function pointInBounds(bounds, lat, lon) {
+  const [[south, west], [north, east]] = bounds;
+  return lat >= south && lat <= north && lon >= west && lon <= east;
+}
+
+/**
+ * Sample one frame of snow_qpf and phase_env with bilinear interpolation.
+ * C-order layout: (t, y, x, 4), y=0 North -> y=H-1 South, x=0 West -> x=W-1 East.
+ */
+function sampleGridFrame(entry, frameIdx, x0, y0, x1, y1, tx, ty, nx, ny) {
+  const { width, height } = entry.meta;
+  const frameStride = width * height * 4;
+  const rowStride = width * 4;
+  const base = frameIdx * frameStride;
+
+  const i00 = base + y0 * rowStride + x0 * 4;
+  const i10 = base + y0 * rowStride + x1 * 4;
+  const i01 = base + y1 * rowStride + x0 * 4;
+  const i11 = base + y1 * rowStride + x1 * 4;
+
+  const w00 = (1 - tx) * (1 - ty);
+  const w10 = tx * (1 - ty);
+  const w01 = (1 - tx) * ty;
+  const w11 = tx * ty;
+
+  const sb = entry.snowBuf;
+  const pb = entry.phaseBuf;
+
+  // Decode snow_qpf before interpolating so squared curves stay accurate.
+  const sq = (byte, max) => {
+    const n = byte * INV_255;
+    return max * n * n;
+  };
+
+  const p50 =
+    w00 * sq(sb[i00], 96) +
+    w10 * sq(sb[i10], 96) +
+    w01 * sq(sb[i01], 96) +
+    w11 * sq(sb[i11], 96);
+  const p90 =
+    w00 * sq(sb[i00 + 1], 96) +
+    w10 * sq(sb[i10 + 1], 96) +
+    w01 * sq(sb[i01 + 1], 96) +
+    w11 * sq(sb[i11 + 1], 96);
+  const p10 =
+    w00 * sq(sb[i00 + 2], 96) +
+    w10 * sq(sb[i10 + 2], 96) +
+    w01 * sq(sb[i01 + 2], 96) +
+    w11 * sq(sb[i11 + 2], 96);
+  const qpf =
+    w00 * sq(sb[i00 + 3], 12) +
+    w10 * sq(sb[i10 + 3], 12) +
+    w01 * sq(sb[i01 + 3], 12) +
+    w11 * sq(sb[i11 + 3], 12);
+
+  const snowLevel =
+    (w00 * pb[i00] + w10 * pb[i10] + w01 * pb[i01] + w11 * pb[i11]) * 60;
+  const slr =
+    (w00 * pb[i00 + 1] + w10 * pb[i10 + 1] + w01 * pb[i01 + 1] + w11 * pb[i11 + 1]) * (30 * INV_255);
+  const gust =
+    (w00 * pb[i00 + 3] + w10 * pb[i10 + 3] + w01 * pb[i01 + 3] + w11 * pb[i11 + 3]) * 0.5;
+  const ptype = decodePtypeByte(pb[base + ny * rowStride + nx * 4 + 2]);
+
+  return { p10, p50, p90, qpf, snowLevel, slr, ptype, gust };
+}
+
+/* -------------------------------------------------------------------------- */
 /* Layer                                                                      */
 /* -------------------------------------------------------------------------- */
 
 export class ConusTextureArrayLayer {
-  constructor({ id = 'conus-weather-layer', manifest, onCorridorStatus = null }) {
+  constructor({ id = 'conus-weather-layer', manifest, onCorridorStatus = null, onGridLoaded = null }) {
     this.id = id;
     this.type = 'custom';
     this.renderingMode = '2d';
     this.manifest = manifest;
     this.onCorridorStatus = onCorridorStatus;
+    this.onGridLoaded = onGridLoaded;
 
     this.map = null;
     this.gl = null;
@@ -471,6 +559,8 @@ export class ConusTextureArrayLayer {
         status: 'idle', // idle | loading | ready | error
         snowData: null,
         phaseData: null,
+        snowBuf: null,
+        phaseBuf: null,
         uploaded: false,
         // WebGL2 TEXTURE_2D_ARRAY handles
         snowTex: null,
@@ -564,9 +654,12 @@ export class ConusTextureArrayLayer {
       .then(([snowData, phaseData]) => {
         entry.snowData = snowData;
         entry.phaseData = phaseData;
+        entry.snowBuf = snowData;
+        entry.phaseBuf = phaseData;
         entry.status = 'ready';
         entry.uploaded = false;
         this.onCorridorStatus?.({ id: gridId, status: 'ready' });
+        this.onGridLoaded?.(gridId, entry);
         this.map?.triggerRepaint();
       })
       .catch((error) => {
@@ -605,6 +698,125 @@ export class ConusTextureArrayLayer {
   setVisible(on) {
     this.visible = Boolean(on);
     this.map?.triggerRepaint();
+  }
+
+  /** Pick the highest-resolution loaded grid covering (lat, lon). */
+  _pickGrid(lat, lon) {
+    let best = null;
+    let bestScore = -1;
+    for (const entry of this.grids.values()) {
+      if (entry.status !== 'ready' || !entry.snowBuf || !entry.phaseBuf) continue;
+      if (!pointInBounds(entry.meta.bounds, lat, lon)) continue;
+      const [[south, west], [north, east]] = entry.meta.bounds;
+      const area = Math.max(1e-6, (north - south) * (east - west));
+      // Prefer corridors over CONUS overview, then highest pixel density.
+      const density = (entry.meta.width * entry.meta.height) / area;
+      const score = (entry.isCorridor ? 1e9 : 0) + density;
+      if (score > bestScore) {
+        bestScore = score;
+        best = entry;
+      }
+    }
+    return best;
+  }
+
+  _gridCoords(entry, lat, lon) {
+    const [[south, west], [north, east]] = entry.meta.bounds;
+    const { width, height } = entry.meta;
+    const u = Math.min(1, Math.max(0, (lon - west) / (east - west)));
+    const v = Math.min(1, Math.max(0, (north - lat) / (north - south)));
+    const fx = u * (width - 1);
+    const fy = v * (height - 1);
+    const x0 = Math.floor(fx);
+    const y0 = Math.floor(fy);
+    const x1 = Math.min(width - 1, x0 + 1);
+    const y1 = Math.min(height - 1, y0 + 1);
+    return {
+      x0, y0, x1, y1,
+      tx: fx - x0,
+      ty: fy - y0,
+      nx: Math.round(fx),
+      ny: Math.round(fy),
+    };
+  }
+
+  /**
+   * Bilinearly sample every forecast frame at (lat, lon) from the highest-resolution
+   * loaded grid covering that coordinate.
+   */
+  samplePoint(lat, lon) {
+    const entry = this._pickGrid(lat, lon);
+    if (!entry) return null;
+    const { frames } = entry.meta;
+    const leads = this.manifest?.lead_hours ?? [];
+    const validTimes = this.manifest?.valid_times_utc ?? [];
+    const initMs = Date.parse(this.manifest?.init_time_utc ?? 0);
+    const { x0, y0, x1, y1, tx, ty, nx, ny } = this._gridCoords(entry, lat, lon);
+
+    const out = new Array(frames);
+    let prevP10 = 0;
+    let prevP50 = 0;
+    let prevP90 = 0;
+    for (let t = 0; t < frames; t++) {
+      const s = sampleGridFrame(entry, t, x0, y0, x1, y1, tx, ty, nx, ny);
+      const leadHours = leads[t] ?? t * 6;
+      const validTime = validTimes[t] ?? (Number.isFinite(initMs) ? new Date(initMs + leadHours * 3600_000).toISOString() : '');
+      out[t] = {
+        lead_hours: leadHours,
+        valid_time_utc: validTime,
+        cum_p10_in: s.p10,
+        cum_p50_in: s.p50,
+        cum_p90_in: s.p90,
+        cum_qpf_in: s.qpf,
+        step_p10_in: Math.max(0, s.p10 - prevP10),
+        step_p50_in: Math.max(0, s.p50 - prevP50),
+        step_p90_in: Math.max(0, s.p90 - prevP90),
+        snow_level_ft: s.snowLevel,
+        slr: s.slr,
+        ptype: s.ptype,
+        gust_mph: s.gust,
+      };
+      prevP10 = s.p10;
+      prevP50 = s.p50;
+      prevP90 = s.p90;
+    }
+    return { gridId: entry.id, frames: out };
+  }
+
+  /** Fast single-frame point sample for visible city/pass markers. */
+  samplePointAtFrame(lat, lon, frameIdx) {
+    const entry = this._pickGrid(lat, lon);
+    if (!entry) return null;
+    const maxFrame = Math.max(0, entry.meta.frames - 1);
+    const f = Math.min(maxFrame, Math.max(0, Math.round(frameIdx)));
+    const { x0, y0, x1, y1, tx, ty, nx, ny } = this._gridCoords(entry, lat, lon);
+    const s = sampleGridFrame(entry, f, x0, y0, x1, y1, tx, ty, nx, ny);
+    let stepP10 = s.p10;
+    let stepP50 = s.p50;
+    let stepP90 = s.p90;
+    if (f > 0) {
+      const prev = sampleGridFrame(entry, f - 1, x0, y0, x1, y1, tx, ty, nx, ny);
+      stepP10 = Math.max(0, s.p10 - prev.p10);
+      stepP50 = Math.max(0, s.p50 - prev.p50);
+      stepP90 = Math.max(0, s.p90 - prev.p90);
+    }
+    const sigma = Math.max(0.25, (s.p90 - s.p10) / 2.5631);
+    const prob6 = 100 * (1 - normCdf((6 - s.p50) / sigma));
+    return {
+      gridId: entry.id,
+      cum_p10_in: s.p10,
+      cum_p50_in: s.p50,
+      cum_p90_in: s.p90,
+      cum_qpf_in: s.qpf,
+      step_p10_in: stepP10,
+      step_p50_in: stepP50,
+      step_p90_in: stepP90,
+      snow_level_ft: s.snowLevel,
+      slr: s.slr,
+      ptype: s.ptype,
+      gust_mph: s.gust,
+      prob6,
+    };
   }
 
   _uploadWebGL2(gl, entry) {

@@ -33,6 +33,7 @@ import {
   toNum,
 } from './charts.js';
 import { ConusTextureArrayLayer } from './conus_layer.js';
+import { US_PLACES } from './places.js';
 
 const maplibregl = window.maplibregl;
 
@@ -1118,15 +1119,39 @@ function resortPriority(r) {
   return (r.tier === 1 || r.featured ? 5000 : 0) + vert * 1.2 + snow * 120;
 }
 
+function formatPlaceValue(sample, view) {
+  if (!sample) return '—';
+  if (view.mode === 'snowfall') {
+    const key = `${view.accum === 'step' ? 'step' : 'cum'}_${view.percentile}_in`;
+    return fmtSnow(sample[key] ?? sample.cum_p50_in);
+  }
+  if (view.mode === 'precip') {
+    const map = { snow: 'Snow', mix: 'Mix', rain: 'Rain', none: '—' };
+    return map[sample.ptype] ?? '—';
+  }
+  if (view.mode === 'snowlevel') {
+    const ft = sample.snow_level_ft;
+    if (!Number.isFinite(ft) || ft <= 0 || Math.round(ft) === 4921) return '—';
+    return `${(ft / 1000).toFixed(1)}k`;
+  }
+  if (view.mode === 'slr') {
+    const slr = sample.slr;
+    return Number.isFinite(slr) && slr > 0 ? `${Math.round(slr)}:1` : '—';
+  }
+  return `${Math.round(sample.prob6 ?? 0)}%`;
+}
+
 /**
  * Full-USA map backed by a WebGL2 TEXTURE_2D_ARRAY layer and decluttered
- * nationwide resort markers from `/api/conus/summary`.
+ * city/pass or nationwide resort markers.
  */
 export function createConusMap({
   container,
   manifest,
   resorts,
+  layerTarget = 'places',
   onResortSelect,
+  onPointClick,
   onBackgroundClick,
   onCorridorStatus,
 }) {
@@ -1163,19 +1188,105 @@ export function createConusMap({
     id: 'conus-weather-layer',
     manifest,
     onCorridorStatus,
+    onGridLoaded: () => {
+      if (view.layerTarget === 'places') updatePlaceValues();
+    },
   });
 
-  // Sort once by priority so decluttering always favors major mountains.
+  // Sort once by priority so decluttering always favors major mountains / places.
   const rankedResorts = (resorts ?? []).slice().sort((a, b) => resortPriority(b) - resortPriority(a));
+  const rankedPlaces = US_PLACES.slice().sort((a, b) => a.priority - b.priority || (a.kind === 'pass' ? -1 : 1));
   const markerMap = new Map();
+  const placeMarkerMap = new Map();
+  let pinMarker = null;
   let view = {
     mode: 'snowfall',
     percentile: 'p50',
     accum: 'total',
     frame: 0,
     lead: 72,
+    layerTarget,
     selectedSlug: null,
+    selectedPlaceId: null,
   };
+
+  function setPin(lat, lon) {
+    if (!pinMarker) {
+      const node = document.createElement('div');
+      node.className = 'map-pin';
+      node.setAttribute('aria-label', 'Selected point');
+      node.innerHTML = '<i></i>';
+      pinMarker = new maplibregl.Marker({ element: node, anchor: 'center' });
+    }
+    pinMarker.setLngLat([lon, lat]).addTo(map);
+  }
+
+  function clearPin() {
+    pinMarker?.remove();
+  }
+
+  function getOrCreatePlaceEntry(place) {
+    let entry = placeMarkerMap.get(place.id);
+    if (entry) return entry;
+    const node = document.createElement('button');
+    node.type = 'button';
+    node.className = `pt pt-conus pt-place ${place.kind === 'pass' ? 'pt-pass' : 'pt-city'}`;
+    node.innerHTML = `<i></i><span class="pt-label"><b></b><em>${escapeHtml(place.name)}</em></span>`;
+    node.addEventListener('click', (event) => {
+      event.stopPropagation();
+      clearPin();
+      onPointClick?.({ lat: place.lat, lon: place.lon, place });
+    });
+    const marker = new maplibregl.Marker({ element: node, anchor: 'center' }).setLngLat([
+      place.lon,
+      place.lat,
+    ]);
+    entry = {
+      place,
+      id: place.id,
+      node,
+      marker,
+      value: node.querySelector('b'),
+      nameW: place.name.length * LABEL_CHAR_W,
+      mounted: false,
+      lastText: null,
+      lastPlace: null,
+    };
+    placeMarkerMap.set(place.id, entry);
+    return entry;
+  }
+
+  function updatePlaceValues() {
+    for (const entry of placeMarkerMap.values()) {
+      if (!entry.mounted) continue;
+      const sample = weatherLayer.samplePointAtFrame(entry.place.lat, entry.place.lon, view.frame);
+      const text = formatPlaceValue(sample, view);
+      if (entry.lastText !== text) {
+        entry.value.textContent = text;
+        entry.node.setAttribute('aria-label', `${entry.place.name}, ${entry.place.state}: ${text}`);
+        entry.lastText = text;
+      }
+      entry.node.classList.toggle('is-selected', entry.id === view.selectedPlaceId);
+    }
+  }
+
+  function unmountAllResorts() {
+    for (const entry of markerMap.values()) {
+      if (entry.mounted) {
+        entry.marker.remove();
+        entry.mounted = false;
+      }
+    }
+  }
+
+  function unmountAllPlaces() {
+    for (const entry of placeMarkerMap.values()) {
+      if (entry.mounted) {
+        entry.marker.remove();
+        entry.mounted = false;
+      }
+    }
+  }
 
   function getOrCreateEntry(resort) {
     const slug = resort.resort_slug ?? resort.slug;
@@ -1220,8 +1331,105 @@ export function createConusMap({
     }
   }
 
+  function layoutPlaces() {
+    if (!map) return;
+    const zoom = map.getZoom();
+    const bounds = map.getBounds();
+    const padLon = (bounds.getEast() - bounds.getWest()) * 0.1;
+    const padLat = (bounds.getNorth() - bounds.getSouth()) * 0.1;
+    const w = bounds.getWest() - padLon;
+    const e = bounds.getEast() + padLon;
+    const s = bounds.getSouth() - padLat;
+    const n = bounds.getNorth() + padLat;
+
+    const minSpacingPx = zoom < 4.6 ? 90 : zoom < 5.8 ? 72 : zoom < 7.0 ? 52 : zoom < 8.4 ? 34 : 0;
+    const maxVisible = zoom < 4.6 ? 26 : zoom < 5.8 ? 48 : zoom < 7.0 ? 80 : 120;
+
+    const accepted = [];
+    const nextMounted = new Set();
+
+    if (view.selectedPlaceId) {
+      const sel = rankedPlaces.find((p) => p.id === view.selectedPlaceId);
+      if (sel) {
+        accepted.push(map.project([sel.lon, sel.lat]));
+        nextMounted.add(sel.id);
+      }
+    }
+
+    for (const p of rankedPlaces) {
+      if (nextMounted.size >= maxVisible) break;
+      if (nextMounted.has(p.id)) continue;
+      if (p.lon < w || p.lon > e || p.lat < s || p.lat > n) continue;
+      const pt = map.project([p.lon, p.lat]);
+      if (minSpacingPx > 0) {
+        let tooClose = false;
+        for (const a of accepted) {
+          const dx = pt.x - a.x;
+          const dy = pt.y - a.y;
+          if (dx * dx + dy * dy < minSpacingPx * minSpacingPx) {
+            tooClose = true;
+            break;
+          }
+        }
+        if (tooClose) continue;
+      }
+      accepted.push(pt);
+      nextMounted.add(p.id);
+    }
+
+    for (const [id, entry] of placeMarkerMap.entries()) {
+      if (!nextMounted.has(id) && entry.mounted) {
+        entry.marker.remove();
+        entry.mounted = false;
+      }
+    }
+
+    const taken = [];
+    const entries = [];
+    for (const id of nextMounted) {
+      const place = rankedPlaces.find((p) => p.id === id);
+      if (!place) continue;
+      const entry = getOrCreatePlaceEntry(place);
+      if (!entry.mounted) {
+        entry.marker.addTo(map);
+        entry.mounted = true;
+      }
+      entries.push(entry);
+    }
+
+    entries.sort((a, b) => (b.id === view.selectedPlaceId) - (a.id === view.selectedPlaceId));
+    const at = new Map(entries.map((p) => [p, map.project([p.place.lon, p.place.lat])]));
+    const dotBox = (p) => [at.get(p).x - 6, at.get(p).y - 6, at.get(p).x + 6, at.get(p).y + 6];
+
+    for (const p of entries) {
+      const { x, y } = at.get(p);
+      const others = entries.filter((q) => q !== p).map(dotBox);
+      const allowedPlacements = zoom < 5.0 ? [['value', PLACEMENTS.value], ['right', PLACEMENTS.right]] : Object.entries(PLACEMENTS);
+      const fit = allowedPlacements.find(([, boxes]) =>
+        boxes(p.nameW).every((b) => {
+          const box = [b[0] + x, b[1] + y, b[2] + x, b[3] + y];
+          return !taken.some((t) => overlaps(box, t)) && !others.some((t) => overlaps(box, t));
+        })
+      );
+      const placePos = fit ? fit[0] : 'dot';
+      if (p.lastPlace !== placePos) {
+        p.node.dataset.place = placePos;
+        p.lastPlace = placePos;
+      }
+      if (fit) taken.push(...fit[1](p.nameW).map((b) => [b[0] + x, b[1] + y, b[2] + x, b[3] + y]));
+    }
+
+    updatePlaceValues();
+  }
+
   function layoutMarkers() {
     if (!map) return;
+    if (view.layerTarget === 'places') {
+      unmountAllResorts();
+      layoutPlaces();
+      return;
+    }
+    unmountAllPlaces();
     const zoom = map.getZoom();
     const bounds = map.getBounds();
     const padLon = (bounds.getEast() - bounds.getWest()) * 0.1;
@@ -1381,7 +1589,14 @@ export function createConusMap({
   map.on('moveend', layoutMarkers);
   map.on('zoomend', layoutMarkers);
   map.on('click', (event) => {
-    if (!event.originalEvent.target.closest('.pt, .station')) onBackgroundClick();
+    if (event.originalEvent.target.closest('.pt, .station, .map-pin')) return;
+    if (onPointClick) {
+      const { lat, lng } = event.lngLat;
+      setPin(lat, lng);
+      onPointClick({ lat, lon: lng });
+    } else {
+      onBackgroundClick?.();
+    }
   });
 
   return {
@@ -1394,9 +1609,21 @@ export function createConusMap({
         accum: view.accum,
         frame: view.frame,
       });
-      if (view.selectedSlug !== prev.selectedSlug) {
+      if (
+        view.layerTarget !== prev.layerTarget ||
+        view.selectedSlug !== prev.selectedSlug ||
+        view.selectedPlaceId !== prev.selectedPlaceId
+      ) {
         layoutMarkers();
-      } else if (view.lead !== prev.lead) {
+      } else if (
+        view.layerTarget === 'places' &&
+        (view.frame !== prev.frame ||
+          view.mode !== prev.mode ||
+          view.percentile !== prev.percentile ||
+          view.accum !== prev.accum)
+      ) {
+        updatePlaceValues();
+      } else if (view.layerTarget === 'resorts' && view.lead !== prev.lead) {
         updateMarkerValues();
       }
     },
@@ -1404,9 +1631,21 @@ export function createConusMap({
     setFrame(frame) {
       view.frame = frame;
       weatherLayer.setFrame(frame);
+      if (view.layerTarget === 'places') updatePlaceValues();
+    },
+
+    setPin,
+    clearPin,
+
+    samplePoint(lat, lon) {
+      return weatherLayer.samplePoint(lat, lon);
     },
 
     flyToPreset,
+
+    pointScreenFraction(lat, lon) {
+      return map.project([lon, lat]).x / container.clientWidth;
+    },
 
     screenFraction(slug) {
       const resort = rankedResorts.find((r) => (r.resort_slug ?? r.slug) === slug);

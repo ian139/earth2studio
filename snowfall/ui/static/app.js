@@ -42,8 +42,9 @@ const el = Object.fromEntries(
   [
     'map', 'layer-title', 'valid-window', 'issued', 'snow-options',
     'percentile-switch', 'accum-switch', 'mode-switch', 'region-switch', 'conus-camera-switch',
+    'target-switch', 'ski-tracker-link',
     'scorecard-open', 'stations-toggle', 'calibration', 'colorbar',
-    'card', 'card-name', 'card-sub', 'card-close', 'card-bands', 'card-facts',
+    'card', 'card-name', 'card-sub', 'card-close', 'card-bands', 'card-windows', 'card-facts',
     'zoom-switch', 'card-cross', 'plume-title', 'card-plume',
     'play', 'time-label', 'jump-switch', 'time-slider',
     'scorecard', 'scorecard-sub', 'scorecard-close', 'scorecard-body',
@@ -56,6 +57,7 @@ const S = {
   conusMode: false,
   conusManifest: null,
   conusSummary: [],
+  layerTarget: 'places',
   camera: 'usa',
   region: 'green_mountains',
   mode: 'snowfall',
@@ -63,6 +65,7 @@ const S = {
   accum: 'total',
   timeIndex: 0,
   selectedSlug: null,
+  selectedPoint: null,
   band: 'summit',
   zoom: '72h',
   showStations: false,
@@ -83,10 +86,17 @@ const conusResortCache = new Map();
 const lead = () => timeline[S.timeIndex]?.lead_hours ?? 0;
 const regionResorts = () => S.bundle?.resorts.filter((r) => r.region === S.region) ?? [];
 const selectedResort = () => {
+  if (S.selectedPoint?.forecast) return S.selectedPoint.forecast;
   if (!S.selectedSlug) return null;
   if (S.conusMode) return conusResortCache.get(S.selectedSlug) ?? null;
   return S.bundle?.resorts.find((r) => r.resort_slug === S.selectedSlug) ?? null;
 };
+
+function fmtCoords(lat, lon) {
+  const ns = lat >= 0 ? 'N' : 'S';
+  const ew = lon >= 0 ? 'E' : 'W';
+  return `${Math.abs(lat).toFixed(2)}°${ns}, ${Math.abs(lon).toFixed(2)}°${ew}`;
+}
 const activeInitTime = () => (S.conusMode ? S.conusManifest.init_time_utc : S.bundle.init_time_utc);
 const activeGeneratedTime = () =>
   S.conusMode ? S.conusManifest.generated_at_utc ?? S.conusManifest.init_time_utc : S.bundle.generated_at_utc;
@@ -165,11 +175,14 @@ function renderControls() {
   el.snowOptions.hidden = S.mode !== 'snowfall';
   el.regionSwitch.hidden = S.conusMode;
   el.conusCameraSwitch.hidden = !S.conusMode;
+  el.targetSwitch.hidden = !S.conusMode;
+  el.skiTrackerLink.hidden = !S.conusMode;
   el.stationsToggle.hidden = S.conusMode;
   el.scorecardOpen.hidden = S.conusMode && !S.bundle;
   press(el.modeSwitch, S.mode);
   press(el.regionSwitch, S.region);
   press(el.conusCameraSwitch, S.camera);
+  press(el.targetSwitch, S.layerTarget);
   press(el.percentileSwitch, S.percentile);
   press(el.accumSwitch, S.accum);
   el.stationsToggle.setAttribute('aria-pressed', String(S.showStations));
@@ -217,7 +230,11 @@ function renderTime() {
   el.validWindow.textContent = `${fmtHour(start)} – ${fmtHour(end)}`;
   const notes = [`Issued ${fmtIssued(new Date(activeGeneratedTime()))}`];
   if (S.conusMode) {
-    notes.push(`${S.conusSummary.length} US resorts`);
+    notes.push(
+      S.layerTarget === 'places'
+        ? 'Cities & mountain passes · Click anywhere'
+        : `${S.conusSummary.length} US resorts · Click anywhere`
+    );
   } else {
     const levelNote = missingSnowLevelNote();
     if (levelNote) notes.push(levelNote);
@@ -241,11 +258,16 @@ function render() {
     frameRequest = null;
     renderTime();
     if (S.conusMode) {
-      map?.update({ ...S, frame: S.timeIndex, lead: lead() });
+      map?.update({
+        ...S,
+        frame: S.timeIndex,
+        lead: lead(),
+        selectedPlaceId: S.selectedPoint?.place?.id ?? null,
+      });
     } else {
       map?.update({ ...S, lead: lead() });
     }
-    if (S.selectedSlug && selectedResort()) renderCardValues();
+    if ((S.selectedSlug || S.selectedPoint) && selectedResort()) renderCardValues();
   });
 }
 
@@ -290,11 +312,67 @@ function setPlaying(on) {
 /* Resort card                                                                */
 /* -------------------------------------------------------------------------- */
 
+function renderPointWindows(sample) {
+  const frames = sample?.frames ?? [];
+  if (!frames.length) {
+    el.cardWindows.innerHTML = '';
+    return;
+  }
+  const maxLead = frames[frames.length - 1].lead_hours;
+  const specs = [
+    { label: '24h', target: 24 },
+    { label: '72h', target: 72 },
+    { label: '7d', target: 168 },
+    { label: `${Math.max(1, Math.round(maxLead / 24))}d`, target: maxLead },
+  ];
+  const pickFrame = (target) => {
+    let best = frames[0];
+    for (const f of frames) {
+      if (f.lead_hours <= target) best = f;
+    }
+    return best;
+  };
+  el.cardWindows.innerHTML = specs
+    .map(({ label, target }) => {
+      const f = pickFrame(target);
+      return `<div>
+        <span>${escapeHtml(label)}</span>
+        <b>${escapeHtml(fmtSnow(f.cum_p50_in))}</b>
+        <small>${escapeHtml(fmtSnow(f.cum_p10_in))}–${escapeHtml(fmtSnow(f.cum_p90_in))}</small>
+      </div>`;
+    })
+    .join('');
+}
+
 function renderCardValues() {
   const resort = selectedResort();
   if (!resort?.timeline?.length) return;
   const i = stepIndexAt(resort, lead());
   const step = resort.timeline[i];
+
+  if (S.selectedPoint) {
+    el.cardBands.hidden = true;
+    el.cardWindows.hidden = false;
+    renderPointWindows(S.selectedPoint.sample);
+    const ptype = normalizePtype(step?.mid?.precip_type);
+    const facts = step
+      ? [
+          ['Snow level', fmtFt(snowLevelAt(step))],
+          ['SLR', `${Math.round(step.slr)}:1`],
+          ['Gusts', `${Math.round(step.wind_gust_mph)} mph`],
+          ['Type', ptype === 'unknown' ? 'dry' : ptype],
+          ['Liquid', `${(toNum(step.cum_qpf_in) ?? 0).toFixed(2)}"`],
+        ]
+      : [['Forecast ends', `+${resort.timeline[resort.timeline.length - 1].lead_hours}h`]];
+    el.cardFacts.innerHTML = facts
+      .map(([k, v]) => `<div><dt>${escapeHtml(k)}</dt><dd>${escapeHtml(v)}</dd></div>`)
+      .join('');
+    for (const chart of charts) chart.updateStep(i);
+    return;
+  }
+
+  el.cardBands.hidden = false;
+  el.cardWindows.hidden = true;
   const snow = snowProfile(resort, { ...S, lead: lead() });
   const span = S.accum === 'step' ? 'in 6 h' : `to +${lead()}h`;
 
@@ -328,7 +406,7 @@ function renderCardValues() {
 function renderCardCharts() {
   const resort = selectedResort();
   press(el.zoomSwitch, S.zoom);
-  el.plumeTitle.textContent = `${BAND_NAMES[S.band]} snowfall`;
+  el.plumeTitle.textContent = S.selectedPoint ? 'Snowfall plume' : `${BAND_NAMES[S.band]} snowfall`;
   for (const chart of charts) chart.destroy();
   const options = {
     resort,
@@ -362,10 +440,106 @@ function showResortCard(resort, onRight, alreadyOpen) {
   el.card.focus({ preventScroll: true });
 }
 
+function buildPointForecast(lat, lon, place, sample) {
+  const elevFt = toNum(place?.elev_ft) ?? 0;
+  const frames = sample.frames;
+  const tl = frames.map((f) => {
+    const bandData = {
+      p10_in: f.step_p10_in,
+      p50_in: f.step_p50_in,
+      p90_in: f.step_p90_in,
+      precip_type: f.ptype,
+    };
+    return {
+      lead_hours: f.lead_hours,
+      valid_time_utc: f.valid_time_utc,
+      valid_end_utc: f.valid_time_utc,
+      snow_level_ft: f.snow_level_ft,
+      slr: f.slr,
+      wind_gust_mph: f.gust_mph,
+      cum_qpf_in: f.cum_qpf_in,
+      base: bandData,
+      mid: bandData,
+      summit: bandData,
+    };
+  });
+  const totals = {};
+  for (const [winKey, target] of [['24h', 24], ['72h', 72], ['7d', 168], ['15d', 360]]) {
+    let pick = frames[0];
+    for (const f of frames) {
+      if (f.lead_hours <= target) pick = f;
+    }
+    if (pick) {
+      totals[winKey] = {
+        p10_in: pick.cum_p10_in,
+        p50_in: pick.cum_p50_in,
+        p90_in: pick.cum_p90_in,
+      };
+    }
+  }
+  const elev = { elevation_ft: elevFt, totals };
+  return {
+    resort_slug: place?.id ?? `pin-${lat.toFixed(3)}-${lon.toFixed(3)}`,
+    name: place ? place.name : fmtCoords(lat, lon),
+    region: 'usa',
+    state: place?.state ?? '',
+    lat,
+    lon,
+    base_ft: elevFt,
+    mid_ft: elevFt,
+    summit_ft: elevFt,
+    init_time_utc: S.conusManifest?.init_time_utc,
+    timeline: tl,
+    elevations: { base: elev, mid: elev, summit: elev },
+  };
+}
+
+function openPoint({ lat, lon, place = null }) {
+  const sample = map?.samplePoint?.(lat, lon);
+  const onRight = Boolean(map?.pointScreenFraction) && map.pointScreenFraction(lat, lon) > 0.55;
+  S.selectedSlug = null;
+  if (place) map?.clearPin?.();
+  if (!sample) {
+    S.selectedPoint = { lat, lon, place, sample: null, forecast: null };
+    el.cardName.textContent = place ? place.name : fmtCoords(lat, lon);
+    el.cardSub.textContent = 'Forecast grid is still loading…';
+    el.cardBands.hidden = true;
+    el.cardWindows.hidden = true;
+    el.cardFacts.innerHTML = '';
+    el.cardCross.innerHTML = '';
+    el.cardPlume.innerHTML = '';
+    el.card.classList.toggle('is-left', onRight);
+    el.card.hidden = false;
+    return;
+  }
+
+  const forecast = buildPointForecast(lat, lon, place, sample);
+  S.selectedPoint = { lat, lon, place, sample, forecast };
+  el.cardName.textContent = forecast.name;
+  el.cardSub.textContent = place
+    ? [
+        place.state,
+        place.elev_ft ? `${Math.round(place.elev_ft).toLocaleString('en-US')} ft` : '',
+        place.kind === 'pass' ? 'Mountain pass' : '',
+        fmtCoords(lat, lon),
+      ]
+        .filter(Boolean)
+        .join(' · ')
+    : `${sample.gridId === 'conus' ? 'CONUS 2.5km' : sample.gridId} grid · Point forecast`;
+  el.card.classList.toggle('is-left', onRight);
+  el.card.hidden = false;
+  renderCardCharts();
+  render();
+  el.card.scrollTop = 0;
+  el.card.focus({ preventScroll: true });
+}
+
 async function openResort(slug) {
   // Measure the map before touching the DOM so opening costs one layout.
   const onRight = Boolean(map) && map.screenFraction(slug) > 0.55;
   const alreadyOpen = S.selectedSlug === slug;
+  S.selectedPoint = null;
+  map?.clearPin?.();
   S.selectedSlug = slug;
 
   if (S.conusMode && !conusResortCache.has(slug)) {
@@ -468,12 +642,14 @@ function normalizeConusDetail(detail, slug) {
 }
 
 function closeCard() {
-  if (!S.selectedSlug) return;
+  if (!S.selectedSlug && !S.selectedPoint) return;
   const hadFocus = el.card.contains(document.activeElement);
   const slug = S.selectedSlug;
   S.selectedSlug = null;
+  S.selectedPoint = null;
+  map?.clearPin?.();
   el.card.hidden = true;
-  if (hadFocus) map?.focusResort(slug);
+  if (hadFocus && slug) map?.focusResort(slug);
   render();
 }
 
@@ -616,6 +792,13 @@ function bindEvents() {
     S.camera = value;
     press(el.conusCameraSwitch, value);
     map?.flyToPreset?.(value, true);
+  });
+  onSwitch(el.targetSwitch, (value) => {
+    if (value === S.layerTarget) return;
+    closeCard();
+    S.layerTarget = value;
+    renderControls();
+    render();
   });
   onSwitch(el.jumpSwitch, (value) => {
     setPlaying(false);
@@ -803,7 +986,9 @@ async function loadConusMode(manifest) {
     container: el.map,
     manifest,
     resorts: S.conusSummary,
+    layerTarget: S.layerTarget,
     onResortSelect: openResort,
+    onPointClick: openPoint,
     onBackgroundClick: closeCard,
   });
   if (map) {

@@ -81,10 +81,10 @@ class GridSpec:
 CONUS_GRIDS: dict[str, GridSpec] = {
     "conus": GridSpec(
         grid_id="conus",
-        name="CONUS Overview",
+        name="CONUS & Southern Canada Overview",
         width=512,
         height=256,
-        bounds=((24.0, -125.5), (50.0, -66.5)),
+        bounds=((24.0, -128.0), (55.6, -66.5)),
         center=(39.5, -98.5),
         zoom=4.2,
     ),
@@ -141,6 +141,15 @@ CONUS_GRIDS: dict[str, GridSpec] = {
         bounds=((41.2, -76.0), (46.8, -68.0)),
         center=(44.0, -72.0),
         zoom=6.8,
+    ),
+    "canadian_rockies": GridSpec(
+        grid_id="canadian_rockies",
+        name="Canadian Rockies & BC",
+        width=384,
+        height=384,
+        bounds=((48.8, -124.5), (54.0, -113.5)),
+        center=(51.4, -119.0),
+        zoom=6.4,
     ),
 }
 

@@ -436,17 +436,34 @@ export function renderCrossSection(container, { resort, zoom, activeStep, onSele
   for (let ft = Math.ceil(lo / step) * step; ft <= hi; ft += step) {
     frame.gridY(ft, y, ft === 0 ? '0' : `${ft / 1000}k`);
   }
-  for (const band of BANDS) {
-    const yy = y(resort[`${band}_ft`]);
-    body.appendChild(svgEl('line', { x1: plot.x, x2: plot.right, y1: yy, y2: yy, class: 'c-ref' }));
-    overlay.appendChild(
-      svgText(band[0].toUpperCase() + band.slice(1), {
-        x: plot.right - 5,
-        y: yy - 4,
-        'text-anchor': 'end',
-        class: 'c-ref-label',
-      })
-    );
+  const singleElev = Math.abs((resort.summit_ft ?? 0) - (resort.base_ft ?? 0)) < 1;
+  if (singleElev) {
+    const elevFt = resort.summit_ft ?? 0;
+    if (elevFt > 0) {
+      const yy = y(elevFt);
+      body.appendChild(svgEl('line', { x1: plot.x, x2: plot.right, y1: yy, y2: yy, class: 'c-ref' }));
+      overlay.appendChild(
+        svgText(fmtFt(elevFt), {
+          x: plot.right - 5,
+          y: yy - 4,
+          'text-anchor': 'end',
+          class: 'c-ref-label',
+        })
+      );
+    }
+  } else {
+    for (const band of BANDS) {
+      const yy = y(resort[`${band}_ft`]);
+      body.appendChild(svgEl('line', { x1: plot.x, x2: plot.right, y1: yy, y2: yy, class: 'c-ref' }));
+      overlay.appendChild(
+        svgText(band[0].toUpperCase() + band.slice(1), {
+          x: plot.right - 5,
+          y: yy - 4,
+          'text-anchor': 'end',
+          class: 'c-ref-label',
+        })
+      );
+    }
   }
   // Without a snow level, show the forecast type at each elevation instead.
   const missing = entries.filter((e) => line(e) === null);
