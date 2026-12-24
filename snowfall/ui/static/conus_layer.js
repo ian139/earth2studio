@@ -177,20 +177,167 @@ function boundsIntersect(gridBounds, viewBounds) {
   return gWest <= vEast && gEast >= vWest && gSouth <= vNorth && gNorth >= vSouth;
 }
 
-async function fetchLayerBlob(gridId, layerName, version = '') {
-  const qs = version ? `?v=${encodeURIComponent(version)}` : '';
-  const url = `/api/conus/grid/${encodeURIComponent(gridId)}/${encodeURIComponent(layerName)}.bin${qs}`;
-  const response = await fetch(url);
-  if (!response.ok) throw new Error(`HTTP ${response.status} for ${url}`);
-  const buffer = await response.arrayBuffer();
+const UNPACK_WORKER_SRC = `
+self.onmessage = async (ev) => {
+  const { id, buffer, packing, frames, height, width } = ev.data;
+  try {
+    let bytes = new Uint8Array(buffer);
+    if (bytes.length >= 2 && bytes[0] === 0x1f && bytes[1] === 0x8b && typeof DecompressionStream !== 'undefined') {
+      const ds = new DecompressionStream('gzip');
+      const stream = new Blob([bytes]).stream().pipeThrough(ds);
+      bytes = new Uint8Array(await new Response(stream).arrayBuffer());
+    }
+    if (packing === 'planar_td_sd_v3') {
+      const hw = height * width;
+      const plane = frames * hw;
+      for (let c = 0; c < 4; c++) {
+        const cBase = c * plane;
+        for (let t = 0; t < frames; t++) {
+          const tBase = cBase + t * hw;
+          for (let y = 0; y < height; y++) {
+            const row = tBase + y * width;
+            let acc = 0;
+            for (let x = 0; x < width; x++) {
+              acc = (acc + bytes[row + x]) & 255;
+              bytes[row + x] = acc;
+            }
+          }
+          if (t > 0) {
+            const prevBase = tBase - hw;
+            for (let i = 0; i < hw; i++) {
+              bytes[tBase + i] = (bytes[tBase + i] + bytes[prevBase + i]) & 255;
+            }
+          }
+        }
+      }
+      const out = new Uint8Array(plane * 4);
+      for (let t = 0; t < frames; t++) {
+        const tOff = t * hw;
+        for (let i = 0; i < hw; i++) {
+          const src = tOff + i;
+          const dst = src * 4;
+          out[dst] = bytes[src];
+          out[dst + 1] = bytes[plane + src];
+          out[dst + 2] = bytes[plane * 2 + src];
+          out[dst + 3] = bytes[plane * 3 + src];
+        }
+      }
+      self.postMessage({ id, buffer: out.buffer }, [out.buffer]);
+      return;
+    }
+    self.postMessage({ id, buffer: bytes.buffer }, [bytes.buffer]);
+  } catch (err) {
+    self.postMessage({ id, error: String(err) });
+  }
+};
+`;
+
+let _unpackWorker = null;
+let _unpackSeq = 0;
+const _unpackPending = new Map();
+
+function getUnpackWorker() {
+  if (_unpackWorker !== null) return _unpackWorker;
+  if (typeof Worker === 'undefined' || typeof Blob === 'undefined' || typeof URL === 'undefined') {
+    _unpackWorker = false;
+    return false;
+  }
+  try {
+    const blobUrl = URL.createObjectURL(new Blob([UNPACK_WORKER_SRC], { type: 'text/javascript' }));
+    const w = new Worker(blobUrl);
+    URL.revokeObjectURL(blobUrl);
+    w.onmessage = (ev) => {
+      const { id, buffer, error } = ev.data;
+      const entry = _unpackPending.get(id);
+      if (!entry) return;
+      _unpackPending.delete(id);
+      if (error) entry.reject(new Error(error));
+      else entry.resolve(new Uint8Array(buffer));
+    };
+    w.onerror = () => {
+      for (const [, entry] of _unpackPending) entry.reject(new Error('Unpack worker failed'));
+      _unpackPending.clear();
+      _unpackWorker = false;
+    };
+    _unpackWorker = w;
+  } catch {
+    _unpackWorker = false;
+  }
+  return _unpackWorker;
+}
+
+function decodePlanarTdSdMain(bytes, frames, height, width) {
+  const hw = height * width;
+  const plane = frames * hw;
+  for (let c = 0; c < 4; c++) {
+    const cBase = c * plane;
+    for (let t = 0; t < frames; t++) {
+      const tBase = cBase + t * hw;
+      for (let y = 0; y < height; y++) {
+        const row = tBase + y * width;
+        let acc = 0;
+        for (let x = 0; x < width; x++) {
+          acc = (acc + bytes[row + x]) & 255;
+          bytes[row + x] = acc;
+        }
+      }
+      if (t > 0) {
+        const prevBase = tBase - hw;
+        for (let i = 0; i < hw; i++) {
+          bytes[tBase + i] = (bytes[tBase + i] + bytes[prevBase + i]) & 255;
+        }
+      }
+    }
+  }
+  const out = new Uint8Array(plane * 4);
+  for (let t = 0; t < frames; t++) {
+    const tOff = t * hw;
+    for (let i = 0; i < hw; i++) {
+      const src = tOff + i;
+      const dst = src * 4;
+      out[dst] = bytes[src];
+      out[dst + 1] = bytes[plane + src];
+      out[dst + 2] = bytes[plane * 2 + src];
+      out[dst + 3] = bytes[plane * 3 + src];
+    }
+  }
+  return out;
+}
+
+async function unpackBuffer(buffer, packing, frames, height, width) {
+  const worker = getUnpackWorker();
+  if (worker) {
+    return new Promise((resolve, reject) => {
+      const id = ++_unpackSeq;
+      _unpackPending.set(id, { resolve, reject });
+      worker.postMessage({ id, buffer, packing, frames, height, width }, [buffer]);
+    });
+  }
   let bytes = new Uint8Array(buffer);
-  // If a static proxy served raw gzip bytes without Content-Encoding: gzip, inflate in browser.
   if (bytes.length >= 2 && bytes[0] === 0x1f && bytes[1] === 0x8b && typeof DecompressionStream !== 'undefined') {
     const ds = new DecompressionStream('gzip');
     const stream = new Blob([bytes]).stream().pipeThrough(ds);
     bytes = new Uint8Array(await new Response(stream).arrayBuffer());
   }
+  if (packing === 'planar_td_sd_v3') return decodePlanarTdSdMain(bytes, frames, height, width);
   return bytes;
+}
+
+async function fetchLayerBlob(gridId, layerName, version = '', meta = null, packing = '') {
+  const qs = version ? `?v=${encodeURIComponent(version)}` : '';
+  const url = `/api/conus/grid/${encodeURIComponent(gridId)}/${encodeURIComponent(layerName)}.bin${qs}`;
+  const prefetched =
+    gridId === 'conus' && layerName === 'snow_qpf' && typeof window !== 'undefined' && window.__conusSnowQpf
+      ? window.__conusSnowQpf
+      : null;
+  if (prefetched) window.__conusSnowQpf = null;
+  let buffer = prefetched ? await prefetched : null;
+  if (!buffer) {
+    const response = await fetch(url);
+    if (!response.ok) throw new Error(`HTTP ${response.status} for ${url}`);
+    buffer = await response.arrayBuffer();
+  }
+  return unpackBuffer(buffer, packing, meta?.frames ?? 0, meta?.height ?? 0, meta?.width ?? 0);
 }
 
 /* -------------------------------------------------------------------------- */
@@ -614,6 +761,10 @@ function sampleGridFrame(entry, frameIdx, x0, y0, x1, y1, tx, ty, nx, ny, snowMa
     w01 * sq(sb[i01 + 3], 16) +
     w11 * sq(sb[i11 + 3], 16);
 
+  if (!pb) {
+    return { p10, p50, p90, qpf, snowLevel: NaN, slr: 0, ptype: 'none', gust: 0 };
+  }
+
   let slSum = 0;
   let slW = 0;
   for (const [w, byte] of [[w00, pb[i00]], [w10, pb[i10]], [w01, pb[i01]], [w11, pb[i11]]]) {
@@ -667,11 +818,13 @@ export class ConusTextureArrayLayer {
         quad: buildQuad(meta.bounds),
         isCorridor: gridId !== 'conus',
         status: 'idle', // idle | loading | ready | error
+        phaseStatus: 'idle', // idle | loading | ready | error
         snowData: null,
         phaseData: null,
         snowBuf: null,
         phaseBuf: null,
         uploaded: false,
+        phaseUploaded: false,
         // WebGL2 TEXTURE_2D_ARRAY handles
         snowTex: null,
         phaseTex: null,
@@ -695,6 +848,7 @@ export class ConusTextureArrayLayer {
       this._initGL(this.gl);
       for (const entry of this.grids.values()) {
         entry.uploaded = false;
+        entry.phaseUploaded = false;
         entry.snowTex = null;
         entry.phaseTex = null;
         entry.snowTex0 = null;
@@ -760,6 +914,11 @@ export class ConusTextureArrayLayer {
       }
     }
     entry.uploaded = false;
+    entry.phaseUploaded = false;
+  }
+
+  _needsPhase(mode = this.state.mode) {
+    return mode === 'precip' || mode === 'snowlevel' || mode === 'slr';
   }
 
   preloadGrid(gridId) {
@@ -768,21 +927,49 @@ export class ConusTextureArrayLayer {
     entry.status = 'loading';
 
     const version = this.manifest?.generated_at_utc || this.manifest?.cycle_id || '';
-    Promise.all([fetchLayerBlob(gridId, 'snow_qpf', version), fetchLayerBlob(gridId, 'phase_env', version)])
-      .then(([snowData, phaseData]) => {
+    const packing = this.manifest?.packing || '';
+    fetchLayerBlob(gridId, 'snow_qpf', version, entry.meta, packing)
+      .then((snowData) => {
         entry.snowData = snowData;
-        entry.phaseData = phaseData;
         entry.snowBuf = snowData;
-        entry.phaseBuf = phaseData;
         entry.status = 'ready';
         entry.uploaded = false;
         this.onGridLoaded();
         this.map?.triggerRepaint();
+        if (this._needsPhase()) {
+          this.ensurePhaseLoaded(gridId);
+        } else if (gridId === 'conus') {
+          const schedule = typeof requestIdleCallback === 'function' ? requestIdleCallback : (fn) => setTimeout(fn, 1500);
+          schedule(() => this.ensurePhaseLoaded(gridId));
+        }
       })
       .catch((error) => {
         console.warn(`CONUS grid "${gridId}" failed to load:`, error);
         entry.status = 'error';
         this.onGridError(gridId);
+      });
+  }
+
+  ensurePhaseLoaded(gridId) {
+    const entry = this.grids.get(gridId);
+    if (!entry || entry.phaseStatus !== 'idle') return;
+    entry.phaseStatus = 'loading';
+    const version = this.manifest?.generated_at_utc || this.manifest?.cycle_id || '';
+    const packing = this.manifest?.packing || '';
+    fetchLayerBlob(gridId, 'phase_env', version, entry.meta, packing)
+      .then((phaseData) => {
+        entry.phaseData = phaseData;
+        entry.phaseBuf = phaseData;
+        entry.phaseStatus = 'ready';
+        entry.phaseUploaded = false;
+        entry.uploadedSlice0 = -1;
+        entry.uploadedSlice1 = -1;
+        this.onGridLoaded();
+        this.map?.triggerRepaint();
+      })
+      .catch((error) => {
+        console.warn(`CONUS phase_env "${gridId}" failed to load:`, error);
+        entry.phaseStatus = 'error';
       });
   }
 
@@ -799,18 +986,26 @@ export class ConusTextureArrayLayer {
   }
 
   setState(next) {
-    if (next.mode !== undefined) this.state.mode = next.mode;
+    if (next.mode !== undefined) {
+      this.state.mode = next.mode;
+      if (this._needsPhase(next.mode)) {
+        for (const entry of this.grids.values()) {
+          if (entry.status === 'ready') this.ensurePhaseLoaded(entry.id);
+        }
+      }
+    }
     if (next.percentile !== undefined) this.state.percentile = next.percentile;
     if (next.frame !== undefined) this.state.frame = Math.max(0, next.frame);
     this.map?.triggerRepaint();
   }
 
   /** Pick the highest-resolution loaded grid covering (lat, lon). */
-  _pickGrid(lat, lon) {
+  _pickGrid(lat, lon, requirePhase = false) {
     let best = null;
     let bestScore = -1;
     for (const entry of this.grids.values()) {
-      if (entry.status !== 'ready' || !entry.snowBuf || !entry.phaseBuf) continue;
+      if (entry.status !== 'ready' || !entry.snowBuf) continue;
+      if (requirePhase && !entry.phaseBuf) continue;
       if (!pointInBounds(entry.meta.bounds, lat, lon)) continue;
       const [[south, west], [north, east]] = entry.meta.bounds;
       const area = Math.max(1e-6, (north - south) * (east - west));
@@ -850,8 +1045,12 @@ export class ConusTextureArrayLayer {
    * loaded grid covering that coordinate.
    */
   samplePoint(lat, lon) {
-    const entry = this._pickGrid(lat, lon);
+    const entry = this._pickGrid(lat, lon, false);
     if (!entry) return null;
+    if (!entry.phaseBuf) {
+      this.ensurePhaseLoaded(entry.id);
+      return null;
+    }
     const { frames } = entry.meta;
     const leads = this.manifest?.lead_hours ?? [];
     const validTimes = this.manifest?.valid_times_utc ?? [];
@@ -919,11 +1118,8 @@ export class ConusTextureArrayLayer {
   _uploadWebGL2(gl, entry) {
     const { width, height, frames } = entry.meta;
     const expected = width * height * frames * 4;
-    if (entry.snowData.byteLength < expected || entry.phaseData.byteLength < expected) {
-      throw new Error(`Grid "${entry.id}" truncated: expected ${expected} bytes`);
-    }
 
-    const makeArrayTex = (data, filter) => {
+    const makeArrayTex = (data, filter, texW = width, texH = height, texF = frames) => {
       const tex = gl.createTexture();
       gl.bindTexture(gl.TEXTURE_2D_ARRAY, tex);
       gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
@@ -931,9 +1127,9 @@ export class ConusTextureArrayLayer {
         gl.TEXTURE_2D_ARRAY,
         0,
         gl.RGBA8,
-        width,
-        height,
-        frames,
+        texW,
+        texH,
+        texF,
         0,
         gl.RGBA,
         gl.UNSIGNED_BYTE,
@@ -949,14 +1145,27 @@ export class ConusTextureArrayLayer {
       return tex;
     };
 
-    if (entry.snowTex) gl.deleteTexture(entry.snowTex);
-    if (entry.phaseTex) gl.deleteTexture(entry.phaseTex);
-    entry.snowTex = makeArrayTex(entry.snowData, gl.NEAREST);
-    entry.phaseTex = makeArrayTex(entry.phaseData, gl.LINEAR);
-    entry.uploaded = true;
-    // Free JS heap copy once uploaded to GPU VRAM.
-    entry.snowData = null;
-    entry.phaseData = null;
+    if (!entry.uploaded && entry.snowData) {
+      if (entry.snowData.byteLength < expected) {
+        throw new Error(`Grid "${entry.id}" snow_qpf truncated: expected ${expected} bytes`);
+      }
+      if (entry.snowTex) gl.deleteTexture(entry.snowTex);
+      entry.snowTex = makeArrayTex(entry.snowData, gl.NEAREST);
+      entry.snowData = null;
+      entry.uploaded = true;
+    }
+    if (!entry.phaseTex) {
+      entry.phaseTex = makeArrayTex(new Uint8Array([255, 0, 0, 0]), gl.LINEAR, 1, 1, 1);
+    }
+    if (!entry.phaseUploaded && entry.phaseData) {
+      if (entry.phaseData.byteLength < expected) {
+        throw new Error(`Grid "${entry.id}" phase_env truncated: expected ${expected} bytes`);
+      }
+      if (entry.phaseTex) gl.deleteTexture(entry.phaseTex);
+      entry.phaseTex = makeArrayTex(entry.phaseData, gl.LINEAR);
+      entry.phaseData = null;
+      entry.phaseUploaded = true;
+    }
   }
 
   _ensureWebGL1Slices(gl, entry, f0, f1, pf0, pf1) {
@@ -1025,7 +1234,7 @@ export class ConusTextureArrayLayer {
     const frame = Math.min(maxFrame, Math.max(0, this.state.frame));
 
     if (this.webgl2) {
-      if (!entry.uploaded) this._uploadWebGL2(gl, entry);
+      if (!entry.uploaded || (!entry.phaseUploaded && entry.phaseData)) this._uploadWebGL2(gl, entry);
       gl.activeTexture(gl.TEXTURE0);
       gl.bindTexture(gl.TEXTURE_2D_ARRAY, entry.snowTex);
       gl.uniform1i(u.u_snowTex, 0);
