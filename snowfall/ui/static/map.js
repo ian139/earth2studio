@@ -1190,6 +1190,7 @@ export function createConusMap({
     onCorridorStatus,
     onGridLoaded: () => {
       if (view.layerTarget === 'places') updatePlaceValues();
+      else updateMarkerValues();
     },
   });
 
@@ -1320,8 +1321,11 @@ export function createConusMap({
   function updateMarkerValues() {
     for (const entry of markerMap.values()) {
       if (!entry.mounted) continue;
+      const sample = weatherLayer.samplePointAtFrame(entry.resort.lat, entry.resort.lon, view.frame);
       let text = '—';
-      if (view.mode === 'prob6') {
+      if (sample) {
+        text = formatPlaceValue(sample, view);
+      } else if (view.mode === 'prob6') {
         const p = toNum(entry.resort.totals?.[nearestWindow(view.lead).key]?.prob_6in);
         text = p === null ? '—' : `${Math.round(p * 100)}%`;
       } else if (view.mode === 'precip') {

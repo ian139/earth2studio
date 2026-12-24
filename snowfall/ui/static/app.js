@@ -4,6 +4,7 @@
 
 import {
   BANDS,
+  cumulativeSeries,
   escapeHtml,
   fmtFt,
   fmtSnow,
@@ -16,7 +17,7 @@ import {
   toNum,
 } from './charts.js';
 import { normCdf } from './conus_layer.js';
-import { COLORBARS, createConusMap, createMap, nearestWindow, probProfile, snowProfile } from './map.js';
+import { COLORBARS, createConusMap, createMap, snowProfile } from './map.js';
 
 const TITLES = {
   snowfall: 'Expected Snowfall',
@@ -46,7 +47,7 @@ const el = Object.fromEntries(
     'target-switch', 'ski-tracker-link',
     'scorecard-open', 'stations-toggle', 'calibration', 'colorbar',
     'card', 'card-name', 'card-sub', 'card-close', 'card-bands', 'card-windows', 'card-facts',
-    'zoom-switch', 'card-cross', 'plume-title', 'card-plume',
+    'cross-range', 'card-cross', 'plume-title', 'card-plume',
     'play', 'time-label', 'jump-switch', 'time-slider',
     'scorecard', 'scorecard-sub', 'scorecard-close', 'scorecard-body',
     'notice', 'notice-text', 'notice-retry',
@@ -68,7 +69,6 @@ const S = {
   selectedSlug: null,
   selectedPoint: null,
   band: 'summit',
-  zoom: '72h',
   showStations: false,
 };
 
@@ -79,6 +79,7 @@ let playTimer = null;
 let noticeTimer = null;
 let frameRequest = null;
 let colorbarMode = null;
+let lastChartMaxLead = null;
 /** Jump buttons with the timeline index each one selects. */
 let jumps = [];
 const syntheticTerrain = new Set();
@@ -284,15 +285,26 @@ function indexNearLead(target) {
   return best;
 }
 
+function syncJumpButtons() {
+  const maxLead = timeline[timeline.length - 1]?.lead_hours;
+  const btns = Array.from(el.jumpSwitch.querySelectorAll('button'));
+  if (btns.length && Number.isFinite(maxLead)) {
+    const lastBtn = btns[btns.length - 1];
+    lastBtn.dataset.value = String(maxLead);
+    lastBtn.textContent = `${Math.max(1, Math.round(maxLead / 24))}d`;
+  }
+  jumps = btns.map((btn) => ({
+    btn,
+    index: indexNearLead(Number(btn.dataset.value)),
+  }));
+}
+
 /** Use the region's longest timeline; some resorts end early. */
 function selectTimeline(targetLead) {
   timeline = regionResorts().reduce((a, r) => (r.timeline.length > a.length ? r.timeline : a), []);
   S.timeIndex = indexNearLead(targetLead);
   el.timeSlider.max = String(timeline.length - 1);
-  jumps = Array.from(el.jumpSwitch.querySelectorAll('button'), (btn) => ({
-    btn,
-    index: indexNearLead(Number(btn.dataset.value)),
-  }));
+  syncJumpButtons();
 }
 
 function setTime(index) {
@@ -345,24 +357,47 @@ function renderPointWindows(sample) {
     .join('');
 }
 
+function fmtSlr(slr) {
+  const n = toNum(slr);
+  return n !== null && n >= 2 ? `${Math.round(n)}:1` : '—';
+}
+
+function prob6Pct(p10, p50, p90) {
+  const sigma = Math.max(0.25, ((toNum(p90) ?? 0) - (toNum(p10) ?? 0)) / 2.5631);
+  return Math.round(100 * (1 - normCdf((6 - (toNum(p50) ?? 0)) / sigma)));
+}
+
 function renderCardValues() {
   const resort = selectedResort();
   if (!resort?.timeline?.length) return;
+  const chartMaxLead = Math.max(24, lead());
+  if (!el.card.hidden && chartMaxLead !== lastChartMaxLead) {
+    renderCardCharts();
+  }
   const i = stepIndexAt(resort, lead());
   const step = resort.timeline[i];
+  const stepH =
+    i > 0
+      ? resort.timeline[i].lead_hours - resort.timeline[i - 1].lead_hours
+      : (resort.timeline[0]?.lead_hours ?? 6);
+  const span = S.accum === 'step' ? `in ${stepH} h` : `to +${lead()}h`;
 
   if (S.selectedPoint) {
     el.cardBands.hidden = true;
     el.cardWindows.hidden = false;
     renderPointWindows(S.selectedPoint.sample);
+    const frame = S.selectedPoint.sample?.frames?.[i];
+    const snowKey = `${S.accum === 'step' ? 'step' : 'cum'}_${S.percentile}_in`;
     const ptype = normalizePtype(step?.mid?.precip_type);
     const facts = step
       ? [
+          ['Snowfall', `${S.percentile.toUpperCase()} ${span} · ${frame ? fmtSnow(frame[snowKey]) : '—'}`],
           ['Snow level', fmtFt(snowLevelAt(step))],
-          ['SLR', `${Math.round(step.slr)}:1`],
+          ['SLR', fmtSlr(step.slr)],
           ['Gusts', `${Math.round(step.wind_gust_mph)} mph`],
           ['Type', ptype === 'unknown' ? 'dry' : ptype],
           ['Liquid', `${(toNum(S.accum === 'step' ? step.step_qpf_in : step.cum_qpf_in) ?? 0).toFixed(2)}"`],
+          [`6"+ to +${lead()}h`, frame ? `${prob6Pct(frame.cum_p10_in, frame.cum_p50_in, frame.cum_p90_in)}%` : '—'],
         ]
       : [['Forecast ends', `+${resort.timeline[resort.timeline.length - 1].lead_hours}h`]];
     el.cardFacts.innerHTML = facts
@@ -375,11 +410,6 @@ function renderCardValues() {
   el.cardBands.hidden = false;
   el.cardWindows.hidden = true;
   const snow = snowProfile(resort, { ...S, lead: lead() });
-  const stepH =
-    i > 0
-      ? resort.timeline[i].lead_hours - resort.timeline[i - 1].lead_hours
-      : (resort.timeline[0]?.lead_hours ?? 6);
-  const span = S.accum === 'step' ? `in ${stepH} h` : `to +${lead()}h`;
 
   el.cardBands.innerHTML = BANDS.map((band, b) => {
     const ptype = normalizePtype(step?.[band]?.precip_type);
@@ -391,14 +421,17 @@ function renderCardValues() {
     </button>`;
   }).join('');
 
-  const prob = probProfile(resort, lead());
+  const cum = i >= 0 ? cumulativeSeries(resort) : null;
+  const p6 = cum
+    ? prob6Pct(cum.p10[S.band][i], cum.p50[S.band][i], cum.p90[S.band][i])
+    : null;
   const facts = step
     ? [
         ['Snowfall', `${S.percentile.toUpperCase()} ${span}`],
         ['Snow level', fmtFt(snowLevelAt(step))],
-        ['SLR', `${Math.round(step.slr)}:1`],
+        ['SLR', fmtSlr(step.slr)],
         ['Gusts', `${Math.round(step.wind_gust_mph)} mph`],
-        [`6"+ in ${nearestWindow(lead()).label}`, `${Math.round(prob[2])}%`],
+        [`6"+ to +${lead()}h`, p6 === null ? '—' : `${p6}%`],
       ]
     : [['Forecast ends', `+${resort.timeline[resort.timeline.length - 1].lead_hours}h`]];
   el.cardFacts.innerHTML = facts
@@ -410,13 +443,18 @@ function renderCardValues() {
 
 function renderCardCharts() {
   const resort = selectedResort();
-  press(el.zoomSwitch, S.zoom);
+  const chartMaxLead = Math.max(24, lead());
+  lastChartMaxLead = chartMaxLead;
+  if (el.crossRange) {
+    el.crossRange.textContent =
+      chartMaxLead > 72 ? `to +${Math.round(chartMaxLead / 24)}d` : `to +${chartMaxLead}h`;
+  }
   el.plumeTitle.textContent = S.selectedPoint ? 'Snowfall plume' : `${BAND_NAMES[S.band]} snowfall`;
   for (const chart of charts) chart.destroy();
   const options = {
     resort,
     band: S.band,
-    zoom: S.zoom,
+    maxLead: chartMaxLead,
     activeStep: stepIndexAt(resort, lead()),
     onSelectStep: (index) => {
       setPlaying(false);
@@ -889,10 +927,6 @@ function bindEvents() {
     setPlaying(false);
     setTime(indexNearLead(Number(value)));
   });
-  onSwitch(el.zoomSwitch, (value) => {
-    S.zoom = value;
-    renderCardCharts();
-  });
   onSwitch(el.cardBands, (value) => {
     S.band = value;
     renderCardCharts();
@@ -1057,10 +1091,7 @@ async function loadConusMode(manifest) {
   el.timeSlider.max = String(Math.max(0, timeline.length - 1));
   el.timeSlider.disabled = timeline.length === 0;
   el.play.disabled = timeline.length === 0;
-  jumps = Array.from(el.jumpSwitch.querySelectorAll('button'), (btn) => ({
-    btn,
-    index: indexNearLead(Number(btn.dataset.value)),
-  }));
+  syncJumpButtons();
 
   el.calibration.textContent = 'NBM 2.5km';
   el.calibration.classList.remove('is-off');
