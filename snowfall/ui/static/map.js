@@ -38,7 +38,7 @@ const PILL_HEIGHT = 26;
 const TOUCH_HEIGHT = 40;
 const PILL_MARGIN = 3;
 const NAME_FONT = '500 12px Inter, system-ui, sans-serif';
-const VALUE_FONT = '600 12px "JetBrains Mono", ui-monospace, monospace';
+const VALUE_FONT = '500 12px "JetBrains Mono", ui-monospace, monospace';
 
 const PTYPE_WORDS = { snow: 'Snow', mix: 'Mix', rain: 'Rain' };
 
@@ -270,9 +270,9 @@ export function createMap({ container, manifest, ageElement, header, timebar, ca
         source: 'terrain-dem',
         paint: {
           'hillshade-exaggeration': 0.42,
-          'hillshade-shadow-color': '#64748b',
+          'hillshade-shadow-color': '#78716c',
           'hillshade-highlight-color': '#ffffff',
-          'hillshade-accent-color': '#475569',
+          'hillshade-accent-color': '#57534e',
         },
       },
       water?.id

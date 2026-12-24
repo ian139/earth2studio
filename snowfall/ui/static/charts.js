@@ -12,7 +12,7 @@
 const NS = 'http://www.w3.org/2000/svg';
 
 const CHART_W = 320;
-const MARGIN = { l: 30, r: 8, t: 8, b: 20 };
+const MARGIN = { l: 40, r: 8, t: 8, b: 22 };
 
 /** Half-width of the rain-to-snow transition around the snow level. */
 export const MIX_HALF_FT = 350;
@@ -239,7 +239,7 @@ function createFrame(container, { frames, height, label, onSelectStep }) {
     body.appendChild(svgEl('line', { x1: x(lead), x2: x(lead), y1: plot.y, y2: plot.bottom, class: 'c-grid' }));
     overlay.appendChild(
       svgText(`${lead / 24}d`, {
-        x: Math.min(x(lead), plot.right - 8),
+        x: Math.min(x(lead), plot.right - 11),
         y: height - 5,
         'text-anchor': 'middle',
         class: 'c-axis',
@@ -271,7 +271,7 @@ function createFrame(container, { frames, height, label, onSelectStep }) {
   function gridY(value, y, text) {
     body.appendChild(svgEl('line', { x1: plot.x, x2: plot.right, y1: y(value), y2: y(value), class: 'c-grid' }));
     overlay.appendChild(
-      svgText(text, { x: plot.x - 6, y: y(value) + 3, 'text-anchor': 'end', class: 'c-axis' })
+      svgText(text, { x: plot.x - 6, y: y(value) + 4, 'text-anchor': 'end', class: 'c-axis' })
     );
   }
 
@@ -339,7 +339,7 @@ const INERT_CHART = { updateStep() {}, destroy() {} };
 export function renderRainSnowChart(container, { frames, elevFt, name, activeStep, onSelectStep }) {
   const frame = createFrame(container, {
     frames,
-    height: 140,
+    height: 144,
     label: `Where rain turns to snow, against the elevation of ${name}`,
     onSelectStep,
   });
@@ -371,7 +371,7 @@ export function renderRainSnowChart(container, { frames, elevFt, name, activeSte
       svgEl('path', { d: ribbonPath(lower, edge(plot.bottom)), class: 'c-rain' })
     );
     overlay.append(
-      svgText('SNOW', { x: plot.x + 7, y: plot.y + 13, class: 'c-zone is-snow' }),
+      svgText('SNOW', { x: plot.x + 7, y: plot.y + 15, class: 'c-zone is-snow' }),
       svgText('RAIN', { x: plot.x + 7, y: plot.bottom - 6, class: 'c-zone is-rain' })
     );
   }
@@ -386,7 +386,7 @@ export function renderRainSnowChart(container, { frames, elevFt, name, activeSte
     overlay.appendChild(
       svgText(`Ground ${fmtFt(elevFt)}`, {
         x: plot.right - 5,
-        y: Math.max(plot.y + 11, yy - 4),
+        y: Math.max(plot.y + 13, yy - 5),
         'text-anchor': 'end',
         class: 'c-ref-label',
       })
@@ -420,7 +420,7 @@ function rising(frames, key) {
 export function renderSnowChart(container, { frames, name, activeStep, onSelectStep }) {
   const frame = createFrame(container, {
     frames,
-    height: 146,
+    height: 148,
     label: `Snow adding up over time at ${name}: expected amount with its low to high range`,
     onSelectStep,
   });

@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
-  <meta name="theme-color" content="#f4f5f7" />
+  <meta name="theme-color" content="#faf9f7" />
   <meta name="description" content="How much snow is coming, and when: a snow forecast map for the USA and southern Canada." />
   <title>Snow Forecast</title>
   <link rel="icon" href="./favicon.ico" sizes="48x48" />
@@ -23,8 +23,8 @@
   <link rel="modulepreload" href="./charts.js" />
   <link rel="modulepreload" href="./conus_layer.js" />
   <link rel="modulepreload" href="./places.js" />
-  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@500;600&family=Newsreader:opsz,wght@6..72,400;6..72,500&display=swap" rel="stylesheet" media="print" onload="this.media='all'" />
-  <noscript><link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@500;600&family=Newsreader:opsz,wght@6..72,400;6..72,500&display=swap" rel="stylesheet" /></noscript>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500&family=JetBrains+Mono:wght@500&display=swap" rel="stylesheet" media="print" onload="this.media='all'" />
+  <noscript><link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500&family=JetBrains+Mono:wght@500&display=swap" rel="stylesheet" /></noscript>
   <link rel="stylesheet" href="./vendor/maplibre-gl.css?v=4.7.1" onerror="this.onerror=null;this.href='https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.css'" />
   <link rel="stylesheet" href="./styles.css" />
 </head>
@@ -55,7 +55,10 @@
       </div>
       <p id="amount-note"></p>
     </div>
-    <a class="ski-link" href="https://ski.immemorized.com/" target="_blank" rel="noopener">Ski resorts ↗</a>
+    <nav class="links" aria-label="Related sites">
+      <a href="https://ski.immemorized.com/" target="_blank" rel="noopener">Ski resorts ↗</a>
+      <a href="https://www.immemorized.com/" target="_blank" rel="noopener">immemorized.com ↗</a>
+    </nav>
   </dialog>
 
   <section class="surface card" id="card" aria-labelledby="card-name" tabindex="-1" hidden>
