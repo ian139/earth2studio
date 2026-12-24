@@ -1,0 +1,12 @@
+{
+  "name": "snowfall-studio",
+  "main": "worker.js",
+  "compatibility_date": "2026-11-01",
+  "assets": {
+    "directory": "../../data/cloudflare_dist",
+    "binding": "ASSETS",
+    "run_worker_first": ["/api/*"]
+  },
+  "observability": { "enabled": true },
+  "routes": [{ "pattern": "snow.immemorized.com", "custom_domain": true }]
+}

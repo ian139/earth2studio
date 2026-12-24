@@ -15,6 +15,7 @@ from snowfall.ingest.awdb import fetch_awdb_observations
 from snowfall.ingest.baselines import archive_ski_tracker_forecast
 from snowfall.ingest.ghcn import fetch_ghcn_daily
 from snowfall.ml.models import SnowfallMLBundle
+from snowfall.serve.cloudflare import DEFAULT_CF_DIST_DIR, deploy_cloudflare_site
 from snowfall.serve.deploy_check import (
     build_r2_upload_plan,
     check_launchd_health,
@@ -157,6 +158,28 @@ def build_parser() -> argparse.ArgumentParser:
         help="Open the UI in the default web browser after starting.",
     )
 
+    p_cf = sub.add_parser(
+        "deploy-cf",
+        help="Build Snowfall Studio static + API bundle and deploy to Cloudflare (snow.immemorized.com).",
+    )
+    p_cf.add_argument(
+        "--payloads-dir",
+        type=Path,
+        default=Path("snowfall/data/payloads"),
+        help="Directory holding generated forecast payloads.",
+    )
+    p_cf.add_argument(
+        "--out-dir",
+        type=Path,
+        default=DEFAULT_CF_DIST_DIR,
+        help="Output directory for Cloudflare Workers Static Assets.",
+    )
+    p_cf.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Build the static + API bundle without running wrangler deploy.",
+    )
+
     return parser
 
 
@@ -279,6 +302,21 @@ def main(argv: list[str] | None = None) -> int:
             host=args.host,
             port=args.port,
             open_browser=args.open,
+        )
+        return 0
+
+    if args.cmd == "deploy-cf":
+        res = deploy_cloudflare_site(
+            payloads_dir=args.payloads_dir,
+            store_dir=args.store,
+            out_dir=args.out_dir,
+            dry_run=args.dry_run,
+        )
+        kb = res["total_bytes"] / 1024.0
+        mode = "DRY-RUN" if args.dry_run else "DEPLOYED"
+        print(
+            f"Cloudflare [{mode}]: {res['n_files']} files ({kb:.1f} KB), "
+            f"{res['resorts']} resorts, DEMs={res['dem_sources']} -> {res['out_dir']}"
         )
         return 0
 

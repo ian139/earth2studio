@@ -801,25 +801,33 @@ td.is-bad {
   font-family: var(--sans);
 }
 
-/* Fade the raster's outer edge so the DEM boundary is not a hard rectangle. */
-.weather-raster {
-  --fade: transparent, #000 5%, #000 95%, transparent;
-  -webkit-mask-image: linear-gradient(to right, var(--fade)), linear-gradient(to bottom, var(--fade));
-  mask-image: linear-gradient(to right, var(--fade)), linear-gradient(to bottom, var(--fade));
-  -webkit-mask-composite: source-in;
-  mask-composite: intersect;
-}
-
-/* Leaflet lightens overlapping tile edges, which draws a white grid on a pale map. */
-.leaflet-container img.leaflet-tile {
-  mix-blend-mode: normal;
-}
-
-.leaflet-container .leaflet-control-attribution {
+.maplibregl-ctrl.maplibregl-ctrl-attrib {
   padding: 2px 8px;
   background: rgba(255, 255, 255, 0.7);
   color: var(--faint);
   font: 400 9.5px/1.5 var(--sans);
+}
+
+.maplibregl-ctrl-attrib a {
+  color: inherit;
+}
+
+/* MapLibre positions these roots with `transform`, so never set it on them. */
+.pt {
+  z-index: 1;
+  width: 16px;
+  height: 16px;
+  padding: 0;
+}
+
+.pt:is(:hover, :focus-visible) {
+  z-index: 2;
+}
+
+.station {
+  width: 14px;
+  height: 14px;
+  cursor: pointer;
 }
 
 .pt i {
@@ -866,14 +874,14 @@ td.is-bad {
 
 .pt[data-place='stack'] .pt-label,
 .pt[data-place='value'] .pt-label {
-  bottom: 16px;
+  bottom: 14px;
   left: 8px;
   transform: translateX(-50%);
 }
 
 .pt[data-place='stack'] em {
   position: absolute;
-  top: 31px;
+  top: 26px;
   left: 50%;
   transform: translateX(-50%);
 }
@@ -914,14 +922,20 @@ td.is-bad {
   transform: rotate(45deg);
 }
 
-.leaflet-popup-content-wrapper {
-  border-radius: 14px;
-  box-shadow: 0 8px 30px rgba(15, 23, 42, 0.14);
+.maplibregl-popup {
+  z-index: 3;
 }
 
-.leaflet-popup-content {
-  margin: 13px 16px;
+.maplibregl-popup .maplibregl-popup-content {
+  padding: 13px 16px;
+  border-radius: 14px;
+  box-shadow: 0 8px 30px rgba(15, 23, 42, 0.14);
+  color: var(--text);
   font: 400 12px/1.5 var(--sans);
+}
+
+.maplibregl-popup-tip {
+  border-width: 7px;
 }
 
 .station-pop {
@@ -932,7 +946,7 @@ td.is-bad {
   font: 500 16px/1.2 var(--serif);
 }
 
-.leaflet-popup-content .station-pop p {
+.station-pop p {
   margin: 1px 0 6px;
   color: var(--faint);
 }

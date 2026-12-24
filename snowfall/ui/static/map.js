@@ -1,18 +1,19 @@
 /**
  * Snowfall Studio: weather.gov-style forecast map.
  *
- * Pane order, bottom to top:
- *   tilePane     light gray land and water
- *   weatherPane  stepped forecast raster, computed from resort forecasts and the regional DEM
- *   labelsPane   roads, boundaries and town names
- *   markerPane   resort points and stations
+ * Layer order, bottom to top:
+ *   land, hillshade, water   OpenFreeMap vectors over AWS terrain relief
+ *   weather                  stepped forecast raster, computed from resort forecasts and the regional DEM
+ *   roads, borders, names    OpenFreeMap vectors
+ *   markers                  resort points and stations
  *
- * Raster pipeline, per time step:
+ * Raster pipeline:
  *   1. Tabulate each resort's forecast as a function of elevation.
  *   2. Blend resorts at every DEM cell (precomputed inverse-distance weights),
  *      reading each table at that cell's real elevation.
- *   3. Upsample the continuous field onto a Web Mercator canvas, then bin it, so
- *      band edges are smooth contours instead of grid cells.
+ *   3. Sample the continuous field at screen resolution over the visible area,
+ *      then bin it, so band edges stay sharp contours at every zoom.
+ * A new time step or layer runs all three; panning and zooming repeat only step 3.
  */
 
 import {
@@ -31,10 +32,10 @@ import {
   toNum,
 } from './charts.js';
 
-const L = window.L;
+const maplibregl = window.maplibregl;
 
-const ESRI = 'https://server.arcgisonline.com/ArcGIS/rest/services';
-const RASTER_OPACITY = 0.84;
+const BASEMAP_STYLE = 'https://tiles.openfreemap.org/styles/positron';
+const TERRAIN_TILES = 'https://s3.amazonaws.com/elevation-tiles-prod/terrarium/{z}/{x}/{y}.png';
 
 /* -------------------------------------------------------------------------- */
 /* Color scales (also drive the colorbar)                                     */
@@ -222,48 +223,51 @@ const slrLift = (z, snowLine) => clamp(((z - snowLine) / 1000) * 0.3, -3, 1.5);
 /* Terrain raster                                                             */
 /* -------------------------------------------------------------------------- */
 
-const UPSCALE = 4;
 const ELEV_BIN_FT = 25;
-const SHADES = 16;
 const DEG = Math.PI / 180;
 
 const mercatorY = (lat) => Math.asinh(Math.tan(lat * DEG));
 const inverseMercatorY = (y) => Math.atan(Math.sinh(y)) / DEG;
 
 /** Pack a CSS hex color as a little-endian RGBA word. */
-function pack(hex, shade = 1) {
+function pack(hex, alpha = 255) {
   const n = parseInt(hex.slice(1), 16);
-  const ch = (shift) => Math.min(255, Math.round(((n >> shift) & 255) * shade));
-  return ((255 << 24) | (ch(0) << 16) | (ch(8) << 8) | ch(16)) >>> 0;
+  return ((alpha << 24) | ((n & 255) << 16) | (n & 0xff00) | (n >> 16)) >>> 0;
 }
 
-/** Lookup from quantized value to packed color; 0 is transparent. */
-function binLookup(bins, resolution) {
-  const size = Math.ceil(bins[bins.length - 1].min / resolution) + 2;
-  const table = new Uint32Array(size);
-  for (const { min, color } of bins) {
-    table.fill(pack(color), Math.round(min / resolution));
-  }
-  return { table, scale: 1 / resolution, last: size - 1 };
+/** Mix two packed colors; `t` runs from 0 (all `a`) to 1 (all `b`). */
+function mixPacked(a, b, t) {
+  const wb = (t * 256) | 0;
+  const wa = 256 - wb;
+  const rb = ((a & 0xff00ff) * wa + (b & 0xff00ff) * wb) >>> 8;
+  const ag = ((a >>> 8) & 0xff00ff) * wa + ((b >>> 8) & 0xff00ff) * wb;
+  return ((rb & 0xff00ff) | (ag & 0xff00ff00)) >>> 0;
 }
 
-const SNOW_LUT = binLookup(SNOW_BINS, 0.05);
-const PROB_LUT = binLookup(PROB_BINS, 0.5);
-const SLR_LUT = binLookup(SLR_BINS, 0.05);
+/**
+ * Edges between consecutive colors. Values under the first bin are transparent.
+ * `bias` keeps rounding noise in a flat field from straddling an edge.
+ */
+function colorScale(bins, bias) {
+  const colors = bins.map((b) => pack(b.color));
+  const mins = bins.map((b) => b.min);
+  if (mins[0] > 0) colors.unshift(pack(bins[0].color, 0));
+  else mins.shift();
+  return { edges: Float64Array.from(mins), colors: Uint32Array.from(colors), bias };
+}
 
-const shadeFactor = (s) => 0.86 + (0.2 * s) / (SHADES - 1);
-const shadedRamp = (hex) => Array.from({ length: SHADES }, (_, s) => pack(hex, shadeFactor(s)));
-const LEVEL_PALETTE = Uint32Array.from(LEVEL_BINS.flatMap((b) => shadedRamp(b.color)));
-/** Palette row for each 1000 ft of snow level. */
-const LEVEL_ROW = Uint8Array.from(
-  { length: LEVEL_BINS[LEVEL_BINS.length - 1].min / 1000 + 1 },
-  (_, k) => LEVEL_BINS.findLastIndex((b) => b.min <= k * 1000) * SHADES
-);
-/** Indexed [type][intensity][shade]; only the no-precip class shows relief. */
+const SNOW_SCALE = colorScale(SNOW_BINS, 5e-5);
+const PROB_SCALE = colorScale(PROB_BINS, 5e-4);
+const SLR_SCALE = colorScale(SLR_BINS, 5e-5);
+const LEVEL_SCALE = colorScale(LEVEL_BINS, 0.05);
+
+const TYPE_EDGES = Float64Array.of(-MIX_HALF_FT, MIX_HALF_FT);
+const INTENSITY_EDGES = Float64Array.from(INTENSITY);
+const INTENSITY_BIAS = 5e-5;
+const INTENSITY_CLASSES = PTYPE_COLORS.snow.length;
+/** Indexed [type][intensity]. */
 const PTYPE_PALETTE = Uint32Array.from(
-  ['rain', 'mix', 'snow'].flatMap((type) =>
-    PTYPE_COLORS[type].flatMap((hex, i) => (i === 0 ? shadedRamp(hex) : Array(SHADES).fill(pack(hex))))
-  )
+  ['rain', 'mix', 'snow'].flatMap((type) => PTYPE_COLORS[type].map((hex) => pack(hex)))
 );
 
 /** Decode the DEM and precompute everything that does not change with time. */
@@ -299,70 +303,131 @@ function buildTerrain(dem, resorts) {
     }
   }
 
-  // Output rows are evenly spaced in Web Mercator, as the map draws them.
-  const outW = w * UPSCALE;
-  const outH = h * UPSCALE;
-  const colCell = new Uint16Array(outW);
-  const colFrac = new Float32Array(outW);
-  for (let x = 0; x < outW; x++) {
-    const u = ((x + 0.5) / outW) * (w - 1);
-    colCell[x] = Math.min(w - 2, Math.floor(u));
-    colFrac[x] = u - colCell[x];
-  }
-  const rowCell = new Uint16Array(outH);
-  const rowFrac = new Float32Array(outH);
-  const yTop = mercatorY(north);
-  const ySpan = yTop - mercatorY(south);
-  for (let y = 0; y < outH; y++) {
-    const lat = inverseMercatorY(yTop - ((y + 0.5) / outH) * ySpan);
-    const v = ((north - lat) / (north - south)) * (h - 1);
-    rowCell[y] = Math.min(h - 2, Math.floor(v));
-    rowFrac[y] = v - rowCell[y];
-  }
-
-  const terrain = {
-    w, h, K, bounds, elev, weights, elevBin,
+  return {
+    w, h, K, bounds, weights, elevBin,
     bins: topBin + 1,
-    outW, outH, colCell, colFrac, rowCell, rowFrac,
     fields: [new Float32Array(count), new Float32Array(count)],
-    rows: [new Float32Array(outW), new Float32Array(outW)],
     lines: new Float32Array(w),
   };
-
-  // Hillshade lit from the northwest, stored as a palette index per output pixel.
-  const cellX = ((east - west) / (w - 1)) * 111.2 * cosLat * 3280.84;
-  const cellY = ((north - south) / (h - 1)) * 111.2 * 3280.84;
-  const relief = terrain.fields[0];
-  for (let r = 0, p = 0; r < h; r++) {
-    for (let c = 0; c < w; c++, p++) {
-      const gx = (elev[r * w + Math.min(w - 1, c + 1)] - elev[r * w + Math.max(0, c - 1)]) / (2 * cellX);
-      const gy = (elev[Math.min(h - 1, r + 1) * w + c] - elev[Math.max(0, r - 1) * w + c]) / (2 * cellY);
-      relief[p] = 0.7 + 3 * (gx + gy);
-    }
-  }
-  const shade = new Uint8Array(outW * outH);
-  for (let y = 0; y < outH; y++) {
-    const line = upsampleRow(terrain, relief, y, terrain.rows[0]);
-    for (let x = 0; x < outW; x++) {
-      shade[y * outW + x] = Math.round(clamp(line[x], 0, 1) * (SHADES - 1));
-    }
-  }
-  terrain.shade = shade;
-  return terrain;
 }
 
-/** Bilinearly sample one output row of `field` into `out`. */
-function upsampleRow(terrain, field, y, out) {
-  const { w, outW, colCell, colFrac, rowCell, rowFrac, lines } = terrain;
-  const a = rowCell[y] * w;
-  const b = a + w;
-  const fy = rowFrac[y];
-  for (let c = 0; c < w; c++) lines[c] = field[a + c] + (field[b + c] - field[a + c]) * fy;
-  for (let x = 0; x < outW; x++) {
-    const c = colCell[x];
-    out[x] = lines[c] + (lines[c + 1] - lines[c]) * colFrac[x];
+/* -------------------------------------------------------------------------- */
+/* Screen-resolution sampling                                                 */
+/* -------------------------------------------------------------------------- */
+
+/** Part of the DEM's width and height over which the raster fades out at its edge. */
+const EDGE_FADE = 0.05;
+/** Half the width of a blended contour edge, in output pixels. */
+const FEATHER = 0.6;
+
+const edgeFade = (t) => clamp(Math.min(t, 1 - t) / EDGE_FADE, 0, 1);
+
+/**
+ * Where each output pixel falls on the DEM grid. Rows are evenly spaced in Web
+ * Mercator, as the map draws them. One extra row and column let the painters
+ * measure the field's slope at the last pixel.
+ */
+function buildGrid(terrain, clip, outW, outH) {
+  const { w, h, bounds } = terrain;
+  const [[south, west], [north, east]] = bounds;
+
+  const colCell = new Uint16Array(4 * (outW + 1));
+  const colWeight = new Float32Array(4 * (outW + 1));
+  const fadeX = new Float32Array(outW);
+  for (let x = 0; x <= outW; x++) {
+    const t = (clip.west - west + ((x + 0.5) / outW) * (clip.east - clip.west)) / (east - west);
+    const u = clamp(t, 0, 1) * (w - 1);
+    const cell = Math.min(w - 2, Math.floor(u));
+    const f = u - cell;
+    const f2 = f * f;
+    const f3 = f2 * f;
+    colCell.set([Math.max(0, cell - 1), cell, cell + 1, Math.min(w - 1, cell + 2)], 4 * x);
+    colWeight.set(
+      [(2 * f2 - f - f3) / 2, (2 - 5 * f2 + 3 * f3) / 2, (f + 4 * f2 - 3 * f3) / 2, (f3 - f2) / 2],
+      4 * x
+    );
+    if (x < outW) fadeX[x] = edgeFade(t);
   }
-  return out;
+
+  const rowCell = new Uint16Array(outH + 1);
+  const rowFrac = new Float32Array(outH + 1);
+  const fadeY = new Float32Array(outH);
+  const yNorth = mercatorY(north);
+  const ySouth = mercatorY(south);
+  const yTop = mercatorY(clip.north);
+  const ySpan = yTop - mercatorY(clip.south);
+  for (let y = 0; y <= outH; y++) {
+    const my = yTop - ((y + 0.5) / outH) * ySpan;
+    const v = clamp((north - inverseMercatorY(my)) / (north - south), 0, 1) * (h - 1);
+    rowCell[y] = Math.min(h - 2, Math.floor(v));
+    rowFrac[y] = v - rowCell[y];
+    if (y < outH) fadeY[y] = edgeFade((yNorth - my) / (yNorth - ySouth));
+  }
+
+  const row = () => new Float32Array(outW + 1);
+  return {
+    clip, outW, outH, colCell, colWeight, fadeX, rowCell, rowFrac, fadeY,
+    rows: [row(), row(), row(), row()],
+  };
+}
+
+/** 1D Catmull-Rom cubic interpolation between p1 and p2 at t in [0, 1]. */
+function catmullRom(p0, p1, p2, p3, t) {
+  const t2 = t * t;
+  const t3 = t2 * t;
+  return (
+    0.5 *
+    (2 * p1 +
+      (-p0 + p2) * t +
+      (2 * p0 - 5 * p1 + 4 * p2 - p3) * t2 +
+      (-p0 + 3 * p1 - 3 * p2 + p3) * t3)
+  );
+}
+
+/** Bicubically (Catmull-Rom) sample one output row of `field` into `out`. */
+function sampleRow(terrain, grid, field, y, out) {
+  const { w, h, lines } = terrain;
+  const { outW, colCell, colWeight, rowCell, rowFrac } = grid;
+  const r = rowCell[y];
+  const o0 = Math.max(0, r - 1) * w;
+  const o1 = r * w;
+  const o2 = o1 + w;
+  const o3 = Math.min(h - 1, r + 2) * w;
+  const fy = rowFrac[y];
+  const lastCell = colCell[4 * outW + 3];
+  for (let c = colCell[0]; c <= lastCell; c++) {
+    lines[c] = catmullRom(field[o0 + c], field[o1 + c], field[o2 + c], field[o3 + c], fy);
+  }
+  for (let x = 0, i = 0; x <= outW; x++, i += 4) {
+    out[x] =
+      lines[colCell[i]] * colWeight[i] +
+      lines[colCell[i + 1]] * colWeight[i + 1] +
+      lines[colCell[i + 2]] * colWeight[i + 2] +
+      lines[colCell[i + 3]] * colWeight[i + 3];
+  }
+}
+
+/** Half-width of an edge's blend, in field units, from the slope at pixel `x`. */
+function featherAt(line, next, x) {
+  const dx = line[x + 1] - line[x];
+  const dy = next[x] - line[x];
+  return FEATHER * Math.sqrt(dx * dx + dy * dy);
+}
+
+/**
+ * Bin index of `v`, fractional within `half` of an edge: 2.3 is 30% of the way
+ * from color 2 to color 3. The search starts at `hint`, the previous pixel's bin.
+ */
+function binPosition(edges, v, half, hint) {
+  let i = hint;
+  while (i < edges.length && v >= edges[i]) i++;
+  while (i > 0 && v < edges[i - 1]) i--;
+  const above = i > 0 ? v - edges[i - 1] : Infinity;
+  const below = i < edges.length ? edges[i] - v : Infinity;
+  const reach = Math.min(half, (above + below) / 2);
+  if (above < reach) return i - 0.5 + above / (2 * reach);
+  if (below < reach) return i + 0.5 - below / (2 * reach);
+  return i;
 }
 
 /**
@@ -399,52 +464,84 @@ function blend(terrain, sources, out) {
   return out;
 }
 
-function paintBins(terrain, field, lut, pixels) {
-  const { outW, outH, rows } = terrain;
-  const { table, scale, last } = lut;
+function paintBins(terrain, grid, field, scale, pixels) {
+  const { outW, outH, rows } = grid;
+  const { edges, colors, bias } = scale;
+  let [line, next] = rows;
+  let i = 0;
+  sampleRow(terrain, grid, field, 0, line);
   for (let y = 0, o = 0; y < outH; y++) {
-    const line = upsampleRow(terrain, field, y, rows[0]);
+    sampleRow(terrain, grid, field, y + 1, next);
     for (let x = 0; x < outW; x++, o++) {
-      const i = (line[x] * scale + 1e-3) | 0;
-      pixels[o] = table[i < last ? i : last];
+      const at = binPosition(edges, line[x] + bias, featherAt(line, next, x), i);
+      i = at | 0;
+      pixels[o] = at === i ? colors[i] : mixPacked(colors[i], colors[i + 1], at - i);
+    }
+    [line, next] = [next, line];
+  }
+}
+
+function paintPtype(terrain, grid, height, intensity, pixels) {
+  const { outW, outH, rows } = grid;
+  let [above, aboveNext, rate, rateNext] = rows;
+  let type = 0;
+  let level = 0;
+  sampleRow(terrain, grid, height, 0, above);
+  sampleRow(terrain, grid, intensity, 0, rate);
+  for (let y = 0, o = 0; y < outH; y++) {
+    sampleRow(terrain, grid, height, y + 1, aboveNext);
+    sampleRow(terrain, grid, intensity, y + 1, rateNext);
+    for (let x = 0; x < outW; x++, o++) {
+      const typeAt = binPosition(TYPE_EDGES, above[x], featherAt(above, aboveNext, x), type);
+      const levelAt = binPosition(INTENSITY_EDGES, rate[x] + INTENSITY_BIAS, featherAt(rate, rateNext, x), level);
+      type = typeAt | 0;
+      level = levelAt | 0;
+      const p = type * INTENSITY_CLASSES + level;
+      const q = p + INTENSITY_CLASSES;
+      let color = PTYPE_PALETTE[p];
+      if (levelAt !== level) color = mixPacked(color, PTYPE_PALETTE[p + 1], levelAt - level);
+      if (typeAt !== type) {
+        let other = PTYPE_PALETTE[q];
+        if (levelAt !== level) other = mixPacked(other, PTYPE_PALETTE[q + 1], levelAt - level);
+        color = mixPacked(color, other, typeAt - type);
+      }
+      pixels[o] = color;
+    }
+    [above, aboveNext] = [aboveNext, above];
+    [rate, rateNext] = [rateNext, rate];
+  }
+}
+
+/** Fade the raster's outer edge so the DEM boundary is not a hard rectangle. */
+function fadeEdges(grid, pixels) {
+  const { outW, outH, fadeX, fadeY } = grid;
+  const inner = fadeX.findIndex((f) => f === 1);
+  const outer = fadeX.findLastIndex((f) => f === 1);
+  for (let y = 0; y < outH; y++) {
+    const fy = fadeY[y];
+    for (let x = 0; x < outW; x++) {
+      if (fy === 1 && x === inner) x = outer + 1;
+      if (x >= outW) break;
+      const o = y * outW + x;
+      const alpha = Math.round((pixels[o] >>> 24) * fy * fadeX[x]);
+      pixels[o] = (pixels[o] & 0xffffff) | (alpha << 24);
     }
   }
 }
 
-function paintLevels(terrain, field, pixels) {
-  const { outW, outH, rows, shade } = terrain;
-  const last = LEVEL_ROW.length - 1;
-  for (let y = 0, o = 0; y < outH; y++) {
-    const line = upsampleRow(terrain, field, y, rows[0]);
-    for (let x = 0; x < outW; x++, o++) {
-      const k = (line[x] * 0.001) | 0;
-      pixels[o] = LEVEL_PALETTE[LEVEL_ROW[k < last ? k : last] + shade[o]];
-    }
-  }
-}
-
-function paintPtype(terrain, height, intensity, pixels) {
-  const { outW, outH, rows, shade } = terrain;
-  const [light, moderate, heavy] = INTENSITY;
-  const classes = PTYPE_COLORS.snow.length;
-  for (let y = 0, o = 0; y < outH; y++) {
-    const above = upsampleRow(terrain, height, y, rows[0]);
-    const rate = upsampleRow(terrain, intensity, y, rows[1]);
-    for (let x = 0; x < outW; x++, o++) {
-      const type = above[x] >= MIX_HALF_FT ? 2 : above[x] > -MIX_HALF_FT ? 1 : 0;
-      const v = rate[x];
-      const level = v < light ? 0 : v < moderate ? 1 : v < heavy ? 2 : 3;
-      pixels[o] = PTYPE_PALETTE[(type * classes + level) * SHADES + shade[o]];
-    }
-  }
-}
-
-/** Compute the raster for one view into a packed RGBA pixel buffer. */
-function renderRaster(terrain, resorts, view, pixels) {
+/**
+ * Blend one view's forecast over the DEM. Returns a painter that draws it for
+ * any grid, valid until the terrain's next blend.
+ */
+function forecastPainter(terrain, resorts, view) {
   const { fields } = terrain;
   const { mode, lead } = view;
   const steps = resorts.map((r) => r.timeline[stepIndexAt(r, lead)] ?? null);
   const elevations = resorts.map((r) => [r.base_ft, r.mid_ft, r.summit_ft]);
+  const binned = (sources, scale) => {
+    const field = blend(terrain, sources, fields[0]);
+    return (grid, pixels) => paintBins(terrain, grid, field, scale, pixels);
+  };
 
   if (mode === 'snowfall' || mode === 'prob6') {
     const sources = resorts.map((r, k) => {
@@ -455,8 +552,7 @@ function renderRaster(terrain, resorts, view, pixels) {
       const line = stormSnowLine(r, single ? i : 0, i);
       return (z) => valueAtElevation(elevations[k], values, line, z);
     });
-    paintBins(terrain, blend(terrain, sources, fields[0]), mode === 'prob6' ? PROB_LUT : SNOW_LUT, pixels);
-    return;
+    return binned(sources, mode === 'prob6' ? PROB_SCALE : SNOW_SCALE);
   }
 
   if (mode === 'slr') {
@@ -467,29 +563,18 @@ function renderRaster(terrain, resorts, view, pixels) {
       const atMid = slrLift(resorts[k].mid_ft, line);
       return (z) => Math.max(0, s.slr + slrLift(z, line) - atMid);
     });
-    paintBins(terrain, blend(terrain, sources, fields[0]), SLR_LUT, pixels);
-    return;
+    return binned(sources, SLR_SCALE);
   }
 
   if (mode === 'snowlevel') {
     const levels = steps.map((s) => s && snowLevelAt(s));
-    if (levels.every((v) => v === null)) pixels.fill(0);
-    else paintLevels(terrain, blend(terrain, levels, fields[0]), pixels);
-    return;
+    if (levels.every((v) => v === null)) return (grid, pixels) => pixels.fill(0);
+    return binned(levels, LEVEL_SCALE);
   }
   const height = blend(terrain, steps.map((s, k) => s && heightAboveLine(resorts[k], s)), fields[0]);
   const intensity = blend(terrain, steps.map((s) => s && intensityOf(s)), fields[1]);
-  paintPtype(terrain, height, intensity, pixels);
+  return (grid, pixels) => paintPtype(terrain, grid, height, intensity, pixels);
 }
-
-/** An image overlay backed by a canvas, so repainting needs no image encoding. */
-const CanvasOverlay = L?.ImageOverlay.extend({
-  _initImage() {
-    this._image = this._url;
-    this._image.classList.add('leaflet-image-layer', 'weather-raster');
-    if (this._zoomAnimated) this._image.classList.add('leaflet-zoom-animated');
-  },
-});
 
 /* -------------------------------------------------------------------------- */
 /* Point labels                                                               */
@@ -561,42 +646,58 @@ function stationPopup(station) {
 /* Controller                                                                 */
 /* -------------------------------------------------------------------------- */
 
-/** Returns null when Leaflet failed to load. */
+/** Raster resolution limits, which keep a repaint within a few milliseconds. */
+const MAX_PIXEL_RATIO = 1.5;
+const MIN_RASTER = 128;
+const MAX_RASTER_W = 1100;
+const MAX_RASTER_H = 900;
+/** Extra raster drawn past each side of the screen, as a fraction of its size. */
+const VIEW_PAD = 0.08;
+
+/** Returns null when MapLibre failed to load or the browser has no WebGL. */
 export function createMap({ container, resorts, stations, onResortSelect, onBackgroundClick, onTerrain, onTerrainError }) {
-  if (!L) return null;
+  if (!maplibregl) return null;
 
-  const map = L.map(container, {
-    zoomControl: false,
-    minZoom: 6,
-    maxZoom: 13,
-  });
-  map.attributionControl.setPrefix(false);
+  let map;
+  try {
+    map = new maplibregl.Map({
+      container,
+      style: BASEMAP_STYLE,
+      center: [-72.8, 44.0],
+      zoom: 7.5,
+      minZoom: 6,
+      maxZoom: 14.5,
+      dragRotate: false,
+      pitchWithRotate: false,
+      touchPitch: false,
+      attributionControl: false,
+    });
+  } catch (error) {
+    console.error(error);
+    return null;
+  }
+  map.touchZoomRotate.disableRotation();
+  map.keyboard.disableRotation();
+  map.addControl(
+    new maplibregl.AttributionControl({
+      compact: false,
+      customAttribution: 'Forecast interpolated over AWS terrain',
+    })
+  );
 
-  const weatherPane = map.createPane('weatherPane');
-  weatherPane.style.zIndex = 350;
-  weatherPane.style.pointerEvents = 'none';
-  const labelsPane = map.createPane('labelsPane');
-  labelsPane.style.zIndex = 450;
-  labelsPane.style.pointerEvents = 'none';
-
-  const tiles = (service, options) =>
-    L.tileLayer(`${ESRI}/${service}/MapServer/tile/{z}/{y}/{x}`, { maxZoom: 16, ...options }).addTo(map);
-  tiles('Canvas/World_Light_Gray_Base', {
-    attribution: 'Forecast interpolated between resorts over AWS terrain · Map &copy; Esri, HERE, Garmin, USGS',
-  });
-  tiles('Reference/World_Transportation', { pane: 'labelsPane', opacity: 0.55 });
-  tiles('Canvas/World_Light_Gray_Reference', { pane: 'labelsPane' });
-
-  const markerLayer = L.layerGroup().addTo(map);
-  const stationLayer = L.layerGroup();
+  const canvas = document.createElement('canvas');
+  const context = canvas.getContext('2d');
   const demRequests = new Set();
   const terrains = new Map();
 
   let view = null;
   let shown = [];
   let points = [];
-  let overlay = null;
-  let overlayRegion = null;
+  let stationMarkers = [];
+  let stationsShown = false;
+  let weatherSource = null;
+  let painter = null;
+  let grid = null;
   let image = null;
   let pixels = null;
 
@@ -619,47 +720,128 @@ export function createMap({ container, resorts, stations, onResortSelect, onBack
     demRequests.add(region);
   }
 
+  function addLayers() {
+    const { layers } = map.getStyle();
+    const water = layers.find((l) => l.id === 'water') ?? layers.find((l) => l.id === 'waterway');
+    const lines = layers.find(
+      (l) => l['source-layer'] === 'transportation' || l['source-layer'] === 'boundary' || l.type === 'symbol'
+    );
+
+    map.addSource('terrain-dem', {
+      type: 'raster-dem',
+      tiles: [TERRAIN_TILES],
+      encoding: 'terrarium',
+      tileSize: 256,
+      maxzoom: 15,
+    });
+    map.addLayer(
+      {
+        id: 'terrain-hillshade',
+        type: 'hillshade',
+        source: 'terrain-dem',
+        paint: {
+          'hillshade-exaggeration': 0.45,
+          'hillshade-shadow-color': '#64748b',
+          'hillshade-highlight-color': '#ffffff',
+          'hillshade-accent-color': '#475569',
+        },
+      },
+      water?.id
+    );
+
+    // Hidden until the first draw sets its real position.
+    const [[west, south], [east, north]] = map.getBounds().toArray();
+    map.addSource('weather-src', { type: 'canvas', canvas, coordinates: corners({ west, south, east, north }), animate: false });
+    map.addLayer(
+      {
+        id: 'weather-layer',
+        type: 'raster',
+        source: 'weather-src',
+        layout: { visibility: 'none' },
+        paint: { 'raster-opacity': 0.78, 'raster-resampling': 'linear', 'raster-fade-duration': 0 },
+      },
+      lines?.id
+    );
+    weatherSource = map.getSource('weather-src');
+    drawWeather();
+  }
+
+  const corners = ({ west, south, east, north }) => [[west, north], [east, north], [east, south], [west, south]];
+
+  /** Grid over the visible part of the DEM at screen resolution, or null when off screen. */
+  function visibleGrid(terrain) {
+    const [[west, south], [east, north]] = map.getBounds().toArray();
+    const [[minLat, minLon], [maxLat, maxLon]] = terrain.bounds;
+    const padX = (east - west) * VIEW_PAD;
+    const padY = (north - south) * VIEW_PAD;
+    const clip = {
+      west: Math.max(west - padX, minLon),
+      east: Math.min(east + padX, maxLon),
+      south: Math.max(south - padY, minLat),
+      north: Math.min(north + padY, maxLat),
+    };
+    if (clip.west >= clip.east || clip.south >= clip.north) return null;
+
+    const topLeft = map.project([clip.west, clip.north]);
+    const bottomRight = map.project([clip.east, clip.south]);
+    const ratio = Math.min(window.devicePixelRatio || 1, MAX_PIXEL_RATIO);
+    const outW = clamp(Math.round((bottomRight.x - topLeft.x) * ratio), MIN_RASTER, MAX_RASTER_W);
+    const outH = clamp(Math.round((bottomRight.y - topLeft.y) * ratio), MIN_RASTER, MAX_RASTER_H);
+    const unchanged =
+      grid?.terrain === terrain &&
+      grid.outW === outW &&
+      grid.outH === outH &&
+      Object.keys(clip).every((side) => grid.clip[side] === clip[side]);
+    return unchanged ? grid : { ...buildGrid(terrain, clip, outW, outH), terrain };
+  }
+
+  /** Draw the blended forecast for the current view. */
+  function drawWeather({ onlyIfMoved = false } = {}) {
+    if (!weatherSource) return;
+    const previous = grid;
+    grid = painter && visibleGrid(terrains.get(view.region));
+    map.setLayoutProperty('weather-layer', 'visibility', grid ? 'visible' : 'none');
+    if (!grid || (onlyIfMoved && grid === previous)) return;
+
+    const { outW, outH } = grid;
+    if (image?.width !== outW || image.height !== outH) {
+      canvas.width = outW;
+      canvas.height = outH;
+      image = new ImageData(outW, outH);
+      pixels = new Uint32Array(image.data.buffer);
+    }
+    painter(grid, pixels);
+    fadeEdges(grid, pixels);
+    context.putImageData(image, 0, 0);
+    if (grid !== previous) weatherSource.setCoordinates(corners(grid.clip));
+    // A static canvas source uploads its pixels only when paused from playing.
+    weatherSource.play();
+    weatherSource.pause();
+  }
+
   function paint() {
     const terrain = terrains.get(view.region);
-    if (!terrain) {
-      overlay?.remove();
-      overlay = null;
-      overlayRegion = null;
-      loadTerrain(view.region);
-      return;
-    }
-    if (overlayRegion !== view.region) {
-      overlay?.remove();
-      const canvas = document.createElement('canvas');
-      canvas.width = terrain.outW;
-      canvas.height = terrain.outH;
-      image = new ImageData(terrain.outW, terrain.outH);
-      pixels = new Uint32Array(image.data.buffer);
-      overlay = new CanvasOverlay(canvas, terrain.bounds, { pane: 'weatherPane', opacity: RASTER_OPACITY });
-      overlay.addTo(map);
-      overlayRegion = view.region;
-    }
-    renderRaster(terrain, shown, view, pixels);
-    overlay.getElement().getContext('2d').putImageData(image, 0, 0);
+    painter = terrain ? forecastPainter(terrain, shown, view) : null;
+    drawWeather();
+    if (!terrain) loadTerrain(view.region);
   }
 
   /* ------------------------------- points -------------------------------- */
 
+  function createMarker(element, { lon, lat }) {
+    return new maplibregl.Marker({ element, anchor: 'center' }).setLngLat([lon, lat]);
+  }
+
   function buildPoints() {
-    markerLayer.clearLayers();
+    for (const p of points) p.marker.remove();
     points = shown.map((resort) => {
       const name = shortName(resort.name);
-      const marker = L.marker([resort.lat, resort.lon], {
-        icon: L.divIcon({
-          className: 'pt',
-          iconSize: [16, 16],
-          html: `<i></i><span class="pt-label"><b></b><em>${escapeHtml(name)}</em></span>`,
-        }),
-        riseOnHover: true,
-      });
-      marker.on('click', () => onResortSelect(resort.resort_slug));
-      marker.addTo(markerLayer);
-      const node = marker.getElement();
+      const node = document.createElement('button');
+      node.type = 'button';
+      node.className = 'pt';
+      node.innerHTML = `<i></i><span class="pt-label"><b></b><em>${escapeHtml(name)}</em></span>`;
+      node.addEventListener('click', () => onResortSelect(resort.resort_slug));
+      const marker = createMarker(node, resort).addTo(map);
       return { resort, name, marker, node, value: node.querySelector('b') };
     });
     // Tallest mountains claim label space first, so labels never swap mid-scrub.
@@ -668,7 +850,7 @@ export function createMap({ container, resorts, stations, onResortSelect, onBack
 
   /** Give each point the roomiest label placement that collides with nothing. */
   function placeLabels() {
-    const at = new Map(points.map((p) => [p, map.latLngToLayerPoint(p.marker.getLatLng())]));
+    const at = new Map(points.map((p) => [p, map.project([p.resort.lon, p.resort.lat])]));
     const dotBox = (p) => [at.get(p).x - 6, at.get(p).y - 6, at.get(p).x + 6, at.get(p).y + 6];
     const taken = [];
     const selectedFirst = points
@@ -702,40 +884,62 @@ export function createMap({ container, resorts, stations, onResortSelect, onBack
   }
 
   function buildStations() {
-    stationLayer.clearLayers();
-    for (const s of stations) {
-      if (s.region !== view.region) continue;
-      L.marker([s.lat, s.lon], {
-        icon: L.divIcon({ className: 'station', iconSize: [14, 14], html: '<i></i>' }),
-        title: s.name,
-        zIndexOffset: -500,
-      })
-        .bindPopup(stationPopup(s), { closeButton: false, offset: [0, -2] })
-        .addTo(stationLayer);
+    showStations(false);
+    stationMarkers = stations
+      .filter((s) => s.region === view.region)
+      .map((s) => {
+        const node = document.createElement('div');
+        node.className = 'station';
+        node.title = s.name;
+        node.setAttribute('role', 'button');
+        node.setAttribute('aria-label', s.name);
+        node.innerHTML = '<i></i>';
+        const popup = new maplibregl.Popup({ offset: 10, maxWidth: '240px', closeButton: false });
+        return createMarker(node, s).setPopup(popup.setHTML(stationPopup(s)));
+      });
+  }
+
+  function showStations(on) {
+    if (on === stationsShown) return;
+    for (const marker of stationMarkers) {
+      if (on) marker.addTo(map);
+      else marker.remove();
     }
+    stationsShown = on;
   }
 
   function fitRegion(animate) {
-    const { x: width, y: height } = map.getSize();
+    const { clientWidth: width, clientHeight: height } = container;
     // Keep every resort clear of the floating controls. On short, wide windows
     // the map sits beside the header instead of under it, to stay a zoom closer.
-    let topLeft = [60, 140];
-    let bottomRight = [110, 115];
+    let padding = { left: 60, top: 140, right: 110, bottom: 115 };
     if (width <= 720) {
-      topLeft = [110, 222];
-      bottomRight = [70, 118];
+      padding = { left: 110, top: 222, right: 70, bottom: 118 };
     } else if (width > 1100 && height < 780) {
-      topLeft = [500, 80];
+      padding = { ...padding, left: 500, top: 80 };
     }
-    map.fitBounds(L.latLngBounds(shown.map((r) => [r.lat, r.lon])), {
-      animate,
-      paddingTopLeft: topLeft,
-      paddingBottomRight: bottomRight,
-    });
+    const lons = shown.map((r) => r.lon);
+    const lats = shown.map((r) => r.lat);
+    map.fitBounds(
+      [
+        [Math.min(...lons), Math.min(...lats)],
+        [Math.max(...lons), Math.max(...lats)],
+      ],
+      { padding, duration: animate ? 450 : 0 }
+    );
   }
 
-  map.on('zoomend', placeLabels);
-  map.on('click', onBackgroundClick);
+  function settleView() {
+    drawWeather({ onlyIfMoved: true });
+    placeLabels();
+  }
+
+  map.once('style.load', addLayers);
+  map.on('zoomend', settleView);
+  map.on('moveend', settleView);
+  map.on('click', (event) => {
+    if (!event.originalEvent.target.closest('.pt, .station')) onBackgroundClick();
+  });
 
   return {
     update(next) {
@@ -744,23 +948,22 @@ export function createMap({ container, resorts, stations, onResortSelect, onBack
       if (view.region !== previous?.region) {
         shown = resorts.filter((r) => r.region === view.region);
         if (!terrains.has(view.region)) demRequests.delete(view.region); // Retry a failed load.
-        fitRegion(Boolean(previous)); // Leaflet creates marker elements only once the map has a view.
         buildPoints();
         buildStations();
+        fitRegion(Boolean(previous));
         placeLabels();
       } else if (view.selectedSlug !== previous.selectedSlug) {
         placeLabels();
       }
-      if (view.showStations) stationLayer.addTo(map);
-      else stationLayer.remove();
+      showStations(Boolean(view.showStations));
       updatePoints();
       paint();
     },
 
     /** Horizontal screen position of a resort, 0 (left) to 1 (right). */
     screenFraction(slug) {
-      const p = points.find((q) => q.resort.resort_slug === slug);
-      return map.latLngToContainerPoint(p.marker.getLatLng()).x / map.getSize().x;
+      const { resort } = points.find((q) => q.resort.resort_slug === slug);
+      return map.project([resort.lon, resort.lat]).x / container.clientWidth;
     },
 
     focusResort(slug) {

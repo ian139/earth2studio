@@ -359,7 +359,34 @@ def fetch_live_multimodel_point(
             except (httpx.HTTPError, RuntimeError):
                 feed_ages[model] = 999.0
 
-        # 2. Global 0-15d ensembles: GEFS + IFS-ENS (Open-Meteo Ensemble API)
+        # 2. High-res 2.5km CONUS NBM (0-10d) for terrain-calibrated mountain QPF/snowfall & freezing level
+        nbm_6h = pd.DataFrame()
+        try:
+            nbm_data = _get_with_retry(
+                OPEN_METEO_FORECAST_URL,
+                {
+                    "latitude": resort.lat,
+                    "longitude": resort.lon,
+                    "elevation": elev_m,
+                    "hourly": hourly_vars,
+                    "models": "ncep_nbm_conus",
+                    "forecast_days": 10,
+                    "wind_speed_unit": "ms",
+                    "timezone": "UTC",
+                },
+            )
+            nbm_h = parse_open_meteo_hourly(
+                nbm_data, resort, source="ncep_nbm_conus", init_time_utc=init_ts
+            )
+            if not nbm_h.empty:
+                nbm_6h = align_accumulation_to_6h(nbm_h, native_step_hours=1)
+                feed_ages["ncep_nbm_conus"] = 0.5
+            else:
+                feed_ages["ncep_nbm_conus"] = 999.0
+        except (httpx.HTTPError, RuntimeError):
+            feed_ages["ncep_nbm_conus"] = 999.0
+
+        # 3. Global 0-15d ensembles: GEFS + IFS-ENS (Open-Meteo Ensemble API)
         ens_vars = "precipitation,snowfall,temperature_2m,relative_humidity_2m,wind_gusts_10m"
         for model in ("gfs_seamless", "ecmwf_ifs025"):
             try:
@@ -394,4 +421,39 @@ def fetch_live_multimodel_point(
 
     reg_6h = pd.concat(regional_frames, ignore_index=True) if regional_frames else pd.DataFrame()
     glb_6h = pd.concat(global_frames, ignore_index=True) if global_frames else pd.DataFrame()
+
+    # Anchor global 25-50km ensemble median toward 2.5km NBM terrain QPF/snowfall (75% weight)
+    # while preserving GEFS+IFS relative ensemble spread, and carry NBM freezing level out to 10d.
+    if not nbm_6h.empty and not glb_6h.empty:
+        nbm_map = nbm_6h.set_index("lead_hours")
+        nbm_w = 0.75
+        for lh, idx in glb_6h.groupby("lead_hours").groups.items():
+            if lh not in nbm_map.index:
+                continue
+            nbm_row = nbm_map.loc[lh]
+            if isinstance(nbm_row, pd.DataFrame):
+                nbm_row = nbm_row.iloc[0]
+            for col in ("snowfall_mm", "qpf_mm"):
+                nbm_val = float(nbm_row[col])
+                vals = glb_6h.loc[idx, col].to_numpy(dtype=np.float64)
+                med = float(np.median(vals))
+                target_med = nbm_w * nbm_val + (1.0 - nbm_w) * med
+                if med > 1.0 and (target_med / med) <= 5.0:
+                    scaled = vals * (target_med / med)
+                elif target_med > 0.0:
+                    # Global ensemble median is ~0 while NBM has mountain precip:
+                    # preserve member ranking with realistic ±35% spread around target_med.
+                    ranks = np.linspace(0.65, 1.35, len(vals))
+                    order = np.argsort(vals, kind="mergesort")
+                    scaled = np.empty_like(vals)
+                    scaled[order] = target_med * ranks
+                else:
+                    scaled = vals
+                glb_6h.loc[idx, col] = np.maximum(scaled, 0.0)
+            glb_6h.loc[idx, "snow_level_m"] = float(nbm_row["snow_level_m"])
+            if float(nbm_row["slr"]) > 1.0:
+                glb_6h.loc[idx, "slr"] = nbm_w * float(nbm_row["slr"]) + (1.0 - nbm_w) * glb_6h.loc[idx, "slr"]
+    elif not nbm_6h.empty and glb_6h.empty:
+        glb_6h = nbm_6h.copy()
+
     return reg_6h, glb_6h, feed_ages
