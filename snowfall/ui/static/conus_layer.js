@@ -1,5 +1,5 @@
 /**
- * Snowfall Studio: Full-USA CONUS WebGL2 TEXTURE_2D_ARRAY MapLibre custom layer.
+ * Snow Forecast: Full-USA CONUS WebGL2 TEXTURE_2D_ARRAY MapLibre custom layer.
  *
  * Uploads each grid's (frames, height, width, 4) RGBA8 blobs ONCE into a pair of
  * TEXTURE_2D_ARRAY textures (`snow_qpf` and `phase_env`). Scrubbing the timeline
@@ -29,7 +29,7 @@ const DEG = Math.PI / 180;
 const WEATHER_OPACITY = 0.78;
 const MAX_COLORS = 16;
 
-/* Color scales matching map.js / NWS Snowfall Studio palette exactly. */
+/* Color scales (NWS snowfall palette); `SCALES_LEGEND` draws them under the map. */
 const SNOW_BINS = [
   { min: 0.1, color: '#bdd7e7' },
   { min: 1, color: '#9ecae1' },
@@ -81,6 +81,19 @@ const PTYPE_COLORS = {
   rain: ['#d3eadd', '#6ee7b7', '#10b981', '#047857'],
   mix: ['#fbe3b5', '#f59e0b', '#ec4899', '#ec4899'],
   snow: ['#dbe8f8', '#93c5fd', '#2563eb', '#1e3a8a'],
+};
+
+const legend = (bins, labels) => bins.map((b) => ({ color: b.color, label: labels[b.min] }));
+
+/** A few labelled steps per layer, each label at the value where its color starts. */
+export const SCALES_LEGEND = {
+  snowfall: legend(SNOW_BINS, { 1: '1″', 6: '6″', 12: '12″', 24: '24″', 48: '48″' }),
+  prob6: legend(PROB_BINS, { 10: '10%', 25: '25%', 50: '50%', 75: '75%', 90: '90%' }),
+  slr: legend(SLR_BINS, { 2: 'Heavy', 10: '10:1', 12: '12:1', 15: '15:1', 18: 'Fluffy' }),
+  snowlevel: legend(LEVEL_BINS, { 2000: '2k ft', 4000: '4k', 6000: '6k', 10000: '10k' }),
+  precip: [['rain', 'Rain'], ['mix', 'Mix'], ['snow', 'Snow']].flatMap(([type, name], t) =>
+    PTYPE_COLORS[type].map((color, i) => ({ color, label: i ? '' : name, gap: t > 0 && i === 0 }))
+  ),
 };
 
 const MODE_CODES = {
@@ -289,7 +302,6 @@ uniform float u_northRad;
 uniform float u_latSpanRad;
 uniform int u_mode;
 uniform int u_percentile;
-uniform int u_accum;
 uniform float u_edgeFade;
 uniform float u_opacity;
 uniform int u_edgeCount;
@@ -350,7 +362,7 @@ void main() {
 
   vec4 color = vec4(0.0);
   if (u_mode == 0) {
-    float v = u_accum == 1 ? pickPercentile(snow) : pickPercentile(stepSnow);
+    float v = pickPercentile(snow);
     float feather = max(fwidth(v) * 0.75, 0.01);
     color = binColor(v, feather);
   } else if (u_mode == 1) {
@@ -414,7 +426,6 @@ uniform float u_northRad;
 uniform float u_latSpanRad;
 uniform int u_mode;
 uniform int u_percentile;
-uniform int u_accum;
 uniform float u_edgeFade;
 uniform float u_opacity;
 uniform int u_edgeCount;
@@ -458,7 +469,7 @@ void main() {
 
   vec4 color = vec4(0.0);
   if (u_mode == 0) {
-    float v = u_accum == 1 ? pickPercentile(snow) : pickPercentile(stepSnow);
+    float v = pickPercentile(snow);
     float feather = max(fwidth(v) * 0.75, 0.01);
     color = binColor(v, feather);
   } else if (u_mode == 1) {
@@ -625,13 +636,13 @@ function sampleGridFrame(entry, frameIdx, x0, y0, x1, y1, tx, ty, nx, ny, snowMa
 /* -------------------------------------------------------------------------- */
 
 export class ConusTextureArrayLayer {
-  constructor({ id = 'conus-weather-layer', manifest, onCorridorStatus = null, onGridLoaded = null }) {
+  constructor({ id, manifest, onGridLoaded, onGridError }) {
     this.id = id;
     this.type = 'custom';
     this.renderingMode = '2d';
     this.manifest = manifest;
-    this.onCorridorStatus = onCorridorStatus;
     this.onGridLoaded = onGridLoaded;
+    this.onGridError = onGridError;
 
     this.map = null;
     this.gl = null;
@@ -641,11 +652,9 @@ export class ConusTextureArrayLayer {
     this.buffer = null;
     this.matrix = new Float32Array(16);
 
-    this.visible = true;
     this.state = {
       mode: 'snowfall',
       percentile: 'p50',
-      accum: 'total',
       frame: 0,
     };
 
@@ -757,7 +766,6 @@ export class ConusTextureArrayLayer {
     const entry = this.grids.get(gridId);
     if (!entry || entry.status !== 'idle') return;
     entry.status = 'loading';
-    this.onCorridorStatus?.({ id: gridId, status: 'loading' });
 
     const version = this.manifest?.generated_at_utc || this.manifest?.cycle_id || '';
     Promise.all([fetchLayerBlob(gridId, 'snow_qpf', version), fetchLayerBlob(gridId, 'phase_env', version)])
@@ -768,14 +776,13 @@ export class ConusTextureArrayLayer {
         entry.phaseBuf = phaseData;
         entry.status = 'ready';
         entry.uploaded = false;
-        this.onCorridorStatus?.({ id: gridId, status: 'ready' });
-        this.onGridLoaded?.(gridId, entry);
+        this.onGridLoaded();
         this.map?.triggerRepaint();
       })
       .catch((error) => {
         console.warn(`CONUS grid "${gridId}" failed to load:`, error);
         entry.status = 'error';
-        this.onCorridorStatus?.({ id: gridId, status: 'error', error });
+        this.onGridError(gridId);
       });
   }
 
@@ -791,22 +798,10 @@ export class ConusTextureArrayLayer {
     }
   }
 
-  /** Fast path: updates ONLY `u_frame` and triggers a GPU redraw (0.00 ms CPU). */
-  setFrame(frame) {
-    this.state.frame = Math.max(0, frame);
-    this.map?.triggerRepaint();
-  }
-
   setState(next) {
     if (next.mode !== undefined) this.state.mode = next.mode;
     if (next.percentile !== undefined) this.state.percentile = next.percentile;
-    if (next.accum !== undefined) this.state.accum = next.accum;
     if (next.frame !== undefined) this.state.frame = Math.max(0, next.frame);
-    this.map?.triggerRepaint();
-  }
-
-  setVisible(on) {
-    this.visible = Boolean(on);
     this.map?.triggerRepaint();
   }
 
@@ -897,7 +892,7 @@ export class ConusTextureArrayLayer {
     return { gridId: entry.id, frames: out };
   }
 
-  /** Fast single-frame point sample for visible city/pass markers. */
+  /** One frame at (lat, lon), for the place pills. */
   samplePointAtFrame(lat, lon, frameIdx) {
     const entry = this._pickGrid(lat, lon);
     if (!entry) return null;
@@ -906,19 +901,6 @@ export class ConusTextureArrayLayer {
     const { x0, y0, x1, y1, tx, ty, nx, ny } = this._gridCoords(entry, lat, lon);
     const snowMax = this.manifest?.snow_max_in ?? 96;
     const s = sampleGridFrame(entry, f, x0, y0, x1, y1, tx, ty, nx, ny, snowMax);
-    let cumQpf = 0;
-    for (let t = 0; t <= f; t++) {
-      cumQpf += sampleGridFrame(entry, t, x0, y0, x1, y1, tx, ty, nx, ny, snowMax).qpf;
-    }
-    let stepP10 = s.p10;
-    let stepP50 = s.p50;
-    let stepP90 = s.p90;
-    if (f > 0) {
-      const prev = sampleGridFrame(entry, f - 1, x0, y0, x1, y1, tx, ty, nx, ny, snowMax);
-      stepP10 = Math.max(0, s.p10 - prev.p10);
-      stepP50 = Math.max(0, s.p50 - prev.p50);
-      stepP90 = Math.max(0, s.p90 - prev.p90);
-    }
     const sigma = Math.max(0.25, (s.p90 - s.p10) / 2.5631);
     const prob6 = 100 * (1 - normCdf((6 - s.p50) / sigma));
     return {
@@ -926,11 +908,6 @@ export class ConusTextureArrayLayer {
       cum_p10_in: s.p10,
       cum_p50_in: s.p50,
       cum_p90_in: s.p90,
-      step_qpf_in: s.qpf,
-      cum_qpf_in: cumQpf,
-      step_p10_in: stepP10,
-      step_p50_in: stepP50,
-      step_p90_in: stepP90,
       snow_level_ft: s.snowLevel,
       slr: s.slr,
       ptype: s.ptype,
@@ -1101,7 +1078,6 @@ export class ConusTextureArrayLayer {
 
     gl.uniform1i(u.u_mode, MODE_CODES[this.state.mode] ?? 0);
     gl.uniform1i(u.u_percentile, PERCENTILE_CODES[this.state.percentile] ?? 0);
-    gl.uniform1i(u.u_accum, this.state.accum === 'total' ? 1 : 0);
     gl.uniform1i(u.u_edgeCount, scale.edgeCount);
     gl.uniform1fv(u.u_edges, scale.edges);
     gl.uniform4fv(u.u_colors, scale.colors);
@@ -1124,7 +1100,7 @@ export class ConusTextureArrayLayer {
   }
 
   render(gl, args) {
-    if (!this.visible || !this.program) return;
+    if (!this.program) return;
 
     const isMatrix = Array.isArray(args) || ArrayBuffer.isView(args);
     const m = isMatrix ? args : args.defaultProjectionData?.mainMatrix ?? args.modelViewProjectionMatrix;
@@ -1160,8 +1136,4 @@ export class ConusTextureArrayLayer {
 
     gl.disableVertexAttribArray(0);
   }
-}
-
-export function createConusLayer(options) {
-  return new ConusTextureArrayLayer(options);
 }

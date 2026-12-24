@@ -163,7 +163,7 @@ def _full_step(init: str, lead: int, ptypes: tuple[str, str, str], risk: str) ->
 
 
 def _expand_step(init: str, row: list) -> dict:
-    """Inverse of the documented 19-element layout, mirroring app.js."""
+    """Inverse of the documented 19-element layout."""
     ptypes = ("snow", "mix", "rain")
     risks = ("low", "moderate", "high")
     lead, level, slr, ptype, rime, gust, hold = row[:7]

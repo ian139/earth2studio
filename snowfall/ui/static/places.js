@@ -1,6 +1,7 @@
 /**
  * Curated US winter cities and major mountain passes for snow.immemorized.com.
- * Sorted at runtime by `priority` (1 = highest) during map decluttering.
+ * `priority` (1 = highest) breaks ties when map pills compete for space.
+ * `basemapName` is the basemap's spelling where it differs from the pill's.
  */
 
 export const US_PLACES = [
@@ -47,7 +48,7 @@ export const US_PLACES = [
   { id: 'sacramento-ca', name: 'Sacramento', state: 'CA', lat: 38.5816, lon: -121.4944, elev_ft: 30, kind: 'city', priority: 2 },
   { id: 'reno-nv', name: 'Reno', state: 'NV', lat: 39.5296, lon: -119.8138, elev_ft: 4505, kind: 'city', priority: 1 },
   { id: 'truckee-ca', name: 'Truckee', state: 'CA', lat: 39.3280, lon: -120.1833, elev_ft: 5817, kind: 'city', priority: 2 },
-  { id: 'south-lake-tahoe-ca', name: 'S. Lake Tahoe', state: 'CA', lat: 38.9399, lon: -119.9772, elev_ft: 6237, kind: 'city', priority: 2 },
+  { id: 'south-lake-tahoe-ca', name: 'S. Lake Tahoe', basemapName: 'South Lake Tahoe', state: 'CA', lat: 38.9399, lon: -119.9772, elev_ft: 6237, kind: 'city', priority: 2 },
   { id: 'mammoth-lakes-ca', name: 'Mammoth Lakes', state: 'CA', lat: 37.6485, lon: -118.9721, elev_ft: 7880, kind: 'city', priority: 1 },
   { id: 'flagstaff-az', name: 'Flagstaff', state: 'AZ', lat: 35.1983, lon: -111.6513, elev_ft: 6910, kind: 'city', priority: 1 },
 
@@ -66,7 +67,7 @@ export const US_PLACES = [
   { id: 'denver-co', name: 'Denver', state: 'CO', lat: 39.7392, lon: -104.9903, elev_ft: 5280, kind: 'city', priority: 1 },
   { id: 'boulder-co', name: 'Boulder', state: 'CO', lat: 40.0150, lon: -105.2705, elev_ft: 5328, kind: 'city', priority: 2 },
   { id: 'aspen-co', name: 'Aspen', state: 'CO', lat: 39.1911, lon: -106.8175, elev_ft: 7908, kind: 'city', priority: 2 },
-  { id: 'steamboat-springs-co', name: 'Steamboat', state: 'CO', lat: 40.4850, lon: -106.8317, elev_ft: 6732, kind: 'city', priority: 2 },
+  { id: 'steamboat-springs-co', name: 'Steamboat', basemapName: 'Steamboat Springs', state: 'CO', lat: 40.4850, lon: -106.8317, elev_ft: 6732, kind: 'city', priority: 2 },
   { id: 'durango-co', name: 'Durango', state: 'CO', lat: 37.2753, lon: -107.8801, elev_ft: 6512, kind: 'city', priority: 2 },
   { id: 'santa-fe-nm', name: 'Santa Fe', state: 'NM', lat: 35.6870, lon: -105.9378, elev_ft: 7199, kind: 'city', priority: 1 },
   { id: 'cheyenne-wy', name: 'Cheyenne', state: 'WY', lat: 41.1400, lon: -104.8202, elev_ft: 6062, kind: 'city', priority: 2 },

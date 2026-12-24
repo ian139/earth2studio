@@ -1,11 +1,12 @@
 /**
- * Snowfall Studio: resort card charts and the forecast helpers shared with the map.
+ * Point card charts and the forecast helpers shared with the map.
  *
- *  - renderCrossSection: snow level against base / mid / summit elevation
- *  - renderPlume: cumulative P10–P50–P90 snowfall with 6 h increments
+ *  - renderSnowChart: cumulative snowfall, expected line inside its low-high range
+ *  - renderRainSnowChart: where rain turns to snow against the point's elevation
  *
- * Both charts return `{ updateStep(index), destroy() }` so the global time
- * slider can move their scrubber without a re-render.
+ * Both take the point's `frames` (one per forecast time step) and return
+ * `{ updateStep(index), destroy() }` so the time bar can move their scrubber
+ * without a re-render.
  */
 
 const NS = 'http://www.w3.org/2000/svg';
@@ -16,15 +17,12 @@ const MARGIN = { l: 30, r: 8, t: 8, b: 20 };
 /** Half-width of the rain-to-snow transition around the snow level. */
 export const MIX_HALF_FT = 350;
 
-export const BANDS = ['base', 'mid', 'summit'];
-export const PERCENTILE_KEYS = { p10: 'p10_in', p50: 'p50_in', p90: 'p90_in' };
-
-/** Forecast windows with published totals, and the lead hour at which each ends. */
-export const TOTAL_WINDOWS = [
-  { key: '24h', lead: 24, label: '24 h' },
-  { key: '72h', lead: 72, label: '72 h' },
-  { key: '7d', lead: 168, label: '7 days' },
-  { key: '11d', lead: 264, label: '11 days' },
+/** Totals shown on the point card, each ending at a lead hour. */
+export const TOTALS = [
+  { lead: 24, label: '1 day' },
+  { lead: 72, label: '3 days' },
+  { lead: 168, label: '7 days' },
+  { lead: 264, label: '11 days' },
 ];
 
 const PRECIP_COLOR = {
@@ -65,68 +63,13 @@ export function normalizePtype(value) {
   return 'unknown';
 }
 
-const cumulativeCache = new WeakMap();
-
-/**
- * Cumulative snowfall after each timeline step, as `{p10,p50,p90}[band][step]`.
- *
- * Percentiles do not add: summing 6 h P90s overstates an 11-day P90 several
- * times over. The published window totals are computed from ensemble sums, so
- * the curve is pinned to them at 24 h / 72 h / 7 d / 11 d and the 6 h values
- * only set its shape in between.
- */
-export function cumulativeSeries(resort) {
-  const cached = cumulativeCache.get(resort);
-  if (cached) return cached;
-  const leads = resort.timeline.map((s) => s.lead_hours);
-  const out = {};
-  for (const [pct, key] of Object.entries(PERCENTILE_KEYS)) {
-    out[pct] = {};
-    for (const band of BANDS) {
-      const increments = resort.timeline.map((s) => Math.max(0, toNum(s[band]?.[key]) ?? 0));
-      const totals = resort.elevations?.[band]?.totals ?? {};
-      const curve = new Float32Array(leads.length);
-      let start = 0;
-      let reached = 0;
-      for (const win of TOTAL_WINDOWS) {
-        let end = start;
-        while (end < leads.length && leads[end] <= win.lead) end++;
-        if (end === start) continue;
-        let raw = 0;
-        for (let i = start; i < end; i++) raw += increments[i];
-        const target = Math.max(reached, toNum(totals[win.key]?.[key]) ?? reached + raw);
-        const gain = target - reached;
-        let run = 0;
-        for (let i = start; i < end; i++) {
-          run += raw > 0 ? increments[i] / raw : 1 / (end - start);
-          curve[i] = reached + gain * run;
-        }
-        reached = target;
-        start = end;
-      }
-      out[pct][band] = curve;
-    }
+/** The last frame at or before `lead`. */
+export function frameAt(frames, lead) {
+  let best = frames[0];
+  for (const f of frames) {
+    if (f.lead_hours <= lead) best = f;
   }
-  // Members peak at different hours, so the pinned curves can cross mid-window.
-  for (const band of BANDS) {
-    const { p10, p50, p90 } = out;
-    for (let i = 0; i < leads.length; i++) {
-      p10[band][i] = Math.min(p10[band][i], p50[band][i]);
-      p90[band][i] = Math.max(p90[band][i], p50[band][i]);
-    }
-  }
-  cumulativeCache.set(resort, out);
-  return out;
-}
-
-/** Index of the resort's own step at `lead`, or -1 beyond its forecast horizon. */
-export function stepIndexAt(resort, lead) {
-  return resort.timeline.findIndex((s) => s.lead_hours === lead);
-}
-
-/** Snow level in feet, or null when the models gave none. */
-export function snowLevelAt(step) {
-  return toNum(step?.snow_level_ft);
+  return best;
 }
 
 /**
@@ -134,40 +77,47 @@ export function snowLevelAt(step) {
  *
  * The payload's snow level is the models' freezing level, but snow survives
  * well below it. The line is therefore moved just far enough to agree with the
- * forecast type at base / mid / summit, which the snow amounts also follow.
+ * forecast type at the point's elevation, which the snow amounts also follow.
  */
-export function rainSnowLine(resort, step) {
-  const level = snowLevelAt(step);
-  if (level === null) return null;
-  if ((resort.base_ft ?? 0) <= 0 && (resort.summit_ft ?? 0) <= 0) return level;
-  let lo = -Infinity;
-  let hi = Infinity;
-  for (const band of BANDS) {
-    const ft = resort[`${band}_ft`];
-    const ptype = normalizePtype(step[band]?.precip_type);
-    if (ptype === 'snow') hi = Math.min(hi, ft - MIX_HALF_FT);
-    if (ptype === 'rain') lo = Math.max(lo, ft + MIX_HALF_FT);
-    if (ptype === 'mix') {
-      lo = Math.max(lo, ft - MIX_HALF_FT);
-      hi = Math.min(hi, ft + MIX_HALF_FT);
-    }
-  }
-  // Bands closer together than the mix zone cannot all be matched; split the difference.
-  return lo > hi ? (lo + hi) / 2 : clamp(level, lo, hi);
+function rainSnowLine(elevFt, frame) {
+  const level = toNum(frame.snow_level_ft);
+  if (level === null || elevFt <= 0) return level;
+  const ptype = normalizePtype(frame.ptype);
+  if (ptype === 'snow') return Math.min(level, elevFt - MIX_HALF_FT);
+  if (ptype === 'rain') return Math.max(level, elevFt + MIX_HALF_FT);
+  if (ptype === 'mix') return clamp(level, elevFt - MIX_HALF_FT, elevFt + MIX_HALF_FT);
+  return level;
 }
 
-export function regionTimeZone(region) {
-  return region === 'wasatch' ? 'America/Denver' : 'America/New_York';
+const WHEN_FORMAT = new Intl.DateTimeFormat('en-US', {
+  weekday: 'short', month: 'short', day: 'numeric', hour: 'numeric',
+});
+const LONG_DAY = new Intl.DateTimeFormat('en-US', { weekday: 'long' });
+
+/**
+ * A time in the viewer's own zone: "Sat 7 PM", or "Sun Jan 3" once the weekday
+ * alone would be ambiguous. `long` spells the day out and keeps the hour;
+ * `clock` drops the day when it is today.
+ */
+export function fmtWhen(date, style = 'short') {
+  const p = Object.fromEntries(WHEN_FORMAT.formatToParts(date).map((x) => [x.type, x.value]));
+  const time = `${p.hour} ${p.dayPeriod}`;
+  if (style === 'clock') return date.toDateString() === new Date().toDateString() ? time : `${p.weekday} ${time}`;
+  const far = date - Date.now() > 6 * 864e5;
+  if (style === 'long') {
+    return far ? `${p.weekday} ${p.month} ${p.day}, ${time}` : `${LONG_DAY.format(date)} ${time}`;
+  }
+  return far ? `${p.weekday} ${p.month} ${p.day}` : `${p.weekday} ${time}`;
 }
 
 /** Snow amount as a forecaster writes it: 0", T, 0.4", 11". */
 export function fmtSnow(value) {
   const n = toNum(value);
   if (n === null) return '—';
-  if (n < 0.005) return '0"';
-  if (n < 0.1) return 'T';
-  if (n < 0.95) return `${n.toFixed(1)}"`;
-  return `${Math.round(n)}"`;
+  if (n < 0.005) return '0″';
+  if (n < 0.1) return '<0.1″';
+  if (n < 0.95) return `${n.toFixed(1)}″`;
+  return `${Math.round(n)}″`;
 }
 
 export function fmtFt(value) {
@@ -243,13 +193,8 @@ function tipRow(label, value, color) {
 /* Chart frame: plot area, x axis, scrubber, hover and click                  */
 /* -------------------------------------------------------------------------- */
 
-function createFrame(container, { resort, maxLead, height, label, onSelectStep }) {
-  const limit = Number.isFinite(maxLead)
-    ? maxLead
-    : (resort.timeline[resort.timeline.length - 1]?.lead_hours ?? 72);
-  const entries = resort.timeline
-    .map((step, index) => ({ step, index, lead: step.lead_hours }))
-    .filter((e) => e.lead <= limit);
+function createFrame(container, { frames, height, label, onSelectStep }) {
+  const entries = frames.map((step, index) => ({ step, index, lead: step.lead_hours }));
 
   container.replaceChildren();
   const wrap = document.createElement('div');
@@ -289,13 +234,11 @@ function createFrame(container, { resort, maxLead, height, label, onSelectStep }
   const overlay = svgEl('g');
   svg.append(body, overlay);
 
-  const span = last - first;
-  const tickHours = span > 96 ? 72 : span > 48 ? 24 : 12;
-  for (let lead = tickHours; lead <= last; lead += tickHours) {
-    if (lead < first) continue;
+  for (const { lead } of TOTALS) {
+    if (lead < first || lead > last) continue;
     body.appendChild(svgEl('line', { x1: x(lead), x2: x(lead), y1: plot.y, y2: plot.bottom, class: 'c-grid' }));
     overlay.appendChild(
-      svgText(tickHours === 72 ? `${lead / 24}d` : `+${lead}h`, {
+      svgText(`${lead / 24}d`, {
         x: Math.min(x(lead), plot.right - 8),
         y: height - 5,
         'text-anchor': 'middle',
@@ -358,13 +301,8 @@ function createFrame(container, { resort, maxLead, height, label, onSelectStep }
       }
       hovered = entries.reduce((a, b) => (Math.abs(x(b.lead) - vx) < Math.abs(x(a.lead) - vx) ? b : a));
       moveHover(hovered, dotY(hovered));
-      const when = new Intl.DateTimeFormat('en-US', {
-        weekday: 'short',
-        hour: 'numeric',
-        timeZone: regionTimeZone(resort.region),
-        timeZoneName: 'short',
-      }).format(new Date(hovered.step.valid_end_utc));
-      tip.innerHTML = `<div class="tip-title">${escapeHtml(when)} · +${hovered.lead}h</div>${tipHtml(hovered)}`;
+      const when = fmtWhen(new Date(hovered.step.valid_time_utc));
+      tip.innerHTML = `<div class="tip-title">${escapeHtml(when)}</div>${tipHtml(hovered)}`;
       tip.hidden = false;
       const px = event.clientX - rect.left;
       const flip = px + tip.offsetWidth + 16 > rect.width;
@@ -392,24 +330,20 @@ const INERT_CHART = { updateStep() {}, destroy() {} };
 /* Rain / snow elevation cross-section                                        */
 /* -------------------------------------------------------------------------- */
 
-export function renderCrossSection(container, { resort, maxLead, activeStep, onSelectStep }) {
+export function renderRainSnowChart(container, { frames, elevFt, name, activeStep, onSelectStep }) {
   const frame = createFrame(container, {
-    resort,
-    maxLead,
-    height: 156,
-    label: `Rain/snow line against mountain elevation at ${resort.name}`,
+    frames,
+    height: 140,
+    label: `Where rain turns to snow, against the elevation of ${name}`,
     onSelectStep,
   });
   if (!frame) return INERT_CHART;
   const { entries, plot, x, body, overlay } = frame;
 
-  const line = (e) => rainSnowLine(resort, e.step);
+  const line = (e) => rainSnowLine(elevFt, e.step);
   const known = entries.filter((e) => line(e) !== null);
   const lines = known.map(line);
-  const singleElev = Math.abs((resort.summit_ft ?? 0) - (resort.base_ft ?? 0)) < 1;
-  const elevFt = resort.summit_ft ?? 0;
-  const elevRefs = singleElev ? (elevFt > 0 ? [elevFt] : []) : [resort.base_ft, resort.summit_ft];
-  const allVals = [...elevRefs, ...lines];
+  const allVals = elevFt > 0 ? [elevFt, ...lines] : lines;
   const minVal = allVals.length ? Math.min(...allVals) : 0;
   const maxVal = allVals.length ? Math.max(...allVals) : 4000;
   const lo = Math.max(0, Math.floor((minVal - 500) / 500) * 500);
@@ -440,132 +374,74 @@ export function renderCrossSection(container, { resort, maxLead, activeStep, onS
   for (let ft = Math.ceil(lo / step) * step; ft <= hi; ft += step) {
     frame.gridY(ft, y, ft === 0 ? '0' : `${ft / 1000}k`);
   }
-  if (singleElev) {
-    if (elevFt > 0) {
-      const yy = y(elevFt);
-      body.appendChild(svgEl('line', { x1: plot.x, x2: plot.right, y1: yy, y2: yy, class: 'c-ref' }));
-      overlay.appendChild(
-        svgText(fmtFt(elevFt), {
-          x: plot.right - 5,
-          y: Math.max(plot.y + 11, yy - 4),
-          'text-anchor': 'end',
-          class: 'c-ref-label',
-        })
-      );
-    }
-  } else {
-    for (const band of BANDS) {
-      const yy = y(resort[`${band}_ft`]);
-      body.appendChild(svgEl('line', { x1: plot.x, x2: plot.right, y1: yy, y2: yy, class: 'c-ref' }));
-      overlay.appendChild(
-        svgText(band[0].toUpperCase() + band.slice(1), {
-          x: plot.right - 5,
-          y: Math.max(plot.y + 11, yy - 4),
-          'text-anchor': 'end',
-          class: 'c-ref-label',
-        })
-      );
-    }
-  }
-  // Without a snow level, show the forecast type at each elevation instead.
-  const missing = entries.filter((e) => line(e) === null);
-  for (const e of missing) {
-    for (const band of BANDS) {
-      const yy = y(resort[`${band}_ft`]);
-      body.appendChild(
-        svgEl('line', {
-          x1: x(Math.max(entries[0].lead, e.lead - 6)),
-          x2: x(e.lead),
-          y1: yy,
-          y2: yy,
-          stroke: PRECIP_COLOR[normalizePtype(e.step[band]?.precip_type)],
-          'stroke-width': 4,
-        })
-      );
-    }
-  }
-  if (hasCurve) body.appendChild(svgEl('path', { d: linePath(curveAt(0)), class: 'c-level' }));
-  if (missing.length) {
+  if (elevFt > 0) {
+    const yy = y(elevFt);
+    body.appendChild(svgEl('line', { x1: plot.x, x2: plot.right, y1: yy, y2: yy, class: 'c-ref' }));
     overlay.appendChild(
-      svgText('Type only', { x: plot.right - 5, y: plot.y + 13, 'text-anchor': 'end', class: 'c-axis' })
+      svgText(`Ground ${fmtFt(elevFt)}`, {
+        x: plot.right - 5,
+        y: Math.max(plot.y + 11, yy - 4),
+        'text-anchor': 'end',
+        class: 'c-ref-label',
+      })
     );
   }
+  if (hasCurve) body.appendChild(svgEl('path', { d: linePath(curveAt(0)), class: 'c-level' }));
 
   return frame.finish({
     activeStep,
     dotY: (e) => (line(e) === null ? null : y(line(e))),
-    tipHtml: ({ step: s }) =>
-      tipRow('Rain/snow line', fmtFt(rainSnowLine(resort, s))) +
-      BANDS.slice()
-        .reverse()
-        .map((band) => {
-          const ptype = normalizePtype(s[band]?.precip_type);
-          return tipRow(band[0].toUpperCase() + band.slice(1), ptype, PRECIP_COLOR[ptype]);
-        })
-        .join(''),
+    tipHtml: (e) => {
+      const ptype = normalizePtype(e.step.ptype);
+      return (
+        tipRow('Rain below', fmtFt(line(e))) +
+        tipRow('Falling', ptype === 'unknown' ? 'nothing' : ptype, PRECIP_COLOR[ptype])
+      );
+    },
   });
 }
 
 /* -------------------------------------------------------------------------- */
-/* Snowfall plume                                                             */
+/* Snowfall                                                                   */
 /* -------------------------------------------------------------------------- */
 
-export function renderPlume(container, { resort, band, maxLead, activeStep, onSelectStep }) {
+/** Running totals never fall, though independent percentile samples can dip slightly. */
+function rising(frames, key) {
+  let top = 0;
+  return frames.map((f) => (top = Math.max(top, f[key])));
+}
+
+export function renderSnowChart(container, { frames, name, activeStep, onSelectStep }) {
   const frame = createFrame(container, {
-    resort,
-    maxLead,
+    frames,
     height: 146,
-    label: `Cumulative P10, P50 and P90 snowfall at ${resort.name}, ${band}`,
+    label: `Snow adding up over time at ${name}: expected amount with its low to high range`,
     onSelectStep,
   });
   if (!frame) return INERT_CHART;
   const { entries, plot, x, body } = frame;
 
-  const series = cumulativeSeries(resort);
-  const at = (pct, e) => series[pct][band][e.index];
-  const increment = (e) => Math.max(0, toNum(e.step[band]?.p50_in) ?? 0);
+  const [low, mid, high] = ['cum_p10_in', 'cum_p50_in', 'cum_p90_in'].map((key) => rising(frames, key));
 
-  const peak = Math.max(1, ...entries.map((e) => Math.max(at('p90', e), increment(e))));
+  const peak = Math.max(1, high[high.length - 1], mid[mid.length - 1]);
   const step = niceStep(peak, 3);
   const top = Math.ceil(peak / step - 1e-9) * step;
   const y = (inches) => plot.y + (1 - inches / top) * plot.h;
   for (let v = 0; v <= top + 1e-9; v += step) {
-    frame.gridY(v, y, `${Number(v.toFixed(2))}"`);
+    frame.gridY(v, y, `${Number(v.toFixed(2))}″`);
   }
 
-  const barW = clamp((plot.w / entries.length) * 0.6, 1.5, 9);
-  for (const e of entries) {
-    const inc = increment(e);
-    if (inc < 0.005) continue;
-    body.appendChild(
-      svgEl('rect', {
-        x: x(e.lead) - barW / 2,
-        y: y(inc),
-        width: barW,
-        height: plot.bottom - y(inc),
-        rx: 1,
-        fill: PRECIP_COLOR[normalizePtype(e.step[band]?.precip_type)],
-        class: 'c-bar',
-      })
-    );
-  }
-
-  const curve = (pct) => entries.map((e) => [x(e.lead), y(at(pct, e))]);
+  const curve = (values) => entries.map((e) => [x(e.lead), y(values[e.index])]);
   body.append(
-    svgEl('path', { d: ribbonPath(curve('p90'), curve('p10')), class: 'c-fan' }),
-    svgEl('path', { d: linePath(curve('p50')), class: 'c-median' })
+    svgEl('path', { d: ribbonPath(curve(high), curve(low)), class: 'c-fan' }),
+    svgEl('path', { d: linePath(curve(mid)), class: 'c-median' })
   );
 
   return frame.finish({
     activeStep,
-    dotY: (e) => y(at('p50', e)),
-    tipHtml: (e) => {
-      const ptype = normalizePtype(e.step[band]?.precip_type);
-      return (
-        tipRow('P50 total', `${at('p50', e).toFixed(1)}"`, '#1d4ed8') +
-        tipRow('P10–P90', `${at('p10', e).toFixed(1)}–${at('p90', e).toFixed(1)}"`, '#bfdbfe') +
-        tipRow('This 6 h', `${increment(e).toFixed(1)}"`, PRECIP_COLOR[ptype])
-      );
-    },
+    dotY: (e) => y(mid[e.index]),
+    tipHtml: ({ index }) =>
+      tipRow('Expected', fmtSnow(mid[index]), '#1d4ed8') +
+      tipRow('Range', `${fmtSnow(low[index])}–${fmtSnow(high[index])}`, '#bfdbfe'),
   });
 }

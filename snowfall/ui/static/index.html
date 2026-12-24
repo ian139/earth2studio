@@ -4,21 +4,11 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
   <meta name="theme-color" content="#f4f5f7" />
-  <meta name="description" content="Snowfall, rain/snow line, snow level and snow ratio forecast maps for the Green Mountains and the Wasatch." />
-  <title>Snowfall Studio</title>
-  <!-- Runs before any stylesheet so the data requests are never blocked on CSS. -->
+  <meta name="description" content="How much snow is coming, and when: a snow forecast map for the USA and southern Canada." />
+  <title>Snow Forecast</title>
+  <!-- Runs before any stylesheet so the data request is never blocked on CSS. -->
   <script>
-    window.__PREFETCH = {
-      conusManifest: fetch('/api/conus/manifest')
-        .then((r) => (r.ok ? r.json() : null))
-        .catch(() => null),
-      bundle: fetch('/api/bundle-fast')
-        .then((r) => (r.ok ? r.json() : fetch('/api/bundle').then((x) => (x.ok ? x.json() : null))))
-        .catch(() => null),
-      dem_green_mountains: fetch('/api/dem/green_mountains')
-        .then((r) => (r.ok ? r.json() : null))
-        .catch(() => null),
-    };
+    window.__manifest = fetch('/api/conus/manifest').then((r) => (r.ok ? r.json() : null)).catch(() => null);
   </script>
   <link rel="preconnect" href="https://tiles.openfreemap.org" crossorigin />
   <link rel="preconnect" href="https://s3.amazonaws.com" crossorigin />
@@ -37,60 +27,32 @@
 <body>
   <main id="map" aria-label="Forecast map"></main>
 
-  <header class="surface header">
-    <div class="header-top">
-      <div>
-        <h1 id="layer-title">Expected Snowfall</h1>
-        <p class="header-sub"><span id="valid-window">Loading forecast…</span><span id="issued"></span></p>
-      </div>
-      <div class="chips" id="snow-options">
-        <div class="pills is-small" id="percentile-switch" role="group" aria-label="Percentile">
-          <button type="button" data-value="p50" title="Middle of the ensemble">P50</button>
-          <button type="button" data-value="p10" title="Low end: 9 in 10 chance of more">P10</button>
-          <button type="button" data-value="p90" title="High end: 1 in 10 chance of more">P90</button>
-        </div>
-        <div class="pills is-small" id="accum-switch" role="group" aria-label="Accumulation">
-          <button type="button" data-value="total">Cumulative</button>
-          <button type="button" data-value="step">6h Step</button>
-        </div>
-      </div>
+  <header class="surface header" id="header">
+    <div>
+      <h1 id="layer-title">Expected snowfall</h1>
+      <p class="header-sub" id="valid-window">Loading forecast…</p>
     </div>
-    <nav class="header-nav" aria-label="Map controls">
-      <div class="pills" id="mode-switch" role="group" aria-label="Map layer">
-        <button type="button" data-value="snowfall">Snowfall</button>
-        <button type="button" data-value="precip">Rain / Snow</button>
-        <button type="button" data-value="snowlevel">Snow Level</button>
-        <button type="button" data-value="slr">SLR</button>
-        <button type="button" data-value="prob6">P ≥ 6"</button>
-      </div>
-      <span class="rule" aria-hidden="true"></span>
-      <div class="pills" id="region-switch" role="group" aria-label="Region">
-        <button type="button" data-value="green_mountains">Green Mtns</button>
-        <button type="button" data-value="wasatch">Wasatch</button>
-      </div>
-      <div class="pills" id="conus-camera-switch" role="group" aria-label="Camera region" hidden>
-        <button type="button" data-value="usa">USA</button>
-        <button type="button" data-value="pnw">PNW</button>
-        <button type="button" data-value="sierra">Sierra</button>
-        <button type="button" data-value="wasatch">Wasatch</button>
-        <button type="button" data-value="rockies">Rockies</button>
-        <button type="button" data-value="northeast">Northeast</button>
-      </div>
-    </nav>
+    <button type="button" class="layer-button" id="layer-button" aria-haspopup="dialog" aria-expanded="false" disabled>Layer</button>
   </header>
 
-  <div class="surface utility">
-    <div class="pills is-small" id="target-switch" role="group" aria-label="Map pins" hidden>
-      <button type="button" data-value="places">Places</button>
-      <button type="button" data-value="resorts">Resorts</button>
+  <dialog class="menu" id="menu" aria-label="Map layer">
+    <div id="layer-options" role="radiogroup" aria-label="Layer">
+      <button type="button" role="radio" data-value="snowfall"><b>Snowfall</b><span>How much snow piles up</span></button>
+      <button type="button" role="radio" data-value="precip"><b>Rain or snow</b><span>What is falling, and how hard</span></button>
+      <button type="button" role="radio" data-value="prob6"><b>Chance of 6″+</b><span>Odds of at least 6 inches</span></button>
+      <button type="button" role="radio" data-value="snowlevel"><b>Snow level</b><span>Height where rain turns to snow</span></button>
+      <button type="button" role="radio" data-value="slr"><b>Snow ratio</b><span>Heavy, wet snow or light, fluffy snow</span></button>
     </div>
-    <a class="text-pill ski-link" id="ski-tracker-link" href="https://ski.immemorized.com/" target="_blank" rel="noopener" hidden>Ski Tracker ↗</a>
-    <button type="button" class="text-pill" id="scorecard-open">Scorecard</button>
-    <button type="button" class="text-pill" id="stations-toggle" aria-pressed="false">Stations</button>
-    <span class="calibration" id="calibration"></span>
-  </div>
-
-  <aside class="surface colorbar" id="colorbar" aria-label="Color scale"></aside>
+    <div class="amount" id="amount">
+      <div class="pills" id="amount-options" role="radiogroup" aria-label="Snowfall amount">
+        <button type="button" role="radio" data-value="p10">Low</button>
+        <button type="button" role="radio" data-value="p50">Expected</button>
+        <button type="button" role="radio" data-value="p90">High</button>
+      </div>
+      <p id="amount-note"></p>
+    </div>
+    <a class="ski-link" href="https://ski.immemorized.com/" target="_blank" rel="noopener">Ski resorts ↗</a>
+  </dialog>
 
   <section class="surface card" id="card" aria-labelledby="card-name" tabindex="-1" hidden>
     <div class="card-head">
@@ -98,61 +60,46 @@
         <h2 id="card-name"></h2>
         <p id="card-sub"></p>
       </div>
-      <button type="button" class="close" id="card-close" aria-label="Close resort details">×</button>
+      <button type="button" class="close" id="card-close" aria-label="Close forecast">×</button>
     </div>
-    <div class="bands" id="card-bands" role="group" aria-label="Elevation band for the snowfall plume"></div>
-    <div class="point-windows" id="card-windows" aria-label="Point snowfall windows" hidden></div>
-    <dl class="facts" id="card-facts"></dl>
-    <div class="chart-head">
-      <h3>Rain / snow line</h3>
-      <span class="chart-key" id="cross-range"></span>
+    <div id="card-body">
+      <h3>Snow from now</h3>
+      <dl class="totals" id="card-totals"></dl>
+      <p class="hint">Small numbers and shading show the low to high range.</p>
+      <div id="card-snow"></div>
+      <details id="card-details">
+        <summary>Details</summary>
+        <dl class="facts" id="card-facts"></dl>
+        <h3>Where rain turns to snow</h3>
+        <div id="card-cross"></div>
+      </details>
     </div>
-    <div id="card-cross"></div>
-    <div class="chart-head">
-      <h3 id="plume-title"></h3>
-      <span class="chart-key"><i class="key-fan"></i>P10–P90<i class="key-line"></i>P50</span>
-    </div>
-    <div id="card-plume"></div>
   </section>
 
-  <div class="surface timebar">
-    <button type="button" class="play" id="play" aria-label="Play forecast" aria-pressed="false" disabled>
+  <div class="surface timebar" id="timebar" hidden>
+    <ol class="scale" id="scale"></ol>
+    <button type="button" class="play" id="play" aria-label="Play forecast" aria-pressed="false">
       <svg viewBox="0 0 24 24" aria-hidden="true">
         <path class="icon-play" d="M9 6.5v11l9-5.5z" />
         <path class="icon-pause" d="M8 6.5h3v11H8zM13 6.5h3v11h-3z" />
       </svg>
     </button>
-    <div class="time-main">
-      <div class="time-row">
-        <output id="time-label" for="time-slider">—</output>
-        <div class="pills is-small" id="jump-switch" role="group" aria-label="Jump to lead time">
-          <button type="button" data-value="24">24h</button>
-          <button type="button" data-value="72">72h</button>
-          <button type="button" data-value="168">7d</button>
-          <button type="button" data-value="264">11d</button>
-        </div>
-      </div>
-      <input type="range" id="time-slider" min="0" max="0" step="1" value="0" aria-label="Forecast time" disabled />
+    <output id="time-label" for="time-slider"></output>
+    <div class="pills" id="jumps" role="group" aria-label="Jump ahead">
+      <button type="button" data-value="24">1 day</button>
+      <button type="button" data-value="72">3 days</button>
+      <button type="button" data-value="168">7 days</button>
+      <button type="button" data-value="264">11 days</button>
     </div>
+    <input type="range" id="time-slider" min="0" max="0" step="1" value="0" aria-label="Forecast time" />
   </div>
 
-  <dialog class="scorecard" id="scorecard" aria-labelledby="scorecard-title">
-    <div class="card-head">
-      <div>
-        <h2 id="scorecard-title">Scorecard</h2>
-        <p id="scorecard-sub"></p>
-      </div>
-      <button type="button" class="close" id="scorecard-close" aria-label="Close scorecard">×</button>
-    </div>
-    <div id="scorecard-body"></div>
-  </dialog>
-
-  <div class="surface notice" id="notice" role="status" hidden>
+  <div class="surface notice" id="notice" role="alert" hidden>
     <span id="notice-text"></span>
-    <button type="button" class="text-pill is-solid" id="notice-retry" hidden>Retry</button>
+    <button type="button" class="retry" id="notice-retry">Retry</button>
   </div>
 
-  <noscript>Snowfall Studio needs JavaScript to draw the forecast map.</noscript>
+  <noscript>The snow forecast map needs JavaScript.</noscript>
 
   <script src="./vendor/maplibre-gl.js?v=4.7.1"></script>
   <!-- document.write keeps the fallback parser-blocking: map.js reads window.maplibregl as it loads. -->
