@@ -490,6 +490,19 @@ def issue_live_forecast(init_ymd: str | None = None, *, version: str = "v2") -> 
     return out_path
 
 
+def _forecast_crps(g: pd.DataFrame, prefix: str, point_col: str) -> np.ndarray:
+    """CRPS of one forecast in an archived snapshot, which also holds the raw model's ``snow_*`` columns."""
+    return _compute_crps_array(
+        pd.DataFrame(
+            {
+                "obs_snow_in": g["obs_snow_in"],
+                "snow_in": g[point_col],
+                **{f"snow_p{q}_in": g[f"{prefix}_p{q}_in"] for q in (10, 50, 90)},
+            }
+        )
+    )
+
+
 def score_prospective(*, version: str = "v2") -> pd.DataFrame:
     """Score matured prospective forecasts for a single version (never mixing v1 and v2)."""
     _, _, fc_dir, out_csv = _paths_for_version(version)
@@ -563,8 +576,8 @@ def score_prospective(*, version: str = "v2") -> pd.DataFrame:
         g = g[np.isfinite(g["obs_snow_in"])]
         if g.empty:
             continue
-        c_rt = _compute_crps_array(g.rename(columns={"routed_snow_in": "snow_in", "routed_p10_in": "snow_p10_in", "routed_p50_in": "snow_p50_in", "routed_p90_in": "snow_p90_in"}))
-        c_er = _compute_crps_array(g.rename(columns={"nbm_total_in": "snow_in", "nbm_err_p10_in": "snow_p10_in", "nbm_err_p50_in": "snow_p50_in", "nbm_err_p90_in": "snow_p90_in"}))
+        c_rt = _forecast_crps(g, "routed", "routed_snow_in")
+        c_er = _forecast_crps(g, "nbm_err", "nbm_total_in")
         c_nb = np.abs(g["nbm_total_in"].to_numpy() - g["obs_snow_in"].to_numpy())
         rec: dict[str, object] = {
             "model_version": version,
@@ -577,11 +590,7 @@ def score_prospective(*, version: str = "v2") -> pd.DataFrame:
             "skill_vs_nbm_err": round(1.0 - float(c_rt.sum() / c_er.sum()), 4) if c_er.sum() > 0 else None,
         }
         if has_site and g["site_p50_in"].notna().all():
-            c_sc = _compute_crps_array(
-                g.assign(snow_in=g["site_p50_in"]).rename(
-                    columns={"site_p10_in": "snow_p10_in", "site_p50_in": "snow_p50_in", "site_p90_in": "snow_p90_in"}
-                )
-            )
+            c_sc = _forecast_crps(g, "site", "site_p50_in")
             rec["crps_site_current"] = round(float(c_sc.mean()), 4)
             rec["skill_vs_site_current"] = round(1.0 - float(c_rt.sum() / c_sc.sum()), 4) if c_sc.sum() > 0 else None
             rec["skill_nbm_err_vs_site_current"] = round(1.0 - float(c_er.sum() / c_sc.sum()), 4) if c_sc.sum() > 0 else None

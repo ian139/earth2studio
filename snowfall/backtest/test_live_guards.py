@@ -68,3 +68,28 @@ def test_ifs_day_11_reads_control_run_from_either_stream(monkeypatch, has_cf: bo
     assert [r["lead_hours"] for r in rows] == list(live_forward._REQUIRED_LEADS["ifs"])
     day_11 = [u for u in urls if "-264h-" in u]
     assert len(day_11) == 1 and ("enfo" in day_11[0]) is has_cf
+
+
+def test_scores_each_forecast_from_its_own_columns(monkeypatch, tmp_path) -> None:
+    row: dict[str, object] = {
+        "station_id": "A", "region": "wasatch", "window_days": 1, "routed_model": "frozen_model_v2",
+        "init_time_utc": "2026-12-25T12:00:00Z", "valid_end_utc": "2026-12-26T12:00:00Z",
+        "nbm_total_in": 9.0,
+    }
+    # The routed forecast is exactly right; the others miss by 5, 2 and 3 inches.
+    for prefix, value in (("snow", 11.0), ("routed", 6.0), ("nbm_err", 4.0), ("site", 3.0)):
+        row |= {f"{prefix}_p{q}_in": value for q in (10, 50, 90)}
+    row |= {"snow_in": 11.0, "routed_snow_in": 6.0}
+    pd.DataFrame([row]).to_parquet(tmp_path / "20261225T12Z.parquet")
+    obs = pd.DataFrame(
+        {"station_id": ["A"], "valid_end_utc": ["2026-12-26T12:00:00Z"], "obs_snow_in": [6.0], "qc_passed": [True]}
+    )
+    stations = pd.DataFrame({"station_id": ["A"], "name": ["A"], "region": ["wasatch"], "elevation_ft": [7000.0]})
+    monkeypatch.setattr(live_forward, "_paths_for_version", lambda _: (None, None, tmp_path, tmp_path / "s.csv"))
+    monkeypatch.setattr(live_forward, "REPORTS_DIR", tmp_path)
+    monkeypatch.setattr(live_forward, "_load_all_stations", lambda: stations)
+    monkeypatch.setattr(live_forward, "fetch_station_ghcn", lambda *a, **k: ({}, obs))
+    monkeypatch.setattr(pd.Timestamp, "now", lambda tz=None: pd.Timestamp("2027-01-05T00:00Z"), raising=False)
+    s = live_forward.score_prospective(version="v2").iloc[0]
+    assert s.n_pairs == 1
+    assert (s.crps_routed, s.crps_nbm, s.crps_nbm_err, s.crps_site_current) == pytest.approx((0.0, 3.0, 2.0, 3.0))
