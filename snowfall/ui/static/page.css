@@ -1,0 +1,195 @@
+/*
+ * About and "not found" pages. styles.css is written for the full-screen map and
+ * stops the page from scrolling, so the few shared tokens are repeated here.
+ */
+
+:root {
+  --ground: #faf9f7;
+  --line: rgba(31, 27, 22, 0.11);
+  --ink: #111111;
+  --text: #1f1f1f;
+  --muted: #666666;
+  --accent: #9ecae1;
+  --accent-strong: #2b7cb3;
+  --accent-soft: rgba(158, 202, 225, 0.34);
+  --sans: 'Inter', system-ui, -apple-system, 'Segoe UI', sans-serif;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+[hidden] {
+  display: none !important;
+}
+
+body {
+  margin: 0;
+  background: var(--ground);
+  color: var(--text);
+  font: 400 14px/1.6 var(--sans);
+  -webkit-font-smoothing: antialiased;
+}
+
+main {
+  max-width: 680px;
+  margin: 0 auto;
+  padding: 32px max(24px, env(safe-area-inset-right)) calc(48px + env(safe-area-inset-bottom))
+    max(24px, env(safe-area-inset-left));
+}
+
+h1,
+h2,
+p,
+dl,
+dd {
+  margin: 0;
+}
+
+h1,
+h2 {
+  color: var(--ink);
+  font-weight: 500;
+  letter-spacing: -0.01em;
+  text-wrap: balance;
+}
+
+h1 {
+  font-size: 24px;
+  line-height: 1.25;
+}
+
+h2 {
+  font-size: 18px;
+  line-height: 1.35;
+}
+
+a {
+  color: inherit;
+  text-decoration-color: var(--accent-strong);
+  text-underline-offset: 3px;
+}
+
+a:hover {
+  color: var(--ink);
+  text-decoration-thickness: 2px;
+}
+
+::selection {
+  background: var(--accent-soft);
+  color: var(--ink);
+}
+
+:focus-visible {
+  outline: 2px solid var(--accent-strong);
+  outline-offset: 2px;
+}
+
+strong {
+  color: var(--ink);
+  font-weight: 500;
+}
+
+.pill {
+  display: inline-flex;
+  align-items: center;
+  min-height: 40px;
+  padding: 0 18px;
+  border-radius: 999px;
+  background: var(--ink);
+  color: var(--ground);
+  font-weight: 500;
+  text-decoration: none;
+}
+
+.pill:hover {
+  background: #333333;
+  color: var(--ground);
+}
+
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin: 24px 0 8px;
+}
+
+.logo {
+  flex: none;
+  width: 36px;
+  height: 36px;
+  border-radius: 9px;
+  box-shadow: 0 0 0 1px var(--line);
+}
+
+section {
+  margin-top: 32px;
+}
+
+section > * + * {
+  margin-top: 12px;
+}
+
+dl > div {
+  display: grid;
+  grid-template-columns: 140px minmax(0, 1fr);
+  gap: 4px 16px;
+  padding: 12px 0;
+  border-top: 1px solid var(--line);
+}
+
+dt {
+  font-weight: 500;
+}
+
+dd {
+  color: var(--muted);
+}
+
+footer {
+  margin-top: 40px;
+}
+
+/* Not found */
+
+.lost {
+  padding-top: 18vh;
+}
+
+.lost h1 {
+  margin-top: 16px;
+}
+
+.lost p {
+  margin-top: 8px;
+  color: var(--muted);
+}
+
+.lost nav {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 16px;
+  margin-top: 24px;
+}
+
+.lost nav a:not(.pill) {
+  display: inline-flex;
+  align-items: center;
+  min-height: 40px;
+}
+
+@media (max-width: 560px) {
+  main {
+    padding-top: 20px;
+    padding-inline: max(16px, env(safe-area-inset-left));
+  }
+
+  dl > div {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .lost {
+    padding-top: 12vh;
+  }
+}

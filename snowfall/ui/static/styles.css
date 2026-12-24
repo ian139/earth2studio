@@ -157,6 +157,32 @@ button:disabled {
   font-variant-numeric: tabular-nums;
 }
 
+.brand-name {
+  color: var(--text);
+  font-weight: 500;
+}
+
+.brand-name::after {
+  content: ' ·';
+}
+
+.header-actions {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 8px;
+}
+
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
 .layer-button {
   flex: none;
   min-height: 40px;
@@ -244,12 +270,33 @@ button:disabled {
   font-size: 12px;
 }
 
+.units {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 8px;
+  padding: 8px 4px 0 12px;
+  border-top: 1px solid var(--line);
+  color: var(--muted);
+  font-size: 12px;
+}
+
+#unit-options button {
+  min-height: 40px;
+}
+
 .links {
   display: flex;
+  flex-wrap: wrap;
   justify-content: space-between;
   margin-top: 8px;
   padding: 0 12px;
   border-top: 1px solid var(--line);
+}
+
+.links a[href='/about'] {
+  width: 100%;
 }
 
 .links a {
@@ -433,19 +480,72 @@ button:disabled {
   font-size: 12px;
 }
 
-.close {
+.card-actions {
+  position: relative;
+  display: flex;
   flex: none;
+  align-self: flex-start;
+  margin: -8px -8px 0 0;
+}
+
+.icon-button {
   width: 40px;
   height: 40px;
-  margin: -8px -8px 0 0;
+  padding: 0;
   border-radius: 50%;
   color: var(--muted);
+}
+
+.icon-button svg {
+  display: block;
+  width: 20px;
+  margin: auto;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.7;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.icon-button:hover {
+  background: var(--hover);
+}
+
+.close {
   font-size: 24px;
   line-height: 1;
 }
 
-.close:hover {
-  background: var(--hover);
+.card-head .share-note {
+  position: absolute;
+  top: 100%;
+  right: 0;
+  z-index: 3;
+  margin: 2px 0 0;
+  padding: 4px 10px;
+  border-radius: 9999px;
+  background: var(--ink);
+  color: #fff;
+  white-space: nowrap;
+}
+
+.resort-link {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 40px;
+  margin-top: 12px;
+  border: 1px solid var(--accent);
+  border-radius: 9999px;
+  background: var(--accent-soft);
+  color: var(--ink);
+  font-weight: 500;
+  text-decoration: none;
+}
+
+.resort-link:hover {
+  border-color: var(--accent-strong);
 }
 
 .card h3 {
@@ -478,6 +578,11 @@ button:disabled {
   margin: 3px 0 1px;
   font: 500 24px/1.15 var(--mono);
   letter-spacing: -0.06em;
+}
+
+.totals b span {
+  font-size: 12px;
+  letter-spacing: 0;
 }
 
 .totals small {
@@ -724,6 +829,38 @@ summary::after {
   font-family: var(--sans);
 }
 
+.map-placeholder {
+  position: fixed;
+  inset: 0;
+  z-index: 1;
+  background: var(--ground);
+  pointer-events: none;
+  transition: opacity 400ms, visibility 400ms;
+}
+
+.map-placeholder::after {
+  position: absolute;
+  inset: 0;
+  background: radial-gradient(60% 50% at 50% 45%, var(--accent-soft), transparent 70%);
+  animation: breathe 1.8s ease-in-out infinite alternate;
+  content: '';
+}
+
+.map-placeholder.is-gone {
+  visibility: hidden;
+  opacity: 0;
+}
+
+.map-placeholder.is-gone::after {
+  animation: none;
+}
+
+@keyframes breathe {
+  from {
+    opacity: 0.35;
+  }
+}
+
 .maplibregl-ctrl.maplibregl-ctrl-attrib,
 .maplibregl-ctrl.data-age {
   padding: 2px 8px;
@@ -815,8 +952,16 @@ summary::after {
   }
 
   .header {
-    gap: 14px;
+    gap: 8px;
     padding: 10px 10px 10px 12px;
+  }
+
+  .header-actions {
+    gap: 4px;
+  }
+
+  .layer-button {
+    padding: 8px 12px;
   }
 
   .header-brand {
@@ -830,7 +975,7 @@ summary::after {
   }
 
   .header h1 {
-    font-size: 24px;
+    font-size: 18px;
   }
 
   .timebar {
@@ -884,8 +1029,21 @@ summary::after {
   }
 }
 
+/* Small phones: the name takes its own line rather than widening the header. */
+@media (max-width: 480px) {
+  .brand-name {
+    display: block;
+  }
+
+  .brand-name::after {
+    content: none;
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
-  * {
+  *,
+  *::after {
+    animation: none !important;
     transition: none !important;
   }
 }

@@ -1,10 +1,11 @@
 /**
  * Cloudflare Worker for Snowfall Studio (snow.immemorized.com).
  *
- * Static UI assets (/, /styles.css, /app.js, /map.js, /charts.js) are served
- * directly from Cloudflare's edge via Workers Static Assets. Requests under
- * /api/* hit this Worker first so extensionless API endpoints map cleanly to
- * pre-built JSON files with explicit Content-Type and Cache-Control headers.
+ * Static UI assets (/about, /styles.css, /app.js, ...) are served directly from
+ * Cloudflare's edge via Workers Static Assets, unknown paths as 404.html.
+ * Requests under /api/* hit this Worker first so extensionless API endpoints map
+ * cleanly to pre-built JSON files with explicit Content-Type and Cache-Control
+ * headers. So does /, whose head tags name the place of a shared link (?p=, ?r=).
  * /vendor/* files are version-pinned, so they are cached for a year.
  */
 
@@ -189,6 +190,43 @@ async function handleConusRoute(request, url, env) {
   return jsonError("Not found", 404);
 }
 
+/** Head tags prebuilt for the place or resort in the address; null for a plain or unknown one. */
+async function shareTags(url, env) {
+  for (const kind of ["p", "r"]) {
+    const id = url.searchParams.get(kind);
+    if (!id || !SLUG_RE.test(id)) continue;
+    const resp = await env.ASSETS.fetch(new Request(new URL(`/share/${kind}/${id}.json`, url.origin)));
+    if (resp.ok) return resp.json();
+  }
+  return null;
+}
+
+async function serveHome(request, url, env) {
+  const tags = url.search && (request.method === "GET" || request.method === "HEAD")
+    ? await shareTags(url, env)
+    : null;
+  if (!tags) return env.ASSETS.fetch(request);
+
+  // Without the browser's validators: index.html can be unchanged while its tags are not.
+  const page = await env.ASSETS.fetch(new Request(new URL("/", url.origin), { method: request.method }));
+  const headers = new Headers(page.headers);
+  headers.delete("etag");
+  headers.delete("last-modified");
+  headers.set("cache-control", "public, max-age=300");
+
+  const content = (value) => ({ element: (el) => el.setAttribute("content", value) });
+  const rewriter = new HTMLRewriter()
+    .on("title", { element: (el) => el.setInnerContent(tags.title) })
+    .on('meta[name="description"]', content(tags.description))
+    .on('meta[property="og:title"]', content(tags.title))
+    .on('meta[property="og:description"]', content(tags.description))
+    .on('meta[property="og:url"]', content(tags.url))
+    .on('link[rel="canonical"]', { element: (el) => el.setAttribute("href", tags.canonical) });
+  // A publish whose cards failed leaves the home image in place.
+  if (tags.image) rewriter.on('meta[property="og:image"]', content(tags.image));
+  return rewriter.transform(new Response(page.body, { status: page.status, headers }));
+}
+
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
@@ -198,6 +236,8 @@ export default {
       const target = new URL(url.pathname + url.search, env.REDIRECT_ORIGIN);
       return Response.redirect(target.toString(), 302);
     }
+
+    if (url.pathname === "/") return serveHome(request, url, env);
 
     if (
       url.pathname === "/api/latest.json"

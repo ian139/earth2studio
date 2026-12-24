@@ -6,6 +6,16 @@
   <meta name="theme-color" content="#faf9f7" />
   <meta name="description" content="How much snow is coming, and when: a snow forecast map for the USA and southern Canada." />
   <title>Snow Forecast</title>
+  <link rel="canonical" href="https://snow.immemorized.com/" />
+  <meta property="og:type" content="website" />
+  <meta property="og:site_name" content="Snow Forecast" />
+  <meta property="og:title" content="Snow Forecast" />
+  <meta property="og:description" content="How much snow is coming, and when: a snow forecast map for the USA and southern Canada." />
+  <meta property="og:url" content="https://snow.immemorized.com/" />
+  <meta property="og:image" content="https://snow.immemorized.com/cards/home.png" />
+  <meta property="og:image:width" content="1200" />
+  <meta property="og:image:height" content="630" />
+  <meta name="twitter:card" content="summary_large_image" />
   <link rel="icon" href="./favicon.ico" sizes="48x48" />
   <link rel="icon" type="image/png" sizes="32x32" href="./favicon.png" />
   <link rel="icon" type="image/png" sizes="192x192" href="./icon-192.png" />
@@ -32,23 +42,31 @@
   <link rel="modulepreload" href="./charts.js" />
   <link rel="modulepreload" href="./conus_layer.js" />
   <link rel="modulepreload" href="./places.js" />
+  <link rel="modulepreload" href="./units.js" />
+  <link rel="modulepreload" href="./search.js" />
+  <link rel="modulepreload" href="./resorts.js" />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500&family=JetBrains+Mono:wght@500&display=swap" rel="stylesheet" media="print" onload="this.media='all'" />
   <noscript><link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500&family=JetBrains+Mono:wght@500&display=swap" rel="stylesheet" /></noscript>
   <link rel="stylesheet" href="./vendor/maplibre-gl.css?v=4.7.1" onerror="this.onerror=null;this.href='https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.css'" />
   <link rel="stylesheet" href="./styles.css" />
+  <link rel="stylesheet" href="./map.css" />
+  <link rel="stylesheet" href="./search.css" />
 </head>
 <body>
   <main id="map" aria-label="Forecast map"></main>
+  <div class="map-placeholder" id="map-placeholder" aria-hidden="true"></div>
 
   <header class="surface header" id="header">
     <div class="header-brand">
       <img class="brand-logo" src="./icon-192.png" alt="" width="36" height="36" />
       <div>
         <h1 id="layer-title">Expected snowfall</h1>
-        <p class="header-sub" id="valid-window">Loading forecast…</p>
+        <p class="header-sub"><span class="brand-name">Snow Forecast</span> <span id="valid-window">Loading forecast…</span></p>
       </div>
     </div>
-    <button type="button" class="layer-button" id="layer-button" aria-haspopup="dialog" aria-expanded="false" disabled>Layer</button>
+    <div class="header-actions" id="header-actions">
+      <button type="button" class="layer-button" id="layer-button" aria-haspopup="dialog" aria-expanded="false" disabled>Layer</button>
+    </div>
   </header>
 
   <dialog class="menu" id="menu" aria-label="Map layer">
@@ -57,7 +75,7 @@
       <button type="button" role="radio" data-value="precip"><b>Rain or snow</b><span>What is falling, and how hard</span></button>
       <button type="button" role="radio" data-value="prob6"><b>Chance of 6″+</b><span>Odds of at least 6 inches</span></button>
       <button type="button" role="radio" data-value="snowlevel"><b>Snow level</b><span>Height where rain turns to snow</span></button>
-      <button type="button" role="radio" data-value="slr"><b>Snow ratio</b><span>Heavy, wet snow or light, fluffy snow</span></button>
+      <button type="button" role="radio" data-value="slr"><b>Snow ratio</b><span>5 to 8 is heavy and wet, 10 average, 15+ light and dry</span></button>
     </div>
     <div class="amount" id="amount">
       <div class="pills" id="amount-options" role="radiogroup" aria-label="Snowfall amount">
@@ -67,7 +85,15 @@
       </div>
       <p id="amount-note"></p>
     </div>
-    <nav class="links" aria-label="Related sites">
+    <div class="units">
+      <span aria-hidden="true">Units</span>
+      <div class="pills" id="unit-options" role="radiogroup" aria-label="Units">
+        <button type="button" role="radio" data-value="imperial">Inches</button>
+        <button type="button" role="radio" data-value="metric">Centimeters</button>
+      </div>
+    </div>
+    <nav class="links" aria-label="More">
+      <a href="/about">About this forecast</a>
       <a href="https://ski.immemorized.com/" target="_blank" rel="noopener">Ski resorts ↗</a>
       <a href="https://www.immemorized.com/" target="_blank" rel="noopener">immemorized.com ↗</a>
     </nav>
@@ -79,12 +105,21 @@
         <h2 id="card-name"></h2>
         <p id="card-sub"></p>
       </div>
-      <button type="button" class="close" id="card-close" aria-label="Close forecast">×</button>
+      <div class="card-actions">
+        <button type="button" class="icon-button" id="card-share" aria-label="Share this forecast">
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M12 15V4M8 7.5 12 3.5l4 4M7 11H6v9h12v-9h-1" />
+          </svg>
+        </button>
+        <button type="button" class="icon-button close" id="card-close" aria-label="Close forecast">×</button>
+        <p class="share-note" id="share-note" hidden></p>
+      </div>
     </div>
+    <a class="resort-link" id="card-resort" target="_blank" rel="noopener" hidden>Lifts, trails and webcams <span aria-hidden="true">↗</span></a>
     <div id="card-body">
-      <h3>Snow from now</h3>
+      <h3>Expected snow</h3>
       <dl class="totals" id="card-totals"></dl>
-      <p class="hint">Small numbers and shading show the low to high range.</p>
+      <p class="hint"><span id="card-since"></span> Small numbers and shading show the low to high range.</p>
       <div id="card-snow"></div>
       <details id="card-details">
         <summary>Details</summary>
@@ -117,6 +152,8 @@
     <span id="notice-text"></span>
     <button type="button" class="retry" id="notice-retry">Retry</button>
   </div>
+
+  <p class="sr-only" id="announce" role="status"></p>
 
   <noscript>The snow forecast map needs JavaScript.</noscript>
 

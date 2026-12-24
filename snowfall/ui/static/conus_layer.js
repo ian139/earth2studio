@@ -5,9 +5,12 @@
  * TEXTURE_2D_ARRAY textures (`snow_qpf` and `phase_env`). Scrubbing the timeline
  * only updates `uniform float u_frame` with zero CPU texture re-uploads.
  *
- * At zoom >= 6.5, up to 6 high-resolution mountain corridors are fetched lazily
- * when they intersect the viewport and blended seamlessly over the CONUS base
- * with feathered edges. Falls back to WebGL1 2D texture slices if WebGL2 is
+ * `snow_qpf` is all the opening view needs. `phase_env` is several times larger
+ * and is fetched only once a layer or an open point card asks for it.
+ *
+ * Zoomed in (CORRIDOR_MIN_ZOOM), the high-resolution mountain corridors that fill
+ * a real part of the view are fetched and blended over the CONUS base with
+ * feathered edges. Falls back to WebGL1 2D texture slices if WebGL2 is
  * unavailable.
  */
 
@@ -23,7 +26,9 @@ export const CORRIDOR_IDS = [
   'canadian_rockies',
 ];
 
-export const CORRIDOR_MIN_ZOOM = 5.5;
+export const CORRIDOR_MIN_ZOOM = 6;
+/** A corridor is worth downloading once it covers this share of the view, or its middle. */
+const CORRIDOR_VIEW_SHARE = 0.12;
 
 const DEG = Math.PI / 180;
 const WEATHER_OPACITY = 0.78;
@@ -166,6 +171,17 @@ function buildQuad(bounds) {
     yNorth,
     mercSpan: yNorth - ySouth,
   };
+}
+
+function fillsView(gridBounds, viewBounds) {
+  const [[south, west], [north, east]] = gridBounds;
+  const { lat, lng } = viewBounds.getCenter();
+  if (pointInBounds(gridBounds, lat, lng)) return true;
+  const width = Math.min(east, viewBounds.getEast()) - Math.max(west, viewBounds.getWest());
+  const height = Math.min(north, viewBounds.getNorth()) - Math.max(south, viewBounds.getSouth());
+  if (width <= 0 || height <= 0) return false;
+  const view = (viewBounds.getEast() - viewBounds.getWest()) * (viewBounds.getNorth() - viewBounds.getSouth());
+  return width * height >= CORRIDOR_VIEW_SHARE * view;
 }
 
 function boundsIntersect(gridBounds, viewBounds) {
@@ -787,13 +803,16 @@ function sampleGridFrame(entry, frameIdx, x0, y0, x1, y1, tx, ty, nx, ny, snowMa
 /* -------------------------------------------------------------------------- */
 
 export class ConusTextureArrayLayer {
-  constructor({ id, manifest, onGridLoaded, onGridError }) {
+  constructor({ id, manifest, onGridLoaded, onGridError, onPhaseState }) {
     this.id = id;
     this.type = 'custom';
     this.renderingMode = '2d';
     this.manifest = manifest;
     this.onGridLoaded = onGridLoaded;
     this.onGridError = onGridError;
+    this.onPhaseState = onPhaseState;
+    /** 'ready' (nothing outstanding) | 'loading' | 'error' (failed, being retried) */
+    this.phaseState = 'ready';
 
     this.map = null;
     this.gl = null;
@@ -819,8 +838,9 @@ export class ConusTextureArrayLayer {
         isCorridor: gridId !== 'conus',
         status: 'idle', // idle | loading | ready | error
         phaseStatus: 'idle', // idle | loading | ready | error
-        snowData: null,
-        phaseData: null,
+        phaseFailures: 0,
+        phaseFailedAt: 0,
+        phaseRetry: null,
         snowBuf: null,
         phaseBuf: null,
         uploaded: false,
@@ -842,7 +862,7 @@ export class ConusTextureArrayLayer {
       });
     }
 
-    this._onMoveEnd = () => this.checkCorridors();
+    this._onMoveEnd = () => this._loadForView();
     this._onContextRestored = () => {
       if (!this.gl) return;
       this._initGL(this.gl);
@@ -871,18 +891,17 @@ export class ConusTextureArrayLayer {
     this.gl = gl;
     this._initGL(gl);
     map.on('moveend', this._onMoveEnd);
-    map.on('zoomend', this._onMoveEnd);
     map.on('webglcontextrestored', this._onContextRestored);
 
     // Eagerly fetch the CONUS overview grid once.
     this.preloadGrid('conus');
-    this.checkCorridors();
+    this._loadForView();
   }
 
   onRemove(map, gl) {
     map.off('moveend', this._onMoveEnd);
-    map.off('zoomend', this._onMoveEnd);
     map.off('webglcontextrestored', this._onContextRestored);
+    for (const entry of this.grids.values()) clearTimeout(entry.phaseRetry);
     if (gl) {
       for (const entry of this.grids.values()) this._deleteEntryTextures(gl, entry);
       if (this.buffer) gl.deleteBuffer(this.buffer);
@@ -929,19 +948,13 @@ export class ConusTextureArrayLayer {
     const version = this.manifest?.generated_at_utc || this.manifest?.cycle_id || '';
     const packing = this.manifest?.packing || '';
     fetchLayerBlob(gridId, 'snow_qpf', version, entry.meta, packing)
-      .then((snowData) => {
-        entry.snowData = snowData;
-        entry.snowBuf = snowData;
+      .then((data) => {
+        entry.snowBuf = data;
         entry.status = 'ready';
         entry.uploaded = false;
         this.onGridLoaded();
         this.map?.triggerRepaint();
-        if (this._needsPhase()) {
-          this.ensurePhaseLoaded(gridId);
-        } else if (gridId === 'conus') {
-          const schedule = typeof requestIdleCallback === 'function' ? requestIdleCallback : (fn) => setTimeout(fn, 1500);
-          schedule(() => this.ensurePhaseLoaded(gridId));
-        }
+        if (this._needsPhase()) this.ensurePhaseLoaded(gridId);
       })
       .catch((error) => {
         console.warn(`CONUS grid "${gridId}" failed to load:`, error);
@@ -952,47 +965,66 @@ export class ConusTextureArrayLayer {
 
   ensurePhaseLoaded(gridId) {
     const entry = this.grids.get(gridId);
-    if (!entry || entry.phaseStatus !== 'idle') return;
+    if (!entry || entry.phaseStatus === 'loading' || entry.phaseStatus === 'ready') return;
+    // A pan or a tap right after a failure waits for the scheduled retry.
+    if (entry.phaseStatus === 'error' && Date.now() - entry.phaseFailedAt < 1000) return;
+    clearTimeout(entry.phaseRetry);
     entry.phaseStatus = 'loading';
+    this._reportPhaseState();
     const version = this.manifest?.generated_at_utc || this.manifest?.cycle_id || '';
     const packing = this.manifest?.packing || '';
     fetchLayerBlob(gridId, 'phase_env', version, entry.meta, packing)
-      .then((phaseData) => {
-        entry.phaseData = phaseData;
-        entry.phaseBuf = phaseData;
+      .then((data) => {
+        entry.phaseBuf = data;
         entry.phaseStatus = 'ready';
         entry.phaseUploaded = false;
         entry.uploadedSlice0 = -1;
         entry.uploadedSlice1 = -1;
+        this._reportPhaseState();
         this.onGridLoaded();
         this.map?.triggerRepaint();
       })
       .catch((error) => {
         console.warn(`CONUS phase_env "${gridId}" failed to load:`, error);
         entry.phaseStatus = 'error';
+        entry.phaseFailedAt = Date.now();
+        const delay = Math.min(30_000, 2000 * 2 ** entry.phaseFailures++);
+        entry.phaseRetry = setTimeout(() => this.ensurePhaseLoaded(gridId), delay);
+        this._reportPhaseState();
       });
   }
 
-  checkCorridors() {
+  _reportPhaseState() {
+    const entries = [...this.grids.values()];
+    // 'error' holds through the retries, so a message about it does not flicker.
+    const state = entries.some((e) => e.phaseFailures && e.phaseStatus !== 'ready')
+      ? 'error'
+      : entries.some((e) => e.phaseStatus === 'loading')
+        ? 'loading'
+        : 'ready';
+    if (state === this.phaseState) return;
+    this.phaseState = state;
+    this.onPhaseState(state);
+  }
+
+  /** Fetch what the current view and layer need beyond the CONUS snow grid. */
+  _loadForView() {
+    const needsPhase = this._needsPhase();
+    if (needsPhase) this.ensurePhaseLoaded('conus');
     if (!this.map || this.map.getZoom() < CORRIDOR_MIN_ZOOM) return;
     const viewBounds = this.map.getBounds();
     for (const id of CORRIDOR_IDS) {
       const entry = this.grids.get(id);
-      if (!entry || entry.status !== 'idle') continue;
-      if (boundsIntersect(entry.meta.bounds, viewBounds)) {
-        this.preloadGrid(id);
-      }
+      if (!entry || !fillsView(entry.meta.bounds, viewBounds)) continue;
+      this.preloadGrid(id);
+      if (needsPhase) this.ensurePhaseLoaded(id);
     }
   }
 
   setState(next) {
-    if (next.mode !== undefined) {
+    if (next.mode !== undefined && next.mode !== this.state.mode) {
       this.state.mode = next.mode;
-      if (this._needsPhase(next.mode)) {
-        for (const entry of this.grids.values()) {
-          if (entry.status === 'ready') this.ensurePhaseLoaded(entry.id);
-        }
-      }
+      this._loadForView();
     }
     if (next.percentile !== undefined) this.state.percentile = next.percentile;
     if (next.frame !== undefined) this.state.frame = Math.max(0, next.frame);
@@ -1000,7 +1032,7 @@ export class ConusTextureArrayLayer {
   }
 
   /** Pick the highest-resolution loaded grid covering (lat, lon). */
-  _pickGrid(lat, lon, requirePhase = false) {
+  _pickGrid(lat, lon, requirePhase) {
     let best = null;
     let bestScore = -1;
     for (const entry of this.grids.values()) {
@@ -1042,15 +1074,15 @@ export class ConusTextureArrayLayer {
 
   /**
    * Bilinearly sample every forecast frame at (lat, lon) from the highest-resolution
-   * loaded grid covering that coordinate.
+   * loaded grid covering that coordinate. Snow amounts come first: until
+   * `phaseReady`, the fields from the second file are null and this call starts
+   * its download.
    */
   samplePoint(lat, lon) {
     const entry = this._pickGrid(lat, lon, false);
     if (!entry) return null;
-    if (!entry.phaseBuf) {
-      this.ensurePhaseLoaded(entry.id);
-      return null;
-    }
+    const phaseReady = entry.phaseBuf !== null;
+    if (!phaseReady) this.ensurePhaseLoaded(entry.id);
     const { frames } = entry.meta;
     const leads = this.manifest?.lead_hours ?? [];
     const validTimes = this.manifest?.valid_times_utc ?? [];
@@ -1079,21 +1111,21 @@ export class ConusTextureArrayLayer {
         step_p10_in: Math.max(0, s.p10 - prevP10),
         step_p50_in: Math.max(0, s.p50 - prevP50),
         step_p90_in: Math.max(0, s.p90 - prevP90),
-        snow_level_ft: s.snowLevel,
-        slr: s.slr,
-        ptype: s.ptype,
-        gust_mph: s.gust,
+        snow_level_ft: phaseReady ? s.snowLevel : null,
+        slr: phaseReady ? s.slr : null,
+        ptype: phaseReady ? s.ptype : null,
+        gust_mph: phaseReady ? s.gust : null,
       };
       prevP10 = s.p10;
       prevP50 = s.p50;
       prevP90 = s.p90;
     }
-    return { gridId: entry.id, frames: out };
+    return { gridId: entry.id, phaseReady, frames: out };
   }
 
   /** One frame at (lat, lon), for the place pills. */
   samplePointAtFrame(lat, lon, frameIdx) {
-    const entry = this._pickGrid(lat, lon);
+    const entry = this._pickGrid(lat, lon, this._needsPhase());
     if (!entry) return null;
     const maxFrame = Math.max(0, entry.meta.frames - 1);
     const f = Math.min(maxFrame, Math.max(0, Math.round(frameIdx)));
@@ -1145,25 +1177,23 @@ export class ConusTextureArrayLayer {
       return tex;
     };
 
-    if (!entry.uploaded && entry.snowData) {
-      if (entry.snowData.byteLength < expected) {
+    if (!entry.uploaded && entry.snowBuf) {
+      if (entry.snowBuf.byteLength < expected) {
         throw new Error(`Grid "${entry.id}" snow_qpf truncated: expected ${expected} bytes`);
       }
       if (entry.snowTex) gl.deleteTexture(entry.snowTex);
-      entry.snowTex = makeArrayTex(entry.snowData, gl.NEAREST);
-      entry.snowData = null;
+      entry.snowTex = makeArrayTex(entry.snowBuf, gl.NEAREST);
       entry.uploaded = true;
     }
     if (!entry.phaseTex) {
       entry.phaseTex = makeArrayTex(new Uint8Array([255, 0, 0, 0]), gl.LINEAR, 1, 1, 1);
     }
-    if (!entry.phaseUploaded && entry.phaseData) {
-      if (entry.phaseData.byteLength < expected) {
+    if (!entry.phaseUploaded && entry.phaseBuf) {
+      if (entry.phaseBuf.byteLength < expected) {
         throw new Error(`Grid "${entry.id}" phase_env truncated: expected ${expected} bytes`);
       }
       if (entry.phaseTex) gl.deleteTexture(entry.phaseTex);
-      entry.phaseTex = makeArrayTex(entry.phaseData, gl.LINEAR);
-      entry.phaseData = null;
+      entry.phaseTex = makeArrayTex(entry.phaseBuf, gl.LINEAR);
       entry.phaseUploaded = true;
     }
   }
@@ -1197,21 +1227,21 @@ export class ConusTextureArrayLayer {
       entry.phaseTex1 = createSliceTex(gl.LINEAR);
     }
     if (entry.uploadedSlice0 !== f0) {
-      uploadSlice(entry.snowTex0, entry.snowData, f0);
-      uploadSlice(entry.phaseTex0, entry.phaseData, f0);
+      uploadSlice(entry.snowTex0, entry.snowBuf, f0);
+      if (entry.phaseBuf) uploadSlice(entry.phaseTex0, entry.phaseBuf, f0);
       entry.uploadedSlice0 = f0;
     }
     if (entry.uploadedSlice1 !== f1) {
-      uploadSlice(entry.snowTex1, entry.snowData, f1);
-      uploadSlice(entry.phaseTex1, entry.phaseData, f1);
+      uploadSlice(entry.snowTex1, entry.snowBuf, f1);
+      if (entry.phaseBuf) uploadSlice(entry.phaseTex1, entry.phaseBuf, f1);
       entry.uploadedSlice1 = f1;
     }
     if (entry.uploadedPrevSlice0 !== pf0) {
-      uploadSlice(entry.snowPrevTex0, entry.snowData, pf0);
+      uploadSlice(entry.snowPrevTex0, entry.snowBuf, pf0);
       entry.uploadedPrevSlice0 = pf0;
     }
     if (entry.uploadedPrevSlice1 !== pf1) {
-      uploadSlice(entry.snowPrevTex1, entry.snowData, pf1);
+      uploadSlice(entry.snowPrevTex1, entry.snowBuf, pf1);
       entry.uploadedPrevSlice1 = pf1;
     }
     entry.uploaded = true;
@@ -1234,7 +1264,7 @@ export class ConusTextureArrayLayer {
     const frame = Math.min(maxFrame, Math.max(0, this.state.frame));
 
     if (this.webgl2) {
-      if (!entry.uploaded || (!entry.phaseUploaded && entry.phaseData)) this._uploadWebGL2(gl, entry);
+      if (!entry.uploaded || (!entry.phaseUploaded && entry.phaseBuf)) this._uploadWebGL2(gl, entry);
       gl.activeTexture(gl.TEXTURE0);
       gl.bindTexture(gl.TEXTURE_2D_ARRAY, entry.snowTex);
       gl.uniform1i(u.u_snowTex, 0);
@@ -1322,12 +1352,15 @@ export class ConusTextureArrayLayer {
     gl.enable(gl.BLEND);
     gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
 
+    // A layer drawn from phase_env shows only the grids that have it: anything else would be wrong colors.
+    const needsPhase = this._needsPhase();
+    const drawable = (entry) => entry?.status === 'ready' && (!needsPhase || entry.phaseBuf !== null);
     const activeCorridors = [];
     if (this.map && this.map.getZoom() >= CORRIDOR_MIN_ZOOM) {
       const viewBounds = this.map.getBounds();
       for (const id of CORRIDOR_IDS) {
         const entry = this.grids.get(id);
-        if (!entry || entry.status !== 'ready') continue;
+        if (!drawable(entry)) continue;
         if (boundsIntersect(entry.meta.bounds, viewBounds)) {
           activeCorridors.push(entry);
         }
@@ -1335,7 +1368,7 @@ export class ConusTextureArrayLayer {
     }
 
     const conus = this.grids.get('conus');
-    if (conus && conus.status === 'ready') {
+    if (drawable(conus)) {
       this._drawEntry(gl, m, conus, scale, activeCorridors);
     }
 

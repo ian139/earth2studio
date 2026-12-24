@@ -1,0 +1,158 @@
+/* Place search: the header button and the panel it opens. */
+
+.search-button {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 40px;
+  height: 40px;
+  padding: 0;
+  border: 1px solid rgba(31, 27, 22, 0.18);
+  border-radius: 50%;
+}
+
+.search-button:hover {
+  background: var(--hover);
+}
+
+.search {
+  width: min(380px, calc(100vw - 2 * var(--edge)));
+  max-width: none;
+  max-height: calc(100dvh - 2 * var(--edge));
+  margin: var(--edge) auto auto var(--edge);
+  padding: 0;
+  overflow: hidden;
+  border: 1px solid var(--line);
+  border-radius: 22px;
+  background: var(--ground);
+  color: var(--text);
+  box-shadow: 0 16px 48px rgba(31, 27, 22, 0.18);
+}
+
+.search[open] {
+  display: flex;
+  flex-direction: column;
+}
+
+.search::backdrop {
+  background: rgba(31, 27, 22, 0.1);
+}
+
+.search-field {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 8px 8px 16px;
+  border-bottom: 1px solid var(--line);
+  color: var(--muted);
+}
+
+.search-field:focus-within {
+  border-bottom-color: var(--accent-strong);
+}
+
+.search-field > svg {
+  flex: none;
+}
+
+.search-field input {
+  flex: 1;
+  min-width: 0;
+  height: 40px;
+  padding: 0;
+  border: 0;
+  outline: none;
+  background: none;
+  color: var(--text);
+  font: 400 14px var(--sans);
+}
+
+.search-close {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 40px;
+  height: 40px;
+  padding: 0;
+  border-radius: 50%;
+}
+
+.search-close:hover {
+  background: var(--hover);
+}
+
+#search-list {
+  min-height: 0;
+  margin: 0;
+  padding: 0 6px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  list-style: none;
+}
+
+#search-list li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  align-content: center;
+  column-gap: 8px;
+  min-height: 42px;
+  padding: 6px 10px;
+  border-radius: 13px;
+  cursor: pointer;
+}
+
+#search-list li:first-child {
+  margin-top: 6px;
+}
+
+#search-list li:last-child {
+  margin-bottom: 6px;
+}
+
+#search-list li[aria-selected='true'] {
+  background: var(--ink);
+  color: #fff;
+}
+
+#search-list small {
+  color: var(--muted);
+  font-size: 12px;
+}
+
+#search-list [aria-selected='true'] small {
+  color: rgba(255, 255, 255, 0.82);
+}
+
+.search-status {
+  flex: none;
+  padding: 12px 16px;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+#search-list:not(:empty) + .search-status {
+  padding-top: 6px;
+}
+
+.search-status.is-quiet {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+/* Phones: smaller than 16px text makes iOS zoom the page on focus. */
+@media (max-width: 820px) {
+  .search {
+    margin-right: auto;
+  }
+
+  .search-field input {
+    font-size: 16px;
+  }
+}

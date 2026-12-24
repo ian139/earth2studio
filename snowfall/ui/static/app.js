@@ -7,22 +7,37 @@ import {
   escapeHtml,
   fmtFt,
   fmtSnow,
+  fmtSnowRange,
+  fmtSpeed,
+  fmtWater,
   fmtWhen,
   frameAt,
+  legendLabel,
   normalizePtype,
   renderRainSnowChart,
   renderSnowChart,
+  sixInches,
   toNum,
 } from './charts.js';
 import { SCALES_LEGEND, normCdf } from './conus_layer.js';
 import { createMap } from './map.js';
+import { US_PLACES } from './places.js';
+import { loadResorts } from './resorts.js';
+import { createSearch } from './search.js';
+import { getUnits, setUnits } from './units.js';
 
+const SITE = document.querySelector('meta[property="og:site_name"]').content;
 const TITLES = {
-  precip: 'Rain or snow',
-  prob6: 'Chance of 6″+',
-  snowlevel: 'Snow level',
-  slr: 'Snow ratio',
+  precip: () => 'Rain or snow',
+  prob6: () => `Chance of ${sixInches()}+`,
+  snowlevel: () => 'Snow level',
+  slr: () => 'Snow ratio',
 };
+/** Layers drawn from the second data file. */
+const PHASE_LAYERS = new Set(['precip', 'snowlevel', 'slr']);
+/** Safari rejects more than 100 history writes in half a minute. */
+const URL_WRITE_MS = 500;
+const SHARE_NOTE_MS = 2500;
 const SNOW_TITLES = { p10: 'Low-end snowfall', p50: 'Expected snowfall', p90: 'High-end snowfall' };
 const AMOUNT_NOTES = {
   p10: 'A cautious number: 9 in 10 chance of getting more.',
@@ -35,9 +50,10 @@ const STALE_MS = 14 * 3600e3;
 
 const el = Object.fromEntries(
   [
-    'map', 'header', 'layer-title', 'valid-window', 'layer-button', 'menu', 'layer-options',
-    'amount', 'amount-options', 'amount-note',
-    'card', 'card-name', 'card-sub', 'card-close', 'card-body', 'card-totals', 'card-snow',
+    'map', 'map-placeholder', 'header', 'header-actions', 'layer-title', 'valid-window', 'layer-button',
+    'menu', 'layer-options', 'amount', 'amount-options', 'amount-note', 'unit-options', 'announce',
+    'card', 'card-name', 'card-sub', 'card-share', 'share-note', 'card-close', 'card-resort',
+    'card-body', 'card-since', 'card-totals', 'card-snow',
     'card-details', 'card-facts', 'card-cross',
     'timebar', 'scale', 'play', 'time-label', 'jumps', 'time-slider',
     'notice', 'notice-text', 'notice-retry',
@@ -51,15 +67,23 @@ const S = {
   mode: 'snowfall',
   percentile: 'p50',
   timeIndex: 0,
-  /** `{ lat, lon, place, elevFt, frames }` for the open point card. */
+  /** `{ lat, lon, place, elevFt, frames, phaseReady }` for the open point card. */
   selected: null,
 };
 
 let manifest = null;
 let map = null;
+let search = null;
 let charts = [];
 let playTimer = null;
 let frameRequest = null;
+let urlTimer = null;
+let urlWritten = 0;
+let shareTimer = null;
+/** Resort slug from the address, kept there until the resort list arrives. */
+let pendingResort = null;
+/** The second data file: 'loading', 'error' (while it retries) or 'ready'. */
+let phaseState = 'loading';
 
 const leads = () => manifest.lead_hours;
 const validDate = (index) => new Date(manifest.valid_times_utc[index]);
@@ -85,16 +109,22 @@ function check(group, value) {
 }
 
 function renderLayer() {
-  el.layerTitle.textContent = TITLES[S.mode] ?? SNOW_TITLES[S.percentile];
+  el.layerTitle.textContent = TITLES[S.mode]?.() ?? SNOW_TITLES[S.percentile];
+  const prob6 = el.layerOptions.querySelector('[data-value="prob6"]');
+  prob6.querySelector('b').textContent = TITLES.prob6();
+  prob6.querySelector('span').textContent =
+    `Odds of at least ${getUnits() === 'metric' ? sixInches() : '6 inches'}`;
   check(el.layerOptions, S.mode);
   check(el.amountOptions, S.percentile);
+  check(el.unitOptions, getUnits());
   el.amount.hidden = S.mode !== 'snowfall';
   el.amountNote.textContent = AMOUNT_NOTES[S.percentile];
 
-  const blocks = SCALES_LEGEND[S.mode];
+  const blocks = SCALES_LEGEND[S.mode].map((b) => ({ ...b, label: b.label && legendLabel(S.mode, b.label) }));
+  const unit = getUnits() === 'metric' ? 'centimeters' : 'inches';
   el.scale.setAttribute(
     'aria-label',
-    `Map colors, ${TITLES[S.mode] ?? 'snowfall in inches'}: ${blocks.filter((b) => b.label).map((b) => b.label).join(', ')}`
+    `Map colors, ${TITLES[S.mode]?.() ?? `snowfall in ${unit}`}: ${blocks.filter((b) => b.label).map((b) => b.label).join(', ')}`
   );
   el.scale.innerHTML = blocks
     .map(
@@ -108,9 +138,12 @@ function renderTime() {
   const end = validDate(S.timeIndex);
   const accumulates = S.mode === 'snowfall' || S.mode === 'prob6';
   const when = fmtWhen(end);
-  el.validWindow.textContent = accumulates
-    ? `${end > Date.now() ? 'Now to' : 'Through'} ${when}`
-    : `Around ${when}`;
+  let status = `${accumulates ? 'Through' : 'Around'} ${when}`;
+  if (PHASE_LAYERS.has(S.mode) && phaseState !== 'ready') {
+    status = phaseState === 'error' ? 'Could not load, retrying…' : 'Loading this layer…';
+    if (el.validWindow.textContent !== status) announce(status);
+  }
+  el.validWindow.textContent = status;
 
   const label = fmtWhen(end, 'long');
   el.timeLabel.textContent = label;
@@ -125,8 +158,11 @@ function renderTime() {
 function renderAge() {
   const init = new Date(manifest.init_time_utc);
   const stale = Date.now() - init > STALE_MS;
-  age.textContent = `Forecast from ${fmtWhen(init, 'clock')}${stale ? ' · may be out of date' : ''}`;
+  const time = fmtWhen(init, 'clock');
+  age.textContent = `Forecast from ${time}${stale ? ' · may be out of date' : ''}`;
   age.classList.toggle('is-stale', stale);
+  // Totals on the card add up from the start of the forecast, not from the moment of reading.
+  el.cardSince.textContent = `Counted from ${time}${init.toDateString() === new Date().toDateString() ? ' today' : ''}.`;
 }
 
 /** Redraw everything that depends on state, at most once per frame. */
@@ -145,7 +181,114 @@ function render() {
       renderFacts();
       for (const chart of charts) chart.updateStep(S.timeIndex);
     }
+    syncUrl();
   });
+}
+
+function announce(text) {
+  el.announce.textContent = text;
+}
+
+/* -------------------------------------------------------------------------- */
+/* Shareable address                                                          */
+/* -------------------------------------------------------------------------- */
+
+function pointQuery() {
+  if (!S.selected) return pendingResort && `r=${encodeURIComponent(pendingResort)}`;
+  const { lat, lon, place } = S.selected;
+  if (place?.kind === 'resort') return `r=${encodeURIComponent(place.id)}`;
+  if (place?.id) return `p=${encodeURIComponent(place.id)}`;
+  return `at=${lat.toFixed(4)},${lon.toFixed(4)}`;
+}
+
+function writeUrl() {
+  clearTimeout(urlTimer);
+  urlTimer = null;
+  const lead = leads()[S.timeIndex];
+  const query = [
+    pointQuery(),
+    lead !== leads()[indexNearLead(DEFAULT_LEAD)] && `t=${lead}`,
+    S.mode !== 'snowfall' && `layer=${S.mode}`,
+    S.percentile !== 'p50' && `amount=${S.percentile}`,
+  ]
+    .filter(Boolean)
+    .join('&');
+  const search = query ? `?${query}` : '';
+  if (search === location.search) return;
+  urlWritten = Date.now();
+  history.replaceState(history.state, '', location.pathname + search);
+}
+
+/** Write the address soon, without exceeding the browser's limit while the time plays or drags. */
+function syncUrl() {
+  urlTimer ??= setTimeout(writeUrl, Math.max(0, urlWritten + URL_WRITE_MS - Date.now()));
+}
+
+/** Apply the address the page was opened with; anything unknown is ignored. */
+function restore() {
+  const params = new URLSearchParams(location.search);
+  const layer = params.get('layer');
+  if (Object.hasOwn(TITLES, layer)) S.mode = layer;
+  const amount = params.get('amount');
+  if (Object.hasOwn(SNOW_TITLES, amount)) S.percentile = amount;
+  const step = leads().indexOf(Number(params.get('t')));
+  S.timeIndex = step >= 0 ? step : indexNearLead(DEFAULT_LEAD);
+
+  const place = US_PLACES.find((p) => p.id === params.get('p'));
+  const at = params.get('at')?.match(/^(-?\d+(?:\.\d+)?),(-?\d+(?:\.\d+)?)$/);
+  const slug = params.get('r');
+  if (place) {
+    openPlace(place, { focus: false });
+  } else if (slug) {
+    pendingResort = slug;
+    loadResorts()
+      .then((resorts) => {
+        if (pendingResort !== slug) return;
+        pendingResort = null;
+        const resort = resorts.find((r) => r.id === slug);
+        if (resort) openPlace(resort, { focus: false });
+        else syncUrl();
+      })
+      .catch((error) => {
+        console.warn('Resort list failed to load:', error);
+      });
+  } else if (at && Math.abs(at[1]) <= 90 && Math.abs(at[2]) <= 180) {
+    openPoint({ lat: Number(at[1]), lon: Number(at[2]) }, { move: true, focus: false });
+  }
+}
+
+function showShareNote(text) {
+  clearTimeout(shareTimer);
+  el.shareNote.textContent = text;
+  el.shareNote.hidden = false;
+  announce(text);
+  shareTimer = setTimeout(hideShareNote, SHARE_NOTE_MS);
+}
+
+function hideShareNote() {
+  clearTimeout(shareTimer);
+  el.shareNote.hidden = true;
+  announce('');
+}
+
+async function share() {
+  writeUrl();
+  if (navigator.share && matchMedia('(pointer: coarse)').matches) {
+    try {
+      await navigator.share({ title: document.title, url: location.href });
+      return;
+    } catch (error) {
+      if (error.name === 'AbortError') return;
+      console.warn('Sharing failed, copying the link instead:', error);
+    }
+  }
+  try {
+    await navigator.clipboard.writeText(location.href);
+    showShareNote('Link copied');
+  } catch (error) {
+    console.warn('Copying the link failed:', error);
+    showShareNote('Copy it from the address bar');
+  }
 }
 
 function setTime(index) {
@@ -160,8 +303,11 @@ function setPlaying(on) {
   el.play.setAttribute('aria-label', on ? 'Pause forecast' : 'Play forecast');
 }
 
+const isNarrow = () => matchMedia('(max-width: 820px)').matches;
+
 function openMenu() {
-  if (matchMedia('(max-width: 820px)').matches) closeCard();
+  search.close();
+  if (isNarrow()) closeCard();
   const top = el.header.getBoundingClientRect().bottom + 8;
   el.menu.style.top = `${top}px`;
   el.menu.style.maxHeight = `calc(100dvh - ${top}px - 10px)`;
@@ -183,27 +329,36 @@ function renderTotals() {
   const { frames } = S.selected;
   el.cardTotals.innerHTML = TOTALS.map(({ lead, label }) => {
     const f = frameAt(frames, lead);
-    const low = fmtSnow(f.cum_p10_in);
-    const high = fmtSnow(f.cum_p90_in);
-    const range = low === '0″' && high === '0″' ? '' : `<small>${low}–${high}</small>`;
-    return `<div><dt>${label}</dt><dd><b>${fmtSnow(f.cum_p50_in)}</b>${range}</dd></div>`;
+    const range =
+      fmtSnow(f.cum_p90_in) === fmtSnow(0) ? '' : `<small>${fmtSnowRange(f.cum_p10_in, f.cum_p90_in)}</small>`;
+    // "213 cm" is too wide for a column at full size, so the unit is set small.
+    const total = fmtSnow(f.cum_p50_in).replace(' cm', '<span> cm</span>');
+    return `<div><dt>${label}</dt><dd><b>${total}</b>${range}</dd></div>`;
   }).join('');
+}
+
+/** "7:1, heavy and wet": inches of snow from each inch of water, in plain words. */
+function describeRatio(value) {
+  const ratio = Math.round(toNum(value) ?? 0);
+  if (ratio < 2) return '—';
+  return `${ratio}:1, ${ratio <= 8 ? 'heavy and wet' : ratio < 15 ? 'about average' : 'light and dry'}`;
 }
 
 /** Facts for the time chosen on the time bar. */
 function renderFacts() {
-  const { frames, elevFt, lat, lon } = S.selected;
+  const { frames, phaseReady, elevFt, lat, lon } = S.selected;
   const f = frames[S.timeIndex];
   const ptype = normalizePtype(f.ptype);
-  const slr = toNum(f.slr);
+  const gust = toNum(f.gust_mph);
   const when = fmtWhen(validDate(S.timeIndex));
+  const later = (value) => (phaseReady ? value : phaseState === 'error' ? 'Retrying…' : 'Loading…');
   const facts = [
-    [`Chance of 6″+ by ${when}`, `${prob6Pct(f.cum_p10_in, f.cum_p50_in, f.cum_p90_in)}%`],
-    ['Falling then', ptype === 'unknown' ? 'Nothing' : ptype[0].toUpperCase() + ptype.slice(1)],
-    ['Snow level then', fmtFt(f.snow_level_ft)],
-    ['Snow ratio then', slr !== null && slr >= 2 ? `${Math.round(slr)}:1` : '—'],
-    ['Wind gusts then', `${Math.round(f.gust_mph)} mph`],
-    ['Water by then', `${f.cum_qpf_in.toFixed(2)}″`],
+    [`Chance of ${sixInches()}+ by ${when}`, `${prob6Pct(f.cum_p10_in, f.cum_p50_in, f.cum_p90_in)}%`],
+    ['Falling then', later(ptype === 'unknown' ? 'Nothing' : ptype[0].toUpperCase() + ptype.slice(1))],
+    ['Snow level then', later(fmtFt(f.snow_level_ft))],
+    ['Snow ratio then', later(describeRatio(f.slr))],
+    ['Wind gusts then', later(gust === null ? '—' : fmtSpeed(gust))],
+    ['Water by then', fmtWater(f.cum_qpf_in)],
     ['Elevation here', elevFt > 0 ? fmtFt(elevFt) : '—'],
     ['Location', `${Math.abs(lat).toFixed(2)}°${lat >= 0 ? 'N' : 'S'}, ${Math.abs(lon).toFixed(2)}°${lon >= 0 ? 'E' : 'W'}`],
   ];
@@ -214,7 +369,7 @@ function renderFacts() {
 
 function renderCharts() {
   for (const chart of charts) chart.destroy();
-  const { frames, elevFt, place } = S.selected;
+  const { frames, phaseReady, elevFt, place } = S.selected;
   const options = {
     frames,
     elevFt,
@@ -225,20 +380,38 @@ function renderCharts() {
       setTime(index);
     },
   };
-  charts = [renderSnowChart(el.cardSnow, options), renderRainSnowChart(el.cardCross, options)];
+  charts = [renderSnowChart(el.cardSnow, options)];
+  if (phaseReady) charts.push(renderRainSnowChart(el.cardCross, options));
+  else renderCrossWaiting();
+}
+
+function renderCrossWaiting() {
+  const text = phaseState === 'error' ? 'Could not load, retrying…' : 'Loading rain and snow data…';
+  el.cardCross.innerHTML = `<p class="chart-empty">${text}</p>`;
+}
+
+function covered(lat, lon) {
+  const [[south, west], [north, east]] = manifest.grids.conus.bounds;
+  return lat >= south && lat <= north && lon >= west && lon <= east;
 }
 
 function renderSubtitle() {
-  const { place, elevFt, frames } = S.selected;
-  el.cardSub.textContent = frames
-    ? [place?.state, elevFt > 0 && fmtFt(elevFt), place?.kind === 'pass' && 'Mountain pass'].filter(Boolean).join(' · ')
-    : 'Forecast is still loading…';
+  const { lat, lon, place, elevFt, frames } = S.selected;
+  const height = elevFt > 0 && `${fmtFt(elevFt)}${place?.kind === 'resort' ? ' at mid-mountain' : ''}`;
+  if (frames) {
+    el.cardSub.textContent = [place?.state, height, place?.kind === 'pass' && 'Mountain pass']
+      .filter(Boolean)
+      .join(' · ');
+  } else {
+    el.cardSub.textContent = covered(lat, lon) ? 'Forecast is still loading…' : 'Outside the forecast area';
+  }
 }
 
 /** Read the forecast for the open point; a no-op until a grid has loaded. */
 function fillCard() {
   const sample = map.samplePoint(S.selected.lat, S.selected.lon);
   S.selected.frames = sample?.frames ?? null;
+  S.selected.phaseReady = sample?.phaseReady ?? false;
   el.cardBody.hidden = !S.selected.frames;
   renderSubtitle();
   if (!S.selected.frames) return;
@@ -247,18 +420,27 @@ function fillCard() {
   renderCharts();
 }
 
-function openPoint({ lat, lon, place = null }) {
-  const selected = { lat, lon, place, elevFt: toNum(place?.elev_ft) ?? 0, frames: null };
+/** Open the card for a point; `move` brings the map to it, otherwise it only slides clear of the card. */
+function openPoint({ lat, lon, place = null }, { move = false, focus = true } = {}) {
+  const selected = { lat, lon, place, elevFt: toNum(place?.elev_ft) ?? 0, frames: null, phaseReady: false };
   S.selected = selected;
-  map.setPin(place ? null : { lat, lon });
+  pendingResort = null;
+  map.setPin({ lat, lon });
   el.cardName.textContent = place?.name ?? 'Selected spot';
+  document.title = `${place ? `${[place.name, place.state].filter(Boolean).join(', ')} snow forecast` : 'Selected spot'} | ${SITE}`; // Same form as share.py's titles.
+  el.cardResort.hidden = place?.kind !== 'resort';
+  if (place?.kind === 'resort') {
+    el.cardResort.href = `https://ski.immemorized.com/resort/${encodeURIComponent(place.id)}`;
+  }
+  hideShareNote();
   el.cardDetails.open = false;
   el.card.hidden = false;
   document.body.classList.add('has-card');
   fillCard();
   el.card.scrollTop = 0;
-  el.card.focus({ preventScroll: true });
-  map.reveal(lat, lon, el.card.getBoundingClientRect());
+  if (focus) el.card.focus({ preventScroll: true });
+  if (move) map.showPlace(place ?? { lat, lon });
+  else map.reveal(lat, lon, el.card.getBoundingClientRect());
   render();
 
   if (selected.elevFt <= 0) {
@@ -275,11 +457,16 @@ function openPoint({ lat, lon, place = null }) {
   }
 }
 
+const openPlace = (place, options) =>
+  openPoint({ lat: place.lat, lon: place.lon, place }, { move: true, ...options });
+
 function closeCard() {
   if (!S.selected) return;
   const hadFocus = el.card.contains(document.activeElement);
   const id = S.selected.place?.id;
   S.selected = null;
+  document.title = SITE;
+  hideShareNote();
   map.setPin(null);
   el.card.hidden = true;
   document.body.classList.remove('has-card');
@@ -309,7 +496,12 @@ async function elevationFt(lat, lon) {
 /* Events and startup                                                         */
 /* -------------------------------------------------------------------------- */
 
+function hidePlaceholder() {
+  el.mapPlaceholder.classList.add('is-gone');
+}
+
 function fail(text) {
+  hidePlaceholder();
   el.validWindow.textContent = 'Forecast unavailable';
   el.noticeText.textContent = text;
   el.notice.hidden = false;
@@ -354,6 +546,12 @@ function bindEvents() {
     renderLayer();
     render();
   });
+  radioGroup(el.unitOptions, setUnits);
+  window.addEventListener('unitschange', () => {
+    renderLayer();
+    if (S.selected) fillCard();
+    render();
+  });
 
   el.jumps.addEventListener('click', (event) => {
     const btn = event.target.closest('button');
@@ -367,12 +565,19 @@ function bindEvents() {
   });
   el.play.addEventListener('click', () => setPlaying(playTimer === null));
   el.cardClose.addEventListener('click', closeCard);
+  el.cardShare.addEventListener('click', share);
 
-  document.addEventListener('keydown', (event) => {
-    if (el.menu.open || event.metaKey || event.ctrlKey || event.altKey) return;
-    if (event.key === 'Escape') closeCard();
-    else if (event.key.toLowerCase() === 'p') setPlaying(playTimer === null);
-  });
+  // Capture: search and the menu are still open here when their own Escape is about to close them.
+  document.addEventListener(
+    'keydown',
+    (event) => {
+      if (el.menu.open || search.isOpen() || event.metaKey || event.ctrlKey || event.altKey) return;
+      if (event.target.closest?.('input:not([type="range"]), textarea, select, [contenteditable]')) return;
+      if (event.key === 'Escape') closeCard();
+      else if (event.key.toLowerCase() === 'p') setPlaying(playTimer === null);
+    },
+    true
+  );
   document.addEventListener('visibilitychange', () => {
     if (document.hidden) setPlaying(false);
     else renderAge();
@@ -381,6 +586,16 @@ function bindEvents() {
 
 async function load() {
   el.noticeRetry.addEventListener('click', () => location.reload());
+  // In the header before the map measures it; usable once there is a forecast to show.
+  search = createSearch({
+    onPick: openPlace,
+    onOpen: () => {
+      el.menu.close();
+      if (isNarrow()) closeCard();
+    },
+  });
+  search.button.disabled = true;
+  el.headerActions.prepend(search.button);
   manifest = await window.__manifest;
   if (!manifest?.grids?.conus) {
     fail('The forecast could not be loaded.');
@@ -396,9 +611,18 @@ async function load() {
     header: el.header,
     timebar: el.timebar,
     card: el.card,
-    onSelect: openPoint,
+    onSelect: (point) => openPoint(point),
+    onFirstPaint: hidePlaceholder,
+    onPhaseState: (state) => {
+      phaseState = state;
+      // Not fillCard: asking for the point again would cut the retry delay short.
+      if (S.selected?.frames && !S.selected.phaseReady) renderCrossWaiting();
+      render();
+    },
     onGridReady: () => {
-      if (S.selected && !S.selected.frames) fillCard();
+      // Also when a finer regional grid lands, so the card agrees with the map.
+      if (S.selected) fillCard();
+      render();
     },
     onError: () => fail('The forecast could not be loaded.'),
   });
@@ -407,11 +631,13 @@ async function load() {
     fail('The map could not be loaded. Check your connection.');
     return;
   }
-  S.timeIndex = indexNearLead(DEFAULT_LEAD);
   el.timeSlider.max = String(leads().length - 1);
   el.layerButton.disabled = false;
+  search.button.disabled = false;
   bindEvents();
   renderAge();
+  restore();
+  renderLayer();
   render();
 }
 

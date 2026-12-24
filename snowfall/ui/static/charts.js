@@ -6,13 +6,23 @@
  *
  * Both take the point's `frames` (one per forecast time step) and return
  * `{ updateStep(index), destroy() }` so the time bar can move their scrubber
- * without a re-render.
+ * without a re-render. Frames stay in inches, feet and mph; the formatters and
+ * axes write them in the reader's units, so re-render after `unitschange`.
  */
+
+import { getUnits } from './units.js';
 
 const NS = 'http://www.w3.org/2000/svg';
 
 const CHART_W = 320;
 const MARGIN = { l: 40, r: 8, t: 8, b: 22 };
+/** "2500 m" and "120 cm" need more room than "120″". */
+const METRIC_MARGIN_L = 50;
+
+const CM_PER_IN = 2.54;
+const M_PER_FT = 0.3048;
+const KMH_PER_MPH = 1.609344;
+const metric = () => getUnits() === 'metric';
 
 /** Half-width of the rain-to-snow transition around the snow level. */
 export const MIX_HALF_FT = 350;
@@ -110,19 +120,75 @@ export function fmtWhen(date, style = 'short') {
   return far ? `${p.weekday} ${p.month} ${p.day}` : `${p.weekday} ${time}`;
 }
 
-/** Snow amount as a forecaster writes it: 0", T, 0.4", 11". */
+/** Inches of snow as a forecaster writes them: 0″, <0.1″, 0.4″, 11″, or in cm. */
 export function fmtSnow(value) {
-  const n = toNum(value);
-  if (n === null) return '—';
-  if (n < 0.005) return '0″';
-  if (n < 0.1) return '<0.1″';
-  if (n < 0.95) return `${n.toFixed(1)}″`;
-  return `${Math.round(n)}″`;
+  const inches = toNum(value);
+  if (inches === null) return '—';
+  const cm = metric();
+  const unit = cm ? ' cm' : '″';
+  if (inches < 0.005) return `0${unit}`;
+  const n = cm ? inches * CM_PER_IN : inches;
+  const trace = cm ? 0.3 : 0.1;
+  if (n < trace) return `<${trace}${unit}`;
+  return `${n < 0.95 ? n.toFixed(1) : Math.round(n)}${unit}`;
 }
 
+/** A low to high snow range with the metric unit written once: 4″–8″, 10–20 cm. */
+export function fmtSnowRange(low, high) {
+  return `${fmtSnow(low).replace(' cm', '')}–${fmtSnow(high)}`;
+}
+
+/** The 6″ threshold of the chance layer. */
+export function sixInches() {
+  return fmtSnow(6);
+}
+
+/** An elevation given in feet. */
 export function fmtFt(value) {
   const n = toNum(value);
-  return n === null ? '—' : `${Math.round(n).toLocaleString('en-US')} ft`;
+  if (n === null) return '—';
+  const m = metric();
+  return `${Math.round(m ? n * M_PER_FT : n).toLocaleString('en-US')} ${m ? 'm' : 'ft'}`;
+}
+
+export function fmtSpeed(mph) {
+  const n = toNum(mph);
+  if (n === null) return '—';
+  return metric() ? `${Math.round(n * KMH_PER_MPH)} km/h` : `${Math.round(n)} mph`;
+}
+
+/** Water equivalent given in inches. */
+export function fmtWater(inches) {
+  const n = toNum(inches);
+  if (n === null) return '—';
+  if (!metric()) return `${n.toFixed(2)}″`;
+  const mm = n * CM_PER_IN * 10;
+  if (mm === 0) return '0 mm';
+  if (mm < 0.05) return '<0.1 mm';
+  return `${mm < 9.95 ? mm.toFixed(1) : Math.round(mm)} mm`;
+}
+
+/**
+ * A map color-scale label in the reader's units. Only snow amounts ("6″") and
+ * snow levels ("2k ft", "4k") change. The strip is narrow, so as with "ft" the
+ * unit appears once, on the first label.
+ */
+export function legendLabel(mode, label) {
+  if (!metric()) return label;
+  if (mode === 'snowfall') {
+    const inches = parseFloat(label);
+    if (Number.isNaN(inches)) return label;
+    const cm = inches * CM_PER_IN;
+    const step = cm < 5 ? 0.5 : 5;
+    return `${Math.round(cm / step) * step}${inches === 1 ? ' cm' : ''}`;
+  }
+  if (mode === 'snowlevel') {
+    const match = /^(\d+)k( ft)?$/.exec(label);
+    if (!match) return label;
+    const m = Math.round((match[1] * 1000 * M_PER_FT) / 100) * 100;
+    return `${m < 1000 ? m : `${m / 1000}k`}${match[2] ? ' m' : ''}`;
+  }
+  return label;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -194,6 +260,7 @@ function tipRow(label, value, color) {
 /* -------------------------------------------------------------------------- */
 
 function createFrame(container, { frames, height, label, onSelectStep }) {
+  const left = metric() ? METRIC_MARGIN_L : MARGIN.l;
   const entries = frames.map((step, index) => ({ step, index, lead: step.lead_hours }));
 
   container.replaceChildren();
@@ -206,9 +273,9 @@ function createFrame(container, { frames, height, label, onSelectStep }) {
   }
 
   const plot = {
-    x: MARGIN.l,
+    x: left,
     y: MARGIN.t,
-    w: CHART_W - MARGIN.l - MARGIN.r,
+    w: CHART_W - left - MARGIN.r,
     h: height - MARGIN.t - MARGIN.b,
   };
   plot.bottom = plot.y + plot.h;
@@ -337,10 +404,16 @@ const INERT_CHART = { updateStep() {}, destroy() {} };
 /* -------------------------------------------------------------------------- */
 
 export function renderRainSnowChart(container, { frames, elevFt, name, activeStep, onSelectStep }) {
+  // The rain and snow data arrives after the snow amounts: draw nothing until it has.
+  if (frames.every((f) => f.ptype === null)) {
+    container.innerHTML = '<div class="chart-wrap"><p class="chart-empty">Loading rain and snow levels…</p></div>';
+    return INERT_CHART;
+  }
+  const m = metric();
   const frame = createFrame(container, {
     frames,
     height: 144,
-    label: `Where rain turns to snow, against the elevation of ${name}`,
+    label: `Where rain turns to snow, against the elevation of ${name}, in ${m ? 'meters' : 'feet'}`,
     onSelectStep,
   });
   if (!frame) return INERT_CHART;
@@ -350,11 +423,14 @@ export function renderRainSnowChart(container, { frames, elevFt, name, activeSte
   const known = entries.filter((e) => line(e) !== null);
   const lines = known.map(line);
   const allVals = elevFt > 0 ? [elevFt, ...lines] : lines;
-  const minVal = allVals.length ? Math.min(...allVals) : 0;
-  const maxVal = allVals.length ? Math.max(...allVals) : 4000;
-  const lo = Math.max(0, Math.floor((minVal - 500) / 500) * 500);
-  const hi = Math.max(lo + 1000, Math.ceil((maxVal + 500) / 500) * 500);
-  const y = (ft) => plot.y + (1 - (ft - lo) / (hi - lo)) * plot.h;
+  // The axis is laid out in the reader's unit so its ticks come out round.
+  const perFt = m ? M_PER_FT : 1;
+  const pad = m ? 200 : 500;
+  const minVal = (allVals.length ? Math.min(...allVals) : 0) * perFt;
+  const maxVal = (allVals.length ? Math.max(...allVals) : 4000) * perFt;
+  const lo = Math.max(0, Math.floor((minVal - pad) / pad) * pad);
+  const hi = Math.max(lo + 2 * pad, Math.ceil((maxVal + pad) / pad) * pad);
+  const y = (ft) => plot.y + (1 - (ft * perFt - lo) / (hi - lo)) * plot.h;
 
   const curveAt = (offset) => known.map((e, i) => [x(e.lead), y(lines[i] + offset)]);
   const hasCurve = known.length > 1;
@@ -377,8 +453,8 @@ export function renderRainSnowChart(container, { frames, elevFt, name, activeSte
   }
 
   const step = niceStep(hi - lo, 4);
-  for (let ft = Math.ceil(lo / step) * step; ft <= hi; ft += step) {
-    frame.gridY(ft, y, ft === 0 ? '0' : `${ft / 1000}k`);
+  for (let v = Math.ceil(lo / step) * step; v <= hi; v += step) {
+    frame.gridY(v / perFt, y, m ? `${v} m` : v === 0 ? '0' : `${v / 1000}k`);
   }
   if (elevFt > 0) {
     const yy = y(elevFt);
@@ -386,7 +462,8 @@ export function renderRainSnowChart(container, { frames, elevFt, name, activeSte
     overlay.appendChild(
       svgText(`Ground ${fmtFt(elevFt)}`, {
         x: plot.right - 5,
-        y: Math.max(plot.y + 13, yy - 5),
+        // Under the line when the ground sits too near the top to label above it.
+        y: yy - 5 < plot.y + 13 ? yy + 14 : yy - 5,
         'text-anchor': 'end',
         class: 'c-ref-label',
       })
@@ -418,10 +495,11 @@ function rising(frames, key) {
 }
 
 export function renderSnowChart(container, { frames, name, activeStep, onSelectStep }) {
+  const m = metric();
   const frame = createFrame(container, {
     frames,
     height: 148,
-    label: `Snow adding up over time at ${name}: expected amount with its low to high range`,
+    label: `Snow adding up over time at ${name}: expected amount with its low to high range, in ${m ? 'centimeters' : 'inches'}`,
     onSelectStep,
   });
   if (!frame) return INERT_CHART;
@@ -429,12 +507,13 @@ export function renderSnowChart(container, { frames, name, activeStep, onSelectS
 
   const [low, mid, high] = ['cum_p10_in', 'cum_p50_in', 'cum_p90_in'].map((key) => rising(frames, key));
 
-  const peak = Math.max(1, high[high.length - 1], mid[mid.length - 1]);
+  const perInch = m ? CM_PER_IN : 1;
+  const peak = Math.max(m ? 3 : 1, high[high.length - 1] * perInch, mid[mid.length - 1] * perInch);
   const step = niceStep(peak, 3);
   const top = Math.ceil(peak / step - 1e-9) * step;
-  const y = (inches) => plot.y + (1 - inches / top) * plot.h;
+  const y = (inches) => plot.y + (1 - (inches * perInch) / top) * plot.h;
   for (let v = 0; v <= top + 1e-9; v += step) {
-    frame.gridY(v, y, `${Number(v.toFixed(2))}″`);
+    frame.gridY(v / perInch, y, `${Number(v.toFixed(2))}${m ? ' cm' : '″'}`);
   }
 
   const curve = (values) => entries.map((e) => [x(e.lead), y(values[e.index])]);
@@ -448,6 +527,6 @@ export function renderSnowChart(container, { frames, name, activeStep, onSelectS
     dotY: (e) => y(mid[e.index]),
     tipHtml: ({ index }) =>
       tipRow('Expected', fmtSnow(mid[index]), '#1d4ed8') +
-      tipRow('Range', `${fmtSnow(low[index])}–${fmtSnow(high[index])}`, '#bfdbfe'),
+      tipRow('Range', fmtSnowRange(low[index], high[index]), '#bfdbfe'),
   });
 }

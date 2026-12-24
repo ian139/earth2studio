@@ -12,9 +12,15 @@ from http.client import HTTPException
 from pathlib import Path
 from typing import Any
 
+from snowfall.share import SITE_URL, write_share_files
+
 DEFAULT_STATIC_DIR = Path(__file__).resolve().parents[1] / "ui" / "static"
-CLOUDFLARE_CONFIG_PATH = Path(__file__).resolve().parent / "cloudflare" / "wrangler.jsonc"
-MAX_CF_ASSET_BYTES = 25 * 1024 * 1024  # Cloudflare Workers Static Assets limit (25 MiB/file)
+CLOUDFLARE_CONFIG_PATH = (
+    Path(__file__).resolve().parent / "cloudflare" / "wrangler.jsonc"
+)
+MAX_CF_ASSET_BYTES = (
+    25 * 1024 * 1024
+)  # Cloudflare Workers Static Assets limit (25 MiB/file)
 
 _MAPLIBRE_URL = "https://unpkg.com/maplibre-gl@4.7.1/dist/"
 _MAPLIBRE_SHA256 = {
@@ -61,7 +67,9 @@ def _resolve_conus_cycle(conus_dir: Path) -> tuple[dict[str, Any], str, Path] | 
     if not isinstance(latest, dict):
         return None
     rel = latest.get("path")
-    if (not isinstance(rel, str) or not rel) and isinstance(latest.get("cycle_id"), str):
+    if (not isinstance(rel, str) or not rel) and isinstance(
+        latest.get("cycle_id"), str
+    ):
         rel = f"cycles/{latest['cycle_id']}"
     if not isinstance(rel, str) or not rel or "\x00" in rel or "\\" in rel:
         return None
@@ -79,14 +87,18 @@ def _resolve_conus_cycle(conus_dir: Path) -> tuple[dict[str, Any], str, Path] | 
     return latest, "/".join(parts), cycle_dir
 
 
-def _copy_conus_artifacts(conus_dir: Path, out_dir: Path) -> tuple[dict[str, int], str]:
+def _copy_conus_artifacts(
+    conus_dir: Path, out_dir: Path
+) -> tuple[dict[str, int], str, Path]:
     resolved = _resolve_conus_cycle(conus_dir)
     if resolved is None:
         raise FileNotFoundError(f"No complete forecast cycle in {conus_dir}")
     latest, cycle_rel, cycle_dir = resolved
     copied: dict[str, int] = {}
 
-    copied["api/latest.json"] = _write_json_strict(out_dir / "api" / "latest.json", latest)
+    copied["api/latest.json"] = _write_json_strict(
+        out_dir / "api" / "latest.json", latest
+    )
     copied["latest.json"] = _write_json_strict(out_dir / "latest.json", latest)
 
     # Copy manifest.json, summary.json, and all grid *.bin.gz / resort *.json artifacts
@@ -123,7 +135,7 @@ def _copy_conus_artifacts(conus_dir: Path, out_dir: Path) -> tuple[dict[str, int
             shutil.copy2(src, dst)
             copied[f"{cycle_rel}/{rel}"] = dst.stat().st_size
 
-    return copied, str(latest.get("cycle_id") or "")
+    return copied, str(latest.get("cycle_id") or ""), cycle_dir
 
 
 def _write_json_strict(path: Path, payload: Any) -> int:
@@ -169,7 +181,7 @@ def build_cloudflare_site(
     static_dir: Path = DEFAULT_STATIC_DIR,
     fetch_vendor: bool = True,
 ) -> dict[str, Any]:
-    """Export the static UI, MapLibre, the active forecast cycle and the scorecard.
+    """Export the static UI, MapLibre, the active forecast cycle, link previews and the scorecard.
 
     ``data_dir`` holds ``conus/latest.json`` with its cycle, ``na_scorecard.json``
     and the ``vendor`` cache. A missing cycle raises ``FileNotFoundError``, so a
@@ -186,16 +198,27 @@ def build_cloudflare_site(
         shutil.rmtree(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    files, cycle_id = _copy_conus_artifacts(data_dir / "conus", out_dir)
+    files, cycle_id, cycle_dir = _copy_conus_artifacts(data_dir / "conus", out_dir)
 
     for src in sorted(static_dir.rglob("*")):
-        if src.is_dir():
+        if src.is_dir() or src.name.startswith("."):
             continue
         rel = src.relative_to(static_dir)
         dst = out_dir / rel
         dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(src, dst)
         files[str(rel)] = dst.stat().st_size
+    files.update(write_share_files(out_dir, cycle_dir, static_dir))
+    # Crawlers cache a preview image by its address, so the home card's changes with the cycle.
+    home_card = f"{SITE_URL}/cards/home.png"
+    for page in out_dir.glob("*.html"):
+        html = page.read_text(encoding="utf-8")
+        if home_card in html:
+            page.write_text(
+                html.replace(home_card, f"{home_card}?v={cycle_id}"), encoding="utf-8"
+            )
+            files[page.name] = page.stat().st_size
+
     (out_dir / "_headers").write_text(_CF_HEADERS, encoding="utf-8")
     files["_headers"] = len(_CF_HEADERS)
 

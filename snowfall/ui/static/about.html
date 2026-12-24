@@ -1,0 +1,151 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="theme-color" content="#faf9f7" />
+  <title>About | Snow Forecast</title>
+  <meta name="description" content="Where the snow forecast comes from, what the numbers and map layers mean, and what they cannot tell you." />
+  <link rel="canonical" href="https://snow.immemorized.com/about" />
+  <meta property="og:type" content="website" />
+  <meta property="og:site_name" content="Snow Forecast" />
+  <meta property="og:title" content="About | Snow Forecast" />
+  <meta property="og:description" content="Where the snow forecast comes from, what the numbers and map layers mean, and what they cannot tell you." />
+  <meta property="og:url" content="https://snow.immemorized.com/about" />
+  <meta property="og:image" content="https://snow.immemorized.com/cards/home.png" />
+  <meta property="og:image:width" content="1200" />
+  <meta property="og:image:height" content="630" />
+  <meta name="twitter:card" content="summary_large_image" />
+  <link rel="icon" href="/favicon.ico" sizes="48x48" />
+  <link rel="icon" type="image/png" sizes="32x32" href="/favicon.png" />
+  <link rel="icon" type="image/png" sizes="192x192" href="/icon-192.png" />
+  <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/page.css" />
+</head>
+<body>
+  <main>
+    <a class="pill" href="/">Back to the map</a>
+    <div class="brand">
+      <img class="logo" src="/icon-192.png" alt="" width="36" height="36" />
+      <h1>About Snow Forecast</h1>
+    </div>
+
+    <section aria-labelledby="what">
+      <h2 id="what">What the map shows</h2>
+      <p>How much snow is coming, and when, across the USA and southern Canada, up to 11 days ahead. Move through time, or pick a spot to see its forecast.</p>
+    </section>
+
+    <section aria-labelledby="source">
+      <h2 id="source">Where the numbers come from</h2>
+      <p>The forecast comes from the National Blend of Models, run by NOAA, the US weather agency. It combines many weather models into one.</p>
+      <p>A new forecast run is used every 6 hours and usually appears here an hour or two after it starts.</p>
+      <p id="run" hidden></p>
+      <p>NOAA’s forecast has a point about every 2.5 km (1.5 miles). When you zoom in on the main mountain regions, the map keeps about that detail. Zoomed out, and in other places, it is coarser, about 10 to 14 km (6 to 9 miles).</p>
+    </section>
+
+    <section aria-labelledby="amounts">
+      <h2 id="amounts">Low, Expected and High</h2>
+      <dl>
+        <div>
+          <dt>Low</dt>
+          <dd>A cautious number. There is about a 9 in 10 chance of getting more.</dd>
+        </div>
+        <div>
+          <dt>Expected</dt>
+          <dd>The middle estimate. You are about as likely to get more as less.</dd>
+        </div>
+        <div>
+          <dt>High</dt>
+          <dd>If the storms deliver more than expected. There is about a 1 in 10 chance of getting more.</dd>
+        </div>
+      </dl>
+      <p>These odds are estimates and have not been checked. For totals over several days, and where NOAA gives no range, this site works the range out itself.</p>
+    </section>
+
+    <section aria-labelledby="layers">
+      <h2 id="layers">The five map layers</h2>
+      <dl>
+        <div>
+          <dt>Snowfall</dt>
+          <dd>New snow added up from the start of the forecast run to the time you pick. It does not subtract melting or settling.</dd>
+        </div>
+        <div>
+          <dt>Rain or snow</dt>
+          <dd>What is falling around that time: rain, snow or a mix. Stronger colors mean it is coming down harder. This site works out the type from NOAA’s amounts and temperatures.</dd>
+        </div>
+        <div>
+          <dt>Chance of 6″+</dt>
+          <dd>The odds of at least 6 inches (15 cm) of new snow by that time, estimated by this site from the Low, Expected and High amounts.</dd>
+        </div>
+        <div>
+          <dt>Snow level</dt>
+          <dd>The height above sea level where rain turns to snow. Treat it as a guide: snow often reaches somewhat lower.</dd>
+        </div>
+        <div>
+          <dt>Snow ratio</dt>
+          <dd>How many inches of snow one inch of water makes. Around 8 to 1 is heavy, wet snow. 15 to 1 or more is light, fluffy snow.</dd>
+        </div>
+      </dl>
+    </section>
+
+    <section aria-labelledby="limits">
+      <h2 id="limits">What it cannot tell you</h2>
+      <p>This forecast has not yet been checked against measured snow, so we do not know how accurate it is.</p>
+      <p>Mountain weather can change a lot over a short distance, and a single slope may get much more or less than the map shows. Later days are less certain than the next two or three.</p>
+      <p><strong>Do not use it for safety or avalanche decisions.</strong> Check official warnings from the <a href="https://www.weather.gov/">National Weather Service</a> or <a href="https://weather.gc.ca/">Environment Canada</a>, and your local avalanche center.</p>
+    </section>
+
+    <section aria-labelledby="who">
+      <h2 id="who">Who makes it</h2>
+      <p>Made by <a href="https://www.immemorized.com/">Ian</a>. It is not affiliated with any resort or government agency.</p>
+      <p>Something wrong? Tell Ian through <a href="https://www.immemorized.com/">immemorized.com</a>.</p>
+      <p>For lifts, trails and webcams, see the sister site, <a href="https://ski.immemorized.com/">ski.immemorized.com</a>.</p>
+    </section>
+
+    <section aria-labelledby="credits">
+      <h2 id="credits">Credits</h2>
+      <dl>
+        <div>
+          <dt>Forecast</dt>
+          <dd><a href="https://vlab.noaa.gov/web/mdl/nbm">NOAA National Blend of Models</a></dd>
+        </div>
+        <div>
+          <dt>Map</dt>
+          <dd><a href="https://openfreemap.org/">OpenFreeMap</a> tiles, <a href="https://openmaptiles.org/">© OpenMapTiles</a>, map data <a href="https://www.openstreetmap.org/copyright">© OpenStreetMap contributors</a></dd>
+        </div>
+        <div>
+          <dt>Terrain</dt>
+          <dd><a href="https://registry.opendata.aws/terrain-tiles/">Terrain tiles</a> from Mapzen on AWS Open Data</dd>
+        </div>
+        <div>
+          <dt>Place search</dt>
+          <dd><a href="https://open-meteo.com/">Open-Meteo</a> for towns, <a href="https://zippopotam.us/">Zippopotam</a> for ZIP codes</dd>
+        </div>
+      </dl>
+    </section>
+
+    <footer>
+      <a class="pill" href="/">Back to the map</a>
+    </footer>
+  </main>
+  <script>
+    fetch('/api/conus/manifest')
+      .then((response) => (response.ok ? response.json() : null))
+      .then((manifest) => {
+        const start = new Date(manifest?.init_time_utc ?? NaN);
+        if (Number.isNaN(start.getTime())) return;
+        const when = new Intl.DateTimeFormat('en-US', {
+          weekday: 'long', month: 'long', day: 'numeric', hour: 'numeric', timeZoneName: 'short',
+        }).format(start);
+        const run = document.getElementById('run');
+        run.textContent = `The run on the map now started ${when}.`;
+        run.hidden = false;
+      })
+      // The line is extra: without it the page is still complete.
+      .catch(() => {});
+  </script>
+</body>
+</html>
