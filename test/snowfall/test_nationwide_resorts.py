@@ -237,6 +237,11 @@ def test_build_conus_resort_outputs_300_resorts(tmp_path: Path) -> None:
             t = row["totals"][win]
             assert 0.0 <= t["p10"] <= t["p50"] <= t["p90"]
         assert row["totals"]["24h"]["p50"] <= row["totals"]["72h"]["p50"] <= row["totals"]["7d"]["p50"] <= row["totals"]["11d"]["p50"]
+        # The slider's running total must agree with the published windows.
+        assert len(row["mid_p50_cum"]) == t_len
+        for win, end in (("24h", 24), ("72h", 72), ("7d", 168), ("11d", 264)):
+            frame = max(i for i, lead in enumerate(lead_hours) if lead <= end)
+            assert row["mid_p50_cum"][frame] == pytest.approx(row["totals"][win]["p50"], abs=0.11)
 
     resorts_dir = out_dir / "resorts"
     assert len(list(resorts_dir.glob("*.json"))) == n_resorts
