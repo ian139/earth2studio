@@ -7,7 +7,10 @@ from typing import Any
 import numpy as np
 
 from snowfall.catalog import PilotResort
-from snowfall.physics.thermodynamics import precip_phase_probability
+from snowfall.physics.thermodynamics import (
+    interpolate_profile_at_elevation,
+    precip_phase_probability,
+)
 from snowfall.verify.metrics import INCHES_TO_MM
 
 FT_TO_M = 0.3048
@@ -44,6 +47,11 @@ def downscale_elevation_profile(
     warm_nose_depth_m: float = 0.0,
     lapse_c_per_km: float = 6.5,
     orographic_elev_gain_per_km: float = 0.30,
+    t_k_prof: np.ndarray | None = None,
+    p_pa_prof: np.ndarray | None = None,
+    rh_water_prof: np.ndarray | None = None,
+    z_m_prof: np.ndarray | None = None,
+    surface_p_pa: float | None = None,
 ) -> dict[str, Any]:
     """Downscale ensemble members to resort `base`, `mid`, and `summit` elevation bands.
 
@@ -57,7 +65,22 @@ def downscale_elevation_profile(
 
     # Infer effective base liquid precip if snow > 0 but qpf == 0
     eff_qpf = np.where((qpf_m <= 0.0) & (snow_m > 0.0), snow_m / np.maximum(slr_m, 1.0), qpf_m)
-    ref_phase = precip_phase_probability(tw_ref_c, max_warm_nose_tw_c, warm_nose_depth_m)
+    def band_temperature(elevation: float) -> float:
+        if t_k_prof is not None:
+            if p_pa_prof is None or rh_water_prof is None or z_m_prof is None:
+                raise ValueError("Temperature profile requires pressure, RH and height")
+            sample = interpolate_profile_at_elevation(
+                elevation, t_k_prof, p_pa_prof, rh_water_prof, z_m_prof,
+                surface_p_pa=surface_p_pa, lapse_c_per_km=lapse_c_per_km,
+            )
+            if np.isfinite(sample["tw_c"]):
+                return float(sample["tw_c"])
+        if np.isfinite(snow_level_m) and snow_level_m > 0:
+            return 0.5 - lapse_c_per_km * (elevation - snow_level_m) / 1000
+        return tw_ref_c - lapse_c_per_km * (elevation - ref_elev_m) / 1000
+
+    ref_tw = band_temperature(ref_elev_m)
+    ref_phase = precip_phase_probability(ref_tw, max_warm_nose_tw_c, warm_nose_depth_m)
     ref_p_snow = float(ref_phase["p_snow"])
 
     bands_ft = {
@@ -66,11 +89,12 @@ def downscale_elevation_profile(
         "summit": float(resort.summit_ft),
     }
     bands_out: dict[str, Any] = {}
+    members_by_band: dict[str, np.ndarray] = {}
 
     for band, elev_ft in bands_ft.items():
         elev_m = elev_ft * FT_TO_M
         dz_km = (elev_m - ref_elev_m) / 1000.0
-        tw_band_c = tw_ref_c - lapse_c_per_km * dz_km
+        tw_band_c = ref_tw if elev_m == ref_elev_m else band_temperature(elev_m)
         phase = precip_phase_probability(tw_band_c, max_warm_nose_tw_c, warm_nose_depth_m)
         p_snow = float(phase["p_snow"])
         p_mix = float(phase["p_mix"])
@@ -78,7 +102,7 @@ def downscale_elevation_profile(
 
         # Vertical orographic precip scaling + SLR adjustment (~+1.5:1 per km colder)
         qpf_scale = float(np.clip(1.0 + orographic_elev_gain_per_km * dz_km, 0.6, 1.6))
-        slr_band = np.clip(slr_m + 1.5 * dz_km, 1.0, 35.0)
+        slr_band = np.clip(slr_m + (ref_tw - tw_band_c) * (1.5 / 6.5), 1.0, 35.0)
 
         # Preserve calibrated reference snow distribution when phase is already cold,
         # while cleanly suppressing snow below the wet-bulb snow level.
@@ -89,6 +113,7 @@ def downscale_elevation_profile(
         else:
             band_snow_mm = np.maximum(eff_qpf * qpf_scale * p_snow * slr_band, 0.0)
 
+        members_by_band[band] = band_snow_mm / INCHES_TO_MM
         p10_mm, p50_mm, p90_mm = (
             float(np.percentile(band_snow_mm, 10)),
             float(np.percentile(band_snow_mm, 50)),
@@ -133,4 +158,5 @@ def downscale_elevation_profile(
         "snow_level_m": round(float(snow_level_m), 1),
         "snow_level_ft": round(float(snow_level_m / FT_TO_M), 0),
         "bands": bands_out,
+        "band_member_snow_in": members_by_band,
     }

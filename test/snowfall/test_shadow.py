@@ -23,7 +23,6 @@ from snowfall.serve.shadow import (
     run_shadow_verification,
 )
 from snowfall.store import GroundTruthStore
-from snowfall.verify.metrics import INCHES_TO_MM
 
 
 def _make_resort_payload(
@@ -163,7 +162,7 @@ def test_archive_payload_snapshot_idempotent(tmp_path: Path) -> None:
     assert (snap2 / "resorts" / f"{alta.slug}.json").stat().st_mtime_ns == mtime_before
 
 
-def test_load_archived_payload_forecasts_monotonic_and_mm_conversion(tmp_path: Path) -> None:
+def test_display_quantiles_are_not_scored_as_members(tmp_path: Path) -> None:
     cat = load_pilot_catalog()
     alta = cat.resorts_by_slug["alta-ski-area"]
     payloads_dir = tmp_path / "payloads"
@@ -181,31 +180,13 @@ def test_load_archived_payload_forecasts_monotonic_and_mm_conversion(tmp_path: P
     _write_bundle(payloads_dir, {alta.slug: p1})
     single_df = load_archived_payload_forecasts(payloads_dir, band="mid")
     assert tuple(single_df.columns) == FORECAST_COLUMNS
-    # 1 resort * 3 windows (24h, 72h, 7d) * 21 members = 63 rows
-    assert len(single_df) == 63
-    assert sorted(single_df["lead_hours"].unique().tolist()) == [24, 72, 168]
-    assert set(single_df["source"].unique()) == {"snowfall_live"}
-
-    for label, lh in (("24h", 24), ("72h", 72), ("7d", 168)):
-        sub = single_df[single_df["lead_hours"] == lh].sort_values("member_id")
-        vals = sub["snowfall_mm"].to_numpy()
-        assert len(vals) == 21
-        assert sub["member_id"].tolist() == list(range(21))
-        assert np.all(vals >= 0.0)
-        assert np.all(np.diff(vals) >= -1e-9)
-        p10_in, p50_in, p90_in = totals_in[label]
-        assert np.percentile(vals, 10) == pytest.approx(p10_in * INCHES_TO_MM, rel=1e-6)
-        assert np.percentile(vals, 50) == pytest.approx(p50_in * INCHES_TO_MM, rel=1e-6)
-        assert np.percentile(vals, 90) == pytest.approx(p90_in * INCHES_TO_MM, rel=1e-6)
-
-    # Multi-snapshot archive directory
+    assert single_df.empty
     archive_payload_snapshot(payloads_dir, archive_dir)
     _write_bundle(payloads_dir, {alta.slug: p2})
     archive_payload_snapshot(payloads_dir, archive_dir)
 
     multi_df = load_archived_payload_forecasts(archive_dir, band="mid")
-    assert len(multi_df) == 126
-    assert multi_df["init_time_utc"].nunique() == 2
+    assert multi_df.empty
 
 
 def test_build_resort_truth_from_store_rolling_windows(tmp_path: Path) -> None:
@@ -238,7 +219,7 @@ def test_build_resort_truth_from_store_rolling_windows(tmp_path: Path) -> None:
     assert len(t168) == 2  # days 16..17
 
 
-def test_run_shadow_verification_end_to_end_and_tolerant_alignment(tmp_path: Path) -> None:
+def test_run_shadow_verification_end_to_end_and_exact_alignment(tmp_path: Path) -> None:
     cat = load_pilot_catalog()
     alta = cat.resorts_by_slug["alta-ski-area"]
     stowe = cat.resorts_for_region("green_mountains")[0]
@@ -278,9 +259,8 @@ def test_run_shadow_verification_end_to_end_and_tolerant_alignment(tmp_path: Pat
     )
     store.upsert_observations(pd.concat([obs_ut, obs_vt], ignore_index=True), freq="daily")
 
-    # Archive two snapshots initialized at 18:00Z (so valid_end_utc is 18:00Z,
-    # 6h before next 00:00Z daily report -> tests +/-12h tolerant matching!)
-    for init_str in ("2026-01-14T18:00:00Z", "2026-01-15T18:00:00Z"):
+    cycles = ("2026-01-14T00:00:00Z", "2026-01-15T12:00:00Z")
+    for init_str in cycles:
         p_ut = _make_resort_payload(
             alta,
             init_time_utc=init_str,
@@ -302,7 +282,19 @@ def test_run_shadow_verification_end_to_end_and_tolerant_alignment(tmp_path: Pat
             },
         )
         _write_bundle(payloads_dir, {alta.slug: p_ut, stowe.slug: p_vt})
-        archive_payload_snapshot(payloads_dir, archive_dir)
+        snapshot = archive_payload_snapshot(payloads_dir, archive_dir)
+        init = pd.Timestamp(init_str)
+        paths = pd.DataFrame([
+            {
+                "init_time_utc": init, "resort_slug": resort.slug, "region": resort.region,
+                "lead_hours": lead, "member_id": member, "calibration_status": "uncalibrated",
+                "valid_start_utc": init + pd.Timedelta(hours=lead - 6),
+                "valid_end_utc": init + pd.Timedelta(hours=lead),
+                "mid_snowfall_mm": 10.0 + member, "qpf_mm": 2.0 + member,
+            }
+            for resort in (alta, stowe) for member in (0, 1) for lead in range(6, 169, 6)
+        ])
+        paths.to_parquet(snapshot / "shadow_trajectories.parquet")
 
     # Add NWS baseline forecasts overlapping the same windows
     nws_rows = [
@@ -320,7 +312,7 @@ def test_run_shadow_verification_end_to_end_and_tolerant_alignment(tmp_path: Pat
             "slr": 12.0,
             "member_id": -1,
         }
-        for init_str in ("2026-01-14T18:00:00Z", "2026-01-15T18:00:00Z")
+        for init_str in cycles
         for resort, daily_mm in ((alta, 160.0), (stowe, 110.0))
         for w_h in (24, 72)
     ]
@@ -336,23 +328,28 @@ def test_run_shadow_verification_end_to_end_and_tolerant_alignment(tmp_path: Pat
     )
 
     assert "eval_mode" in refreshed.columns
-    shadow_rows = refreshed[refreshed["eval_mode"] == "shadow_live"]
-    hist_rows = refreshed[refreshed["eval_mode"] == "historical_oos"]
+    shadow_rows = refreshed[refreshed["eval_mode"] == "operational_shadow"]
+    hist_rows = refreshed[refreshed["eval_mode"] == "historical_diagnostic"]
 
     assert len(hist_rows) == 2
     assert set(hist_rows["source"]) == {"phase3_emos"}
     assert {"snowfall_live", "nws"}.issubset(set(shadow_rows["source"]))
     assert set(shadow_rows["region"]) == {"wasatch", "green_mountains"}
-    assert (shadow_rows["n"] > 0).all()
+    assert (shadow_rows["n"] == 1).all()
+    assert (shadow_rows["status"] == "insufficient_baseline_coverage").all()
 
     # Validate scorecard.json strictly with allow_nan=False
     assert sc_json.is_file()
     raw_text = sc_json.read_text(encoding="utf-8")
     parsed = json.loads(raw_text)
     json.dumps(parsed, allow_nan=False)
-    assert len(parsed["rows"]) == len(refreshed)
+    assert len(parsed["rows"]) == len(shadow_rows)
+    assert parsed["rows"] == parsed["operational_shadow"]["rows"]
 
-    # Re-running is idempotent (does not duplicate shadow_live rows)
+    assert parsed["operational_shadow"]["n"] == 6
+    assert parsed["historical_diagnostic"]["n"] == 290
+    assert parsed["operational_shadow"]["n_paired_baseline"] == 0
+    assert all(row["skill_vs_nbm"] is None for row in parsed["operational_shadow"]["rows"])
     refreshed_again = run_shadow_verification(
         store,
         cat,
@@ -413,10 +410,11 @@ def test_run_shadow_verification_preserves_historical_oos_without_future_obs(
 
     assert len(refreshed) == 1
     assert refreshed.iloc[0]["source"] == "phase3_emos"
-    assert refreshed.iloc[0]["eval_mode"] == "historical_oos"
+    assert refreshed.iloc[0]["eval_mode"] == "historical_diagnostic"
     assert refreshed.iloc[0]["qsf_crps"] == pytest.approx(14.6)
 
     parsed = json.loads(sc_json.read_text(encoding="utf-8"))
     json.dumps(parsed, allow_nan=False)
-    assert len(parsed["rows"]) == 1
-    assert parsed["rows"][0]["eval_mode"] == "historical_oos"
+    assert parsed["rows"] == []
+    assert parsed["historical_diagnostic"]["rows"][0]["eval_mode"] == "historical_diagnostic"
+    assert parsed["operational_shadow"]["n"] == 0

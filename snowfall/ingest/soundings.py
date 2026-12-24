@@ -124,6 +124,12 @@ def extract_arco_era5_soundings(
                     "region": st.region,
                     "obs_time_utc": pd.Timestamp(day, tz="UTC"),
                     "source": "arco_era5",
+                    "source_kind": "historical_nwp",
+                    "init_time_utc": pd.NaT,
+                    "valid_start_utc": pd.Timestamp(day, tz="UTC"),
+                    "valid_end_utc": pd.Timestamp(day, tz="UTC") + pd.Timedelta(days=1),
+                    "sounding_time_utc": pd.Timestamp(sounding_times[ti], tz="UTC"),
+                    "is_complete": np.isfinite(tp_m),
                     "tp_mm": max(tp_m, 0.0) * 1000.0,
                     "t2m_k": t2m_k,
                     "r2m": float(dewpoint_to_rh(t2m_k, d2m_k)),
@@ -138,7 +144,7 @@ def extract_arco_era5_soundings(
                     q_lvl = float(snd_vals[ti, var_index[f"q{lvl}"], ilat, ilon])
                     rec[f"t{lvl}"] = t_lvl
                     rec[f"r{lvl}"] = float(specific_humidity_to_rh(q_lvl, t_lvl, lvl * 100.0))
-                    rec[f"z{lvl}"] = float(snd_vals[ti, var_index[f"z{lvl}"], ilat, ilon])
+                    rec[f"z{lvl}"] = float(snd_vals[ti, var_index[f"z{lvl}"], ilat, ilon]) / 9.80665
                     rec[f"w{lvl}"] = float(snd_vals[ti, var_index[f"w{lvl}"], ilat, ilon])
                 rows.append(rec)
 
@@ -167,7 +173,7 @@ def extract_hrrr_fx_soundings(
     if not station_list or not lead_hours:
         return pd.DataFrame()
 
-    t0 = pd.Timestamp(init_time_utc).tz_localize(None).to_pydatetime()
+    t0 = pd.to_datetime(init_time_utc, utc=True).tz_localize(None).to_pydatetime()
     leads = [timedelta(hours=int(h)) for h in lead_hours]
     ds = HRRR_FX(cache=cache, verbose=verbose)
     variables = _hrrr_fx_variables(levels_hpa)
@@ -198,6 +204,13 @@ def extract_hrrr_fx_soundings(
                 "obs_time_utc": valid_ts,
                 "lead_hours": int(lh),
                 "source": "hrrr_fx",
+                "source_kind": "issued_forecast",
+                "valid_start_utc": valid_ts - pd.Timedelta(hours=1),
+                "valid_end_utc": valid_ts,
+                "sounding_time_utc": valid_ts,
+                "available_time_utc": pd.NaT,
+                "accum_hours": 1,
+                "is_complete": lh > 0 and np.isfinite(vals[li, var_index["tp"], iy, ix]),
                 "tp_mm": max(float(vals[li, var_index["tp"], iy, ix]), 0.0) * 1000.0,
                 "t2m_k": float(vals[li, var_index["t2m"], iy, ix]),
                 "r2m": r2m_raw / 100.0 if r2m_raw > 1.5 else r2m_raw,
@@ -211,7 +224,7 @@ def extract_hrrr_fx_soundings(
                 r_raw = float(vals[li, var_index[f"r{lvl}"], iy, ix])
                 rec[f"t{lvl}"] = float(vals[li, var_index[f"t{lvl}"], iy, ix])
                 rec[f"r{lvl}"] = r_raw / 100.0 if r_raw > 1.5 else r_raw
-                rec[f"z{lvl}"] = float(vals[li, var_index[f"z{lvl}"], iy, ix])
+                rec[f"z{lvl}"] = float(vals[li, var_index[f"z{lvl}"], iy, ix]) / 9.80665
                 rec[f"w{lvl}"] = float(vals[li, var_index[f"w{lvl}"], iy, ix])
             rows.append(rec)
 
@@ -269,7 +282,7 @@ def extract_historical_nwp_soundings(
                 "longitude": ",".join(f"{st.lon:.5f}" for st in station_list),
                 "elevation": ",".join(f"{st.elevation_ft * 0.3048:.1f}" for st in station_list),
                 "start_date": begin_date,
-                "end_date": end_date,
+                "end_date": (pd.Timestamp(end_date) + pd.Timedelta(days=1)).date().isoformat(),
                 "hourly": ",".join(hourly_vars),
                 "wind_speed_unit": "ms",
                 "timezone": "UTC",
@@ -289,30 +302,36 @@ def extract_historical_nwp_soundings(
             for k in hourly_vars:
                 vals = hourly.get(k)
                 df_h[k] = pd.to_numeric(vals, errors="coerce") if vals is not None else np.nan
-            df_h["day"] = df_h["time"].dt.floor("D")
-
-            # Daily 24h liquid precip sum + synoptic-hour (or daily mean) sounding
-            tp_daily = df_h.groupby("day", sort=True)["precipitation"].sum(min_count=1)
-            snd_daily = (
-                df_h[df_h["time"].dt.hour == synoptic_hour]
-                .set_index("day")
-                .reindex(tp_daily.index)
-            )
-            # Fill any missing synoptic hour with daily mean
-            mean_daily = df_h.groupby("day", sort=True).mean(numeric_only=True)
-            snd_daily = snd_daily.combine_first(mean_daily)
+            # Open-Meteo reports precipitation for the preceding hour, so each
+            # UTC day needs 01Z through the following midnight inclusive.
+            days = pd.date_range(begin_date, end_date, tz="UTC")
+            hourly_grid = pd.date_range(days[0], periods=24 * len(days) + 1, freq="h")
+            grid = df_h.set_index("time").reindex(hourly_grid)
+            totals = grid.precipitation.iloc[1:].to_numpy(dtype=float).reshape(-1, 24)
+            complete = (np.isfinite(totals) & (totals >= 0)).all(axis=1)
+            sounding_times = days + pd.Timedelta(hours=synoptic_hour)
+            snd_daily = grid.reindex(sounding_times)
 
             wspd10 = snd_daily["wind_speed_10m"].to_numpy(dtype=np.float64)
             wdir10 = np.radians(snd_daily["wind_direction_10m"].to_numpy(dtype=np.float64))
             wspd700 = snd_daily["wind_speed_700hPa"].to_numpy(dtype=np.float64)
             wdir700 = np.radians(snd_daily["wind_direction_700hPa"].to_numpy(dtype=np.float64))
-            tp_mm = np.maximum(tp_daily.to_numpy(dtype=np.float64), 0.0)
+            tp_mm = np.where(complete, totals.sum(axis=1), np.nan)
 
             out = pd.DataFrame(
                 {
                     "station_id": st.station_id,
                     "region": st.region,
-                    "obs_time_utc": tp_daily.index,
+                    "obs_time_utc": days + pd.Timedelta(days=1),
+                    "valid_start_utc": days,
+                    "valid_end_utc": days + pd.Timedelta(days=1),
+                    "sounding_time_utc": sounding_times,
+                    "init_time_utc": pd.NaT,
+                    "available_time_utc": pd.NaT,
+                    "lead_hours": np.nan,
+                    "source_kind": "historical_nwp",
+                    "is_complete": complete,
+                    "accum_hours": 24,
                     "source": "open_meteo_hist_nwp",
                     "tp_mm": tp_mm,
                     "t2m_k": snd_daily["temperature_2m"].to_numpy(dtype=np.float64) + KELVIN_OFFSET,
@@ -342,7 +361,7 @@ def extract_historical_nwp_soundings(
                 z_m = snd_daily[f"geopotential_height_{lvl}hPa"].to_numpy(dtype=np.float64)
                 out[f"t{lvl}"] = t_c + KELVIN_OFFSET
                 out[f"r{lvl}"] = rh_f
-                out[f"z{lvl}"] = z_m * 9.80665
+                out[f"z{lvl}"] = z_m
                 out[f"w{lvl}"] = base_omega * lvl_profile.get(int(lvl), 0.5) * rh_f
 
             frames.append(out)
@@ -353,3 +372,7 @@ def extract_historical_nwp_soundings(
     if not frames:
         return pd.DataFrame()
     return pd.concat(frames, ignore_index=True)
+
+
+fetch_open_meteo_soundings = extract_historical_nwp_soundings
+fetch_hrrr_soundings = extract_hrrr_fx_soundings

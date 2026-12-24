@@ -19,7 +19,13 @@ from snowfall.physics.thermodynamics import (
     wet_bulb_snow_level,
     wet_bulb_temperature,
 )
-from snowfall.terrain import brunt_vaisala_frequency, froude_number, upslope_forcing
+from snowfall.terrain import (
+    brunt_vaisala_frequency,
+    froude_number,
+    interpolate_sector_exposure,
+    upslope_forcing,
+    wind_from_azimuth_deg,
+)
 
 PRESSURE_LEVELS_HPA: tuple[int, ...] = (1000, 925, 850, 700, 600, 500)
 
@@ -48,6 +54,10 @@ FEATURE_COLUMNS: tuple[str, ...] = (
     "slope_deg",
     "shelter_m",
     "orographic_prior",
+    "wind_sector_exposure",
+    "directional_upslope_mps",
+    "inversion_strength_c",
+    "profile_valid",
 )
 
 
@@ -63,11 +73,17 @@ def compute_sounding_features(
         return pd.DataFrame()
 
     snd = soundings_df.copy()
-    snd["obs_time_utc"] = pd.to_datetime(snd["obs_time_utc"], utc=True)
+    time_col = "obs_time_utc" if "obs_time_utc" in snd else "valid_end_utc"
+    snd["obs_time_utc"] = pd.to_datetime(snd[time_col], utc=True)
 
     terr = terrain_df.copy()
     if "entity_id" not in terr.columns and entity_col in terr.columns:
         terr["entity_id"] = terr[entity_col]
+    sectors = [
+        next((c for c in (f"exposure_sector_{k:02d}", f"exposure_sector_{k}", f"upslope_s{k:02d}")
+              if c in terr), f"upslope_s{k:02d}")
+        for k in range(16)
+    ]
     terr_keep = [
         c
         for c in (
@@ -79,6 +95,7 @@ def compute_sounding_features(
             "grad_z_y",
             "shelter_m",
             "orographic_prior",
+            *sectors,
         )
         if c in terr.columns
     ]
@@ -115,17 +132,20 @@ def compute_sounding_features(
     sp_pa = df["sp_pa"].to_numpy(dtype=np.float64)
     u10 = df["u10m"].to_numpy(dtype=np.float64)
     v10 = df["v10m"].to_numpy(dtype=np.float64)
-    u700 = df["u700"].to_numpy(dtype=np.float64)
-    v700 = df["v700"].to_numpy(dtype=np.float64)
+    u700 = df.get("u700", df["u10m"]).to_numpy(dtype=np.float64)
+    v700 = df.get("v700", df["v10m"]).to_numpy(dtype=np.float64)
+    usable_wind = (sp_pa >= 70_000) & np.isfinite(u700) & np.isfinite(v700)
+    u700 = np.where(usable_wind, u700, u10)
+    v700 = np.where(usable_wind, v700, v10)
     tp_mm = np.maximum(df["tp_mm"].to_numpy(dtype=np.float64), 0.0)
 
     tw2m_c = wet_bulb_temperature(t2m_k, sp_pa, r2m) - KELVIN_OFFSET
-    sl_out = wet_bulb_snow_level(t_prof, p_pa, r_prof, z_prof, axis=-1)
+    sl_out = wet_bulb_snow_level(t_prof, p_pa, r_prof, z_prof, surface_p_pa=sp_pa)
     snow_level_m = np.where(np.isfinite(sl_out["snow_level_m"]), sl_out["snow_level_m"], 4500.0)
     phase = precip_phase_probability(
         tw2m_c, sl_out["max_warm_nose_tw_c"], sl_out["warm_nose_depth_m"]
     )
-    dgz = dgz_overlap_index(t_prof, r_prof, w_prof, p_pa, axis=-1)
+    dgz = dgz_overlap_index(t_prof, r_prof, w_prof, p_pa, surface_p_pa=sp_pa)
     kuchera = slr_kuchera(t_prof, p_pa, sfc_p_pa=sp_pa, axis=-1)
     cobb = slr_cobb(t_prof, r_prof, w_prof, p_pa, sfc_p_pa=sp_pa, axis=-1)
     wind_10m = np.hypot(u10, v10)
@@ -149,15 +169,34 @@ def compute_sounding_features(
     grad_y = df["grad_z_y"].to_numpy(dtype=np.float64)
     upslope_700 = upslope_forcing(u700, v700, grad_x, grad_y)
 
-    # Brunt-Vaisala N across 850 -> 700 hPa layer and Froude number against regional barrier height
-    idx_850 = list(levels_hpa).index(850)
-    idx_700 = list(levels_hpa).index(700)
-    dz_850_700 = np.maximum(z_prof[:, idx_700] - z_prof[:, idx_850], 500.0)
-    bv_n = brunt_vaisala_frequency(
-        t_prof[:, idx_850], t_prof[:, idx_700], 85_000.0, 70_000.0, dz_850_700
+    exposure = interpolate_sector_exposure(
+        df.reindex(columns=sectors).to_numpy(dtype=float), wind_from_azimuth_deg(u700, v700)
     )
+    local_grade = np.divide(upslope_700, wind_700, out=np.zeros(n), where=wind_700 > 0)
+    exposure = np.where(np.isfinite(exposure), exposure, local_grade)
+    df["wind_sector_exposure"] = exposure
+    df["directional_upslope_mps"] = exposure * wind_700
+
+    # Use the lowest two resolved levels for stability, all adjacent layers for inversions.
+    valid = (p_pa <= sp_pa[:, None]) & np.isfinite(t_prof) & np.isfinite(z_prof)
+    order = np.argsort(np.where(valid, z_prof, np.inf), axis=1)
+    t = np.take_along_axis(t_prof, order, axis=1)
+    z = np.take_along_axis(z_prof, order, axis=1)
+    p = np.take_along_axis(p_pa, order, axis=1)
+    pairs = np.take_along_axis(valid, order, axis=1)[:, 1:] & (np.diff(z) > 0)
+    df["inversion_strength_c"] = np.max(np.where(pairs, np.diff(t), 0), axis=1, initial=0)
+    resolved = pairs.any(axis=1)
+    df["profile_valid"] = resolved
+    rows = np.flatnonzero(resolved)
+    bv_n = np.zeros(n)
+    if rows.size:
+        lo = pairs[rows].argmax(axis=1)
+        hi = lo + 1
+        bv_n[rows] = brunt_vaisala_frequency(
+            t[rows, lo], t[rows, hi], p[rows, lo], p[rows, hi], z[rows, hi] - z[rows, lo]
+        )
     barrier_h = np.where(df["region"].astype(str) == "wasatch", 1500.0, 900.0)
-    fr = froude_number(wind_700, bv_n, barrier_h)
+    fr = np.where(resolved, froude_number(wind_700, bv_n, barrier_h), 0.0)
 
     doy = df["obs_time_utc"].dt.dayofyear.to_numpy(dtype=np.float64)
     angle = 2.0 * np.pi * doy / 365.25
@@ -211,6 +250,7 @@ def build_training_frame(
             "obs_time_utc",
             "water_year",
             "qpf_mm",
+            "precip_measured_mm",
             "qsf_mm",
             "delta_swe_mm",
             "delta_depth_mm",

@@ -12,7 +12,8 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
-from snowfall.catalog import PilotCatalog
+from snowfall.catalog import PilotCatalog, PilotResort
+from snowfall.ensemble.elevation import FT_TO_M, downscale_elevation_profile
 from snowfall.serve.payload import build_public_scorecard_payload
 from snowfall.store import (
     GroundTruthStore,
@@ -54,61 +55,33 @@ TRUTH_COLUMNS: tuple[str, ...] = (
     "slr_qc_passed",
 )
 
-_N_QUANTILE_MEMBERS = 21
-_QUANTILE_GRID = np.linspace(0.0, 1.0, _N_QUANTILE_MEMBERS, dtype=np.float64)
-_VALID_BANDS = frozenset(("base", "mid", "summit"))
+_VALID_BANDS = ("base", "mid", "summit")
 
 
-def _expand_quantiles_to_members_mm(
-    p10_in: float,
-    p50_in: float,
-    p90_in: float,
-) -> np.ndarray:
-    """Expand `(p10_in, p50_in, p90_in)` into a monotonic 21-member ensemble in mm.
-
-    Uses piecewise-linear interpolation on `u in [0, 1]` (step 0.05) so that indices
-    2, 10, and 18 reproduce `p10`, `p50`, and `p90` exactly, with lower tail clipped
-    at zero.
-    """
-    p10 = max(0.0, float(p10_in)) * INCHES_TO_MM
-    p50 = max(p10, float(p50_in) * INCHES_TO_MM)
-    p90 = max(p50, float(p90_in) * INCHES_TO_MM)
-
-    slope_lo = (p50 - p10) / 0.40
-    slope_hi = (p90 - p50) / 0.40
-
-    u = _QUANTILE_GRID
-    members = np.where(
-        u <= 0.50,
-        p10 + (u - 0.10) * slope_lo,
-        p50 + (u - 0.50) * slope_hi,
-    )
-    return np.maximum(0.0, members)
-
-
-def _extract_window_slr(payload: dict[str, Any], window_hours: int) -> float:
-    """Return mean positive finite SLR from payload timeline steps within `window_hours`."""
-    timeline = payload.get("timeline")
-    if not isinstance(timeline, list) or not timeline:
-        return float("nan")
-    vals: list[float] = []
-    for step in timeline:
-        if not isinstance(step, dict):
-            continue
-        lh = step.get("lead_hours")
-        slr = step.get("slr")
-        if lh is None or slr is None:
-            continue
-        try:
-            lh_f = float(lh)
-            slr_f = float(slr)
-        except (TypeError, ValueError):
-            continue
-        if lh_f <= float(window_hours) and np.isfinite(slr_f) and slr_f > 0.0:
-            vals.append(slr_f)
-    if not vals:
-        return float("nan")
-    return float(np.mean(vals))
+def save_forecast_inputs(
+    snapshot: Path, trajectories: pd.DataFrame, inputs: dict[str, Any]
+) -> None:
+    """Persist private payload inputs and actual elevation-adjusted member paths."""
+    df = trajectories.copy().reset_index(drop=True)
+    for slug, resort_rows in df.groupby("resort_slug"):
+        meta = inputs["resorts"][slug]
+        resort = PilotResort(**meta["resort"])
+        for _, step in resort_rows.groupby("lead_hours"):
+            profile = downscale_elevation_profile(
+                resort, step.snowfall_mm.to_numpy(), step.qpf_mm.to_numpy(),
+                step.slr.fillna(10.0).to_numpy(), tw_ref_c=float(step.tw2m_c.median()),
+                ref_elev_m=resort.mid_ft * FT_TO_M, snow_level_m=float(step.snow_level_m.median()),
+                wind_gust_mps=float(step.wind_gust_mps.median()),
+            )
+            for band, snow in profile["band_member_snow_in"].items():
+                df.loc[step.index, f"{band}_snowfall_mm"] = snow * INCHES_TO_MM
+        cal = meta["calibration_applied"]
+        df.loc[resort_rows.index, "calibration_status"] = (
+            "rejected" if cal.get("reason") else
+            "+".join(k for k in ("phase2_ml", "phase3_emos") if cal[k]) or "uncalibrated"
+        )
+    _atomic_write_parquet(df, snapshot / "shadow_trajectories.parquet")
+    _atomic_write_json(inputs, snapshot / "forecast_inputs.json")
 
 
 def _atomic_write_parquet(df: pd.DataFrame, path: Path) -> None:
@@ -224,95 +197,39 @@ def load_archived_payload_forecasts(
     *,
     band: str = "mid",
 ) -> pd.DataFrame:
-    """Load resort JSON payloads into canonical `VerificationHarness` forecast schema.
-
-    Supports both a single payload directory (`<dir>/resorts/*.json`) and a multi-snapshot
-    archive directory (`<dir>/*/resorts/*.json`). Expands `(p10_in, p50_in, p90_in)` for
-    each `24h` / `72h` / `7d` total window into a 21-member quantile ensemble in mm.
-    """
+    """Sum complete, observed member paths only; display-only archives are unscorable."""
     if band not in _VALID_BANDS:
-        raise ValueError(f"Unsupported elevation band {band!r}; expected one of {sorted(_VALID_BANDS)}")
-
+        raise ValueError(f"Unsupported elevation band {band!r}")
     root = Path(archive_or_payloads_dir)
-    if not root.exists():
-        return _empty_forecasts_df()
-
-    seen: set[Path] = set()
-    json_files: list[Path] = []
-    candidates = list((root / "resorts").glob("*.json")) if (root / "resorts").is_dir() else []
-    candidates.extend(root.glob("*/resorts/*.json"))
-    for p in sorted(candidates):
-        rp = p.resolve()
-        if rp not in seen:
-            seen.add(rp)
-            json_files.append(p)
-
-    if not json_files:
-        return _empty_forecasts_df()
-
-    records: list[dict[str, Any]] = []
-    for jf in json_files:
-        payload = json.loads(jf.read_text(encoding="utf-8"))
-        init_ts = pd.to_datetime(payload["init_time_utc"], utc=True)
-        resort_slug = str(payload["resort_slug"])
-        region = str(payload["region"])
-        totals = payload.get("elevations", {}).get(band, {}).get("totals", {})
-
-        for label, window_h in SHADOW_WINDOWS:
-            w = totals.get(label)
-            if not isinstance(w, dict):
+    name = "shadow_trajectories.parquet"
+    files = [root / name] if (root / name).is_file() else sorted(root.glob(f"*/{name}"))
+    parts = []
+    keys = ["init_time_utc", "resort_slug", "region", "member_id", "calibration_status"]
+    for path in files:
+        df = pd.read_parquet(path)
+        df["snowfall_mm"] = df[f"{band}_snowfall_mm"]
+        expected_end = df.init_time_utc + pd.to_timedelta(df.lead_hours, unit="h")
+        df = df[
+            df.valid_end_utc.eq(expected_end) & df.lead_hours.gt(0) & df.lead_hours.mod(6).eq(0)
+            & df.valid_start_utc.eq(expected_end - pd.Timedelta(hours=6))
+        ]
+        for _, hours in SHADOW_WINDOWS:
+            groups = df[df.lead_hours <= hours].groupby(keys)
+            totals = groups[["snowfall_mm", "qpf_mm"]].sum(min_count=hours // 6)
+            complete = groups.lead_hours.nunique().eq(hours // 6) & groups.size().eq(hours // 6)
+            totals = totals[complete].dropna().reset_index()
+            if totals.empty:
                 continue
-            members_mm = _expand_quantiles_to_members_mm(
-                w["p10_in"],
-                w["p50_in"],
-                w["p90_in"],
-            )
-            valid_end = init_ts + pd.Timedelta(hours=window_h)
-            slr = _extract_window_slr(payload, window_h)
-            has_slr = np.isfinite(slr) and slr > 0.0
-
-            for member_id, qsf_mm in enumerate(members_mm):
-                qsf_val = float(qsf_mm)
-                qpf_val = qsf_val / slr if has_slr else float("nan")
-                records.append(
-                    {
-                        "init_time_utc": init_ts,
-                        "valid_end_utc": valid_end,
-                        "lead_hours": window_h,
-                        "resort_slug": resort_slug,
-                        "region": region,
-                        "source": "snowfall_live",
-                        "snowfall_mm": qsf_val,
-                        "qpf_mm": qpf_val,
-                        "slr": slr,
-                        "member_id": member_id,
-                    }
-                )
-
-    if not records:
+            totals["lead_hours"] = hours
+            totals["valid_end_utc"] = totals.init_time_utc + pd.Timedelta(hours=hours)
+            totals["source"] = "snowfall_live"
+            totals["slr"] = totals.snowfall_mm / totals.qpf_mm.where(totals.qpf_mm > 0)
+            parts.append(totals[[*FORECAST_COLUMNS, "calibration_status"]])
+    if not parts:
         return _empty_forecasts_df()
-
-    df = pd.DataFrame.from_records(records, columns=list(FORECAST_COLUMNS))
-    df["init_time_utc"] = _to_utc_ns(df["init_time_utc"])
-    df["valid_end_utc"] = _to_utc_ns(df["valid_end_utc"])
-    df["lead_hours"] = df["lead_hours"].astype("int32")
-    df["member_id"] = df["member_id"].astype("int32")
-    df["snowfall_mm"] = df["snowfall_mm"].astype("float64")
-    df["qpf_mm"] = df["qpf_mm"].astype("float64")
-    df["slr"] = df["slr"].astype("float64")
-
-    df = (
-        df.drop_duplicates(
-            subset=["init_time_utc", "valid_end_utc", "lead_hours", "resort_slug", "member_id"],
-            keep="last",
-        )
-        .sort_values(
-            ["init_time_utc", "resort_slug", "lead_hours", "member_id"],
-            kind="mergesort",
-        )
-        .reset_index(drop=True)
+    return pd.concat(parts, ignore_index=True).drop_duplicates(
+        ["init_time_utc", "resort_slug", "lead_hours", "member_id"], keep="last"
     )
-    return df
 
 
 def _empty_truth_df() -> pd.DataFrame:
@@ -423,89 +340,37 @@ def build_resort_truth_from_store(
     ).reset_index(drop=True)
 
 
-def _align_forecasts_tolerant(
-    fc_df: pd.DataFrame,
-    obs_df: pd.DataFrame,
-    *,
-    tolerance_hours: float = 12.0,
-) -> pd.DataFrame:
-    """Snap forecast `valid_end_utc` to nearest `obs_time_utc` per resort within tolerance."""
-    if fc_df.empty or obs_df.empty:
-        return pd.DataFrame(columns=fc_df.columns)
+def _scorecard_modes(df: pd.DataFrame) -> pd.DataFrame:
+    out = df.copy()
+    if "eval_mode" not in out:
+        out["eval_mode"] = "historical_diagnostic"
+    # Legacy shadow rows were reconstructed from quantiles, not real members.
+    out = out[out.eval_mode.ne("shadow_live") | out.eval_mode.isna()].copy()
+    out.loc[out.eval_mode.ne("operational_shadow") | out.eval_mode.isna(), "eval_mode"] = "historical_diagnostic"
+    return out
 
-    left = fc_df.copy()
-    left["valid_end_utc"] = _to_utc_ns(left["valid_end_utc"])
-    left["resort_slug"] = left["resort_slug"].astype(str)
-    left = left.sort_values("valid_end_utc", kind="mergesort").reset_index(drop=True)
 
-    right = (
-        obs_df[["resort_slug", "obs_time_utc"]]
-        .drop_duplicates(subset=["resort_slug", "obs_time_utc"])
-        .copy()
+def public_scorecard(df: pd.DataFrame) -> dict[str, Any]:
+    payload = build_public_scorecard_payload(
+        _scorecard_modes(df), notes="Historical diagnostics are not operational shadow verification."
     )
-    right["obs_time_utc"] = _to_utc_ns(right["obs_time_utc"])
-    right["resort_slug"] = right["resort_slug"].astype(str)
-    right = right.sort_values("obs_time_utc", kind="mergesort").reset_index(drop=True)
-
-    matched = pd.merge_asof(
-        left,
-        right,
-        left_on="valid_end_utc",
-        right_on="obs_time_utc",
-        by="resort_slug",
-        direction="nearest",
-        tolerance=pd.Timedelta(hours=tolerance_hours),
-    )
-    matched = matched[matched["obs_time_utc"].notna()].copy()
-    if matched.empty:
-        return pd.DataFrame(columns=fc_df.columns)
-
-    matched["valid_end_utc"] = matched["obs_time_utc"]
-    return matched.drop(columns=["obs_time_utc"]).reset_index(drop=True)
-
-
-def _prepare_baselines_for_shadow(baselines_df: pd.DataFrame) -> pd.DataFrame:
-    if baselines_df.empty:
-        return pd.DataFrame(columns=[*FORECAST_COLUMNS, "window_hours"])
-
-    df = baselines_df.copy()
-    df["init_time_utc"] = _to_utc_ns(df["init_time_utc"])
-    df["valid_end_utc"] = _to_utc_ns(df["valid_end_utc"])
-
-    if "window_hours" not in df.columns or df["window_hours"].isna().any():
-        inferred = pd.Series(np.nan, index=df.index, dtype="float64")
-        if "valid_start_utc" in df.columns:
-            vs = _to_utc_ns(df["valid_start_utc"])
-            inferred = (df["valid_end_utc"] - vs).dt.total_seconds() / 3600.0
-        if "lead_hours" in df.columns:
-            inferred = inferred.fillna(pd.to_numeric(df["lead_hours"], errors="coerce"))
-        inferred = inferred.fillna(24.0)
-        if "window_hours" in df.columns:
-            df["window_hours"] = pd.to_numeric(df["window_hours"], errors="coerce").fillna(inferred)
-        else:
-            df["window_hours"] = inferred
-    df["window_hours"] = df["window_hours"].round().astype("int32")
-
-    if "lead_hours" not in df.columns:
-        df["lead_hours"] = df["window_hours"]
-    else:
-        df["lead_hours"] = (
-            pd.to_numeric(df["lead_hours"], errors="coerce")
-            .fillna(df["window_hours"])
-            .round()
-            .astype("int32")
-        )
-
-    if "member_id" not in df.columns:
-        df["member_id"] = -1
-    df["member_id"] = pd.to_numeric(df["member_id"], errors="coerce").fillna(-1).astype("int32")
-
-    for col in ("snowfall_mm", "qpf_mm", "slr"):
-        if col not in df.columns:
-            df[col] = np.nan
-        df[col] = pd.to_numeric(df[col], errors="coerce").astype("float64")
-
-    return df[[*FORECAST_COLUMNS, "window_hours"]].reset_index(drop=True)
+    for mode in ("historical_diagnostic", "operational_shadow"):
+        rows = [row for row in payload["rows"] if row["eval_mode"] == mode]
+        for row in rows:
+            row["calibration_status"] = row.get("calibration_status") or "unknown"
+            if not row.get("n_paired_baseline"):
+                row.update(status="insufficient_baseline_coverage", n_paired_baseline=0, skill_vs_nbm=None)
+        cases = [r for r in rows if mode == "historical_diagnostic" or r["source"] == "snowfall_live"]
+        paired = sum(int(r["n_paired_baseline"]) for r in cases)
+        payload[mode] = {
+            "rows": rows, "n": sum(int(r.get("n") or 0) for r in cases),
+            "n_paired_baseline": paired,
+            "baseline_status": "paired" if paired else "insufficient_baseline_coverage",
+            "calibration_status": sorted({r["calibration_status"] for r in cases}),
+        }
+    # Legacy readers consume only rows; never present diagnostics as operational scores.
+    payload["rows"] = payload["operational_shadow"]["rows"]
+    return payload
 
 
 def run_shadow_verification(
@@ -517,14 +382,7 @@ def run_shadow_verification(
     scorecard_parquet: Path | None = None,
     scorecard_json: Path | None = None,
 ) -> pd.DataFrame:
-    """Archive live payloads, score overlapping shadow forecasts vs daily obs, and refresh scorecards.
-
-    Combines archived `snowfall_live` payloads with `store.read_baselines()` (NWS/NBM/HRDPS),
-    matches forecast `valid_end_utc` within +/-12h of daily observation dates per window
-    (24h / 72h / 168h), tags new shadow rows with `eval_mode="shadow_live"`, preserves
-    existing `eval_mode="historical_oos"` rows from `scorecard_parquet`, and writes both
-    updated `scorecard.parquet` and `scorecard.json`.
-    """
+    """Verify actual members and eligible baselines against identical observation intervals."""
     payloads_path = Path(payloads_dir)
     if archive_dir is not None:
         archive_path = Path(archive_dir)
@@ -533,51 +391,25 @@ def run_shadow_verification(
     else:
         live_df = load_archived_payload_forecasts(payloads_path)
 
-    forecast_parts: list[pd.DataFrame] = []
+    shadow_df = pd.DataFrame()
     if not live_df.empty:
-        live_with_w = live_df.copy()
-        live_with_w["window_hours"] = live_with_w["lead_hours"].astype("int32")
-        forecast_parts.append(live_with_w)
-
-    baselines_df = _prepare_baselines_for_shadow(store.read_baselines())
-    if not baselines_df.empty:
-        forecast_parts.append(baselines_df)
-
-    all_forecasts = (
-        pd.concat(forecast_parts, ignore_index=True)
-        if forecast_parts
-        else pd.DataFrame(columns=[*FORECAST_COLUMNS, "window_hours"])
-    )
-
-    window_set = tuple(sorted({int(w) for _, w in SHADOW_WINDOWS} | (
-        set(int(w) for w in all_forecasts["window_hours"].dropna().unique())
-        if not all_forecasts.empty
-        else set()
-    )))
-    truth_df = build_resort_truth_from_store(store, catalog, window_hours=window_set)
-
-    harness = VerificationHarness()
-    shadow_parts: list[pd.DataFrame] = []
-    if not all_forecasts.empty and not truth_df.empty:
-        for w_h in window_set:
-            fc_w = all_forecasts[all_forecasts["window_hours"] == w_h]
-            obs_w = truth_df[truth_df["window_hours"] == w_h]
-            if fc_w.empty or obs_w.empty:
-                continue
-            snapped_fc = _align_forecasts_tolerant(fc_w, obs_w, tolerance_hours=12.0)
-            if snapped_fc.empty:
-                continue
-            snapped_fc = snapped_fc.drop_duplicates(
-                subset=["source", "init_time_utc", "valid_end_utc", "lead_hours", "resort_slug", "member_id"],
-                keep="last",
-            )
-            sc_w = harness.score(snapped_fc, obs_w, group_by=("source", "region"))
-            if not sc_w.empty:
-                sc_w["window_hours"] = int(w_h)
-                sc_w["eval_mode"] = "shadow_live"
-                shadow_parts.append(sc_w)
-
-    shadow_df = pd.concat(shadow_parts, ignore_index=True) if shadow_parts else pd.DataFrame()
+        live_df["window_hours"] = live_df.lead_hours
+        live_df["forecast_cutoff_utc"] = live_df.init_time_utc
+        keys = ["resort_slug", "valid_end_utc", "window_hours"]
+        baselines = store.read_baselines()
+        if not baselines.empty:
+            baselines = baselines.merge(live_df[keys + ["forecast_cutoff_utc"]].drop_duplicates(), on=keys)
+            baselines = baselines[baselines.init_time_utc <= baselines.forecast_cutoff_utc]
+            groups = baselines.groupby([*keys, "source"])
+            baselines = baselines[baselines.init_time_utc == groups.init_time_utc.transform("max")].copy()
+            baselines["calibration_status"] = "baseline"
+        forecasts = pd.concat([live_df, baselines], ignore_index=True) if not baselines.empty else live_df
+        shadow_df = VerificationHarness().score(
+            forecasts, build_resort_truth_from_store(store, catalog),
+            group_by=("source", "region", "window_hours", "calibration_status"),
+        )
+        if not shadow_df.empty:
+            shadow_df["eval_mode"] = "operational_shadow"
 
     sc_parquet_path = (
         Path(scorecard_parquet) if scorecard_parquet is not None else (store.root / "scorecard.parquet")
@@ -588,13 +420,8 @@ def run_shadow_verification(
 
     hist_df = pd.DataFrame()
     if sc_parquet_path.is_file():
-        existing_df = pd.read_parquet(sc_parquet_path, engine="pyarrow")
-        if not existing_df.empty:
-            if "eval_mode" not in existing_df.columns:
-                existing_df["eval_mode"] = "historical_oos"
-            else:
-                existing_df["eval_mode"] = existing_df["eval_mode"].fillna("historical_oos")
-            hist_df = existing_df[existing_df["eval_mode"] != "shadow_live"].copy()
+        existing_df = _scorecard_modes(pd.read_parquet(sc_parquet_path, engine="pyarrow"))
+        hist_df = existing_df[existing_df.eval_mode == "historical_diagnostic"]
 
     if not hist_df.empty and not shadow_df.empty:
         combined = pd.concat([hist_df, shadow_df], ignore_index=True)
@@ -607,13 +434,6 @@ def run_shadow_verification(
 
     _atomic_write_parquet(combined, sc_parquet_path)
 
-    scorecard_payload = build_public_scorecard_payload(
-        combined,
-        notes=(
-            "Historical out-of-sample CV (historical_oos) and live shadow-mode verification "
-            "(shadow_live) across Wasatch (UT) and Green Mountains (VT)."
-        ),
-    )
-    _atomic_write_json(scorecard_payload, sc_json_path)
+    _atomic_write_json(public_scorecard(combined), sc_json_path)
 
     return combined

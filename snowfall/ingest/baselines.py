@@ -22,13 +22,16 @@ _WINDOW_FIELDS: tuple[tuple[str, int], ...] = (
 
 
 def parse_ski_tracker_forecast(
-    payload: Mapping[str, Any], catalog: PilotCatalog
+    payload: Mapping[str, Any], catalog: PilotCatalog, *,
+    forecast_cutoff_utc: str | pd.Timestamp | None = None,
 ) -> pd.DataFrame:
     """Parse a `ski-tracker/public/data/forecast.json` payload into canonical baseline rows."""
     generated_at = payload.get("generatedAt")
     if not generated_at:
         raise ValueError("ski-tracker forecast payload missing 'generatedAt'")
     init_ts = pd.to_datetime(generated_at, utc=True)
+    if forecast_cutoff_utc is not None and not init_ts <= pd.to_datetime(forecast_cutoff_utc, utc=True):
+        return pd.DataFrame(columns=list(BASELINE_COLUMNS))
     resorts_payload = payload.get("resorts") or {}
     pilot_by_slug = catalog.resorts_by_slug
 
@@ -46,7 +49,7 @@ def parse_ski_tracker_forecast(
                 snow_in = float(raw_in)
             except (TypeError, ValueError):
                 continue
-            if np.isnan(snow_in):
+            if not np.isfinite(snow_in) or snow_in < 0:
                 continue
             valid_end = init_ts + pd.Timedelta(hours=window_hours)
             rows.append(
@@ -75,11 +78,13 @@ def archive_ski_tracker_forecast(
     forecast_json_path: Path | str,
     store: GroundTruthStore,
     catalog: PilotCatalog,
+    *,
+    forecast_cutoff_utc: str | pd.Timestamp | None = None,
 ) -> int:
     """Read `forecast.json` read-only and upsert pilot-resort baseline rows into the store."""
     path = Path(forecast_json_path)
     payload = json.loads(path.read_text(encoding="utf-8"))
-    df = parse_ski_tracker_forecast(payload, catalog)
+    df = parse_ski_tracker_forecast(payload, catalog, forecast_cutoff_utc=forecast_cutoff_utc)
     if df.empty:
         return 0
     return store.upsert_baselines(df)

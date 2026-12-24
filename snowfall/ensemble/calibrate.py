@@ -11,6 +11,7 @@ import numpy as np
 import pandas as pd
 from scipy.optimize import minimize
 
+from snowfall.ml.models import FEATURE_VERSION
 from snowfall.verify.metrics import fair_crps, rank_histogram
 
 
@@ -35,6 +36,12 @@ class EMOSCalibrator:
     b0: float = 0.5413  # softplus(0.5413) ~ 1.0
     b1: float = 0.0
     b_wind: float = 0.0
+    feature_version: str = FEATURE_VERSION
+    accum_hours: float = 6.0
+    lead_range_h: tuple[float, float] = (0.0, 384.0)
+    train_cutoff_utc: str | None = None
+    source_kind: str = "stitched"
+
 
     def _params(self) -> np.ndarray:
         return np.array(
@@ -125,6 +132,11 @@ class EMOSCalibrator:
             options={"maxiter": 600, "xatol": 1e-3, "fatol": 1e-4},
         )
         p_opt = res.x
+        # The simplex may drift on unidentifiable dimensions. Do not require
+        # covariates at inference that did not participate in the fit.
+        for index, values in ((2, ek_v), (3, up_v), (6, wn_v)):
+            if not np.any(values):
+                p_opt[index] = 0.0
         (
             self.a0,
             self.a1,
@@ -217,105 +229,143 @@ class EMOSCalibrator:
         return obj
 
 
+def _window(df: pd.DataFrame) -> float:
+    if "accum_hours" in df:
+        hours = df["accum_hours"]
+    elif "valid_start_utc" in df:
+        hours = (pd.to_datetime(df["valid_end_utc"], utc=True)
+                 - pd.to_datetime(df["valid_start_utc"], utc=True)).dt.total_seconds() / 3600
+    else:
+        # The legacy live stitcher emits six-hour buckets without a window column.
+        return 6.0
+    if hours.nunique(dropna=False) != 1 or not np.isfinite(hours.iloc[0]) or hours.iloc[0] <= 0:
+        raise ValueError("Invalid or mixed accum_hours")
+    return float(hours.iloc[0])
+
+
+def _groups(df: pd.DataFrame) -> list[str]:
+    return [c for c in ("resort_slug", "init_time_utc", "valid_end_utc", "lead_hours") if c in df]
+
+
+def fit_stitched_oos(
+    stitched: pd.DataFrame, *, train_cutoff_utc: str, lead_bin_hours: int = 24
+) -> tuple[dict[tuple[float, float], EMOSCalibrator], pd.DataFrame]:
+    """Fit on completed windows and return only future cycles as OOS predictions.
+
+    Input is long-form stitched members with matching-window observed ``qsf_mm``.
+    Bins are right-closed, e.g. (0, 24], (24, 48].
+    """
+    if "accum_hours" not in stitched and "valid_start_utc" not in stitched:
+        raise ValueError("Training requires explicit accumulation windows")
+    window = _window(stitched)
+    cutoff = pd.to_datetime(train_cutoff_utc, utc=True)
+    if lead_bin_hours <= 0 or not (stitched["lead_hours"] > 0).all():
+        raise ValueError("Expected positive bin width and leads")
+    keys = _groups(stitched)
+    models = {}
+    frames = []
+    bins = np.ceil(stitched["lead_hours"] / lead_bin_hours) * lead_bin_hours
+    for upper, rows in stitched.groupby(bins):
+        train = rows.loc[pd.to_datetime(rows["valid_end_utc"], utc=True) <= cutoff]
+        test = rows.loc[pd.to_datetime(rows["init_time_utc"], utc=True) > cutoff]
+        if train.empty:
+            continue
+        members = train.pivot(index=keys, columns="member_id", values="snowfall_mm")
+        truth = train.groupby(keys)["qsf_mm"].first().reindex(members.index)
+        valid = np.isfinite(truth) & np.isfinite(members).all(axis=1)
+        if valid.sum() < 5 or members.shape[1] < 2:
+            continue
+        bounds = (float(upper - lead_bin_hours), float(upper))
+        model = EMOSCalibrator(accum_hours=window, lead_range_h=bounds,
+                               train_cutoff_utc=cutoff.isoformat())
+        models[bounds] = model.fit(members.loc[valid].to_numpy(), truth.loc[valid].to_numpy())
+        if not test.empty:
+            calibrated, flags = apply_live_calibration(test, emos=model)
+            if not flags["phase3_emos"]:
+                raise ValueError(flags["reason"])
+            frames.append(calibrated)
+    return models, pd.concat(frames) if frames else stitched.iloc[:0].copy()
+
+
+def _validate(model: Any, df: pd.DataFrame, window: float) -> None:
+    # Inspect serialized fields, not class defaults inherited by pre-versioned pickles.
+    state = vars(model)
+    if state.get("accum_hours") != window:
+        raise ValueError(f"accum_hours mismatch: artifact={state.get('accum_hours')}, input={window}")
+    if state.get("feature_version") != FEATURE_VERSION:
+        raise ValueError("Missing or incompatible feature_version")
+    limits = state.get("lead_range_h")
+    if not limits or len(limits) != 2 or not df["lead_hours"].between(*limits).all():
+        raise ValueError("Missing or incompatible lead_range_h")
+
+
 def apply_live_calibration(
     stitched_df: pd.DataFrame,
     *,
     terrain_row: Mapping[str, Any] | None = None,
     ml_bundle: Any | None = None,
-    emos: EMOSCalibrator | None = None,
-) -> tuple[pd.DataFrame, dict[str, bool]]:
-    """Apply saved Phase 2 ML SLR/phase calibration and Phase 3 EMOS spread calibration."""
+    emos: EMOSCalibrator | Mapping[tuple[float, float], EMOSCalibrator] | None = None,
+) -> tuple[pd.DataFrame, dict[str, Any]]:
+    """Apply compatible artifacts atomically; never synthesize profile diagnostics."""
     applied = {"phase2_ml": False, "phase3_emos": False}
-    if stitched_df.empty:
-        return stitched_df.copy(), applied
-
     out = stitched_df.copy()
-    elev_m = float((terrain_row or {}).get("dem_elevation_m", 1500.0))
-    slope_deg = float((terrain_row or {}).get("slope_deg", 10.0))
-    shelter_m = float((terrain_row or {}).get("shelter_m", 0.0))
-    oro_prior = float((terrain_row or {}).get("orographic_prior", 1.0))
+    if out.empty or (ml_bundle is None and emos is None):
+        return out, applied
+    terrain = terrain_row if terrain_row is not None else {}
+    try:
+        window = _window(out)
+        if ml_bundle is not None:
+            _validate(ml_bundle, out, window)
+            feat = out.assign(tp_mm=out["qpf_mm"])
+            for name in ("dem_elevation_m", "slope_deg", "shelter_m", "orographic_prior"):
+                if name not in feat and name in terrain:
+                    feat[name] = terrain[name]
+            if "valid_end_utc" in feat:
+                angle = pd.to_datetime(feat["valid_end_utc"], utc=True).dt.dayofyear * (2*np.pi/365.25)
+                feat["sin_doy"], feat["cos_doy"] = np.sin(angle), np.cos(angle)
+            required = set(ml_bundle.feature_columns)
+            if ml_bundle.qpf_model is not None:
+                required.update(ml_bundle.qpf_model.features)
+                required.discard("orographic_prior")
+            missing = required.difference(feat.columns)
+            if missing or not np.isfinite(feat[list(required)]).all().all():
+                raise ValueError(f"Missing or nonfinite ML features: {sorted(missing)}")
+            preds = ml_bundle.predict_quantiles(feat)
+            out["slr"] = preds["slr_p50"].to_numpy()
+            out["snowfall_mm"] = preds["qsf_p50_mm"].to_numpy()
+            if "qpf_p50_mm" in preds:
+                out["qpf_mm"] = preds["qpf_p50_mm"].to_numpy()
+            applied["phase2_ml"] = True
 
-    if ml_bundle is not None:
-        step_grp = out.groupby("lead_hours", sort=True, as_index=False).agg(
-            valid_end_utc=("valid_end_utc", "first"),
-            qpf_mm=("qpf_mm", "mean"),
-            tw2m_c=("tw2m_c", "mean"),
-            snow_level_m=("snow_level_m", "mean"),
-            slr=("slr", "mean"),
-            wind_gust_mps=("wind_gust_mps", "mean"),
-        )
-        doy = pd.to_datetime(step_grp["valid_end_utc"], utc=True).dt.dayofyear.to_numpy(dtype=np.float64)
-        angle = 2.0 * np.pi * doy / 365.25
-        tw = step_grp["tw2m_c"].to_numpy(dtype=np.float64)
-        sl_m = step_grp["snow_level_m"].to_numpy(dtype=np.float64)
-        slr_raw = np.clip(step_grp["slr"].to_numpy(dtype=np.float64), 1.0, 35.0)
-        wind_10m = np.maximum(step_grp["wind_gust_mps"].to_numpy(dtype=np.float64) * 0.65, 0.0)
-        tp_24 = np.maximum(step_grp["qpf_mm"].to_numpy(dtype=np.float64) * 4.0, 0.0)
-
-        feat = pd.DataFrame(
-            {
-                "tp_mm": tp_24,
-                "tw2m_c": tw,
-                "snow_level_m": sl_m,
-                "elev_minus_snow_level_m": elev_m - sl_m,
-                "max_warm_nose_tw_c": np.zeros_like(tw),
-                "warm_nose_depth_m": np.zeros_like(tw),
-                "p_snow_phys": 1.0 / (1.0 + np.exp((tw - 0.5) / 0.6)),
-                "dgz_omega_overlap": np.clip(np.exp(-0.5 * ((tw + 10.0) / 5.0) ** 2), 0.0, 1.0),
-                "dgz_depth_hpa": np.full_like(tw, 80.0),
-                "dgz_mean_rh_ice": np.full_like(tw, 0.90),
-                "slr_kuchera": slr_raw,
-                "slr_cobb": slr_raw,
-                "slr_physics": slr_raw,
-                "wind_10m_mps": wind_10m,
-                "wind_700_mps": wind_10m * 1.4,
-                "upslope_700_mps": np.zeros_like(tw),
-                "brunt_vaisala_n": np.full_like(tw, 0.01),
-                "froude_num": np.clip(wind_10m * 1.4 / 10.0, 0.0, 10.0),
-                "sin_doy": np.sin(angle),
-                "cos_doy": np.cos(angle),
-                "dem_elevation_m": np.full_like(tw, elev_m),
-                "slope_deg": np.full_like(tw, slope_deg),
-                "shelter_m": np.full_like(tw, shelter_m),
-                "orographic_prior": np.full_like(tw, oro_prior),
-            }
-        )
-        preds = ml_bundle.predict_quantiles(feat)
-        slr_ml_map = dict(zip(step_grp["lead_hours"].astype(int), preds["slr_p50"].to_numpy()))
-        comp_map = dict(zip(step_grp["lead_hours"].astype(int), preds["compaction_factor"].to_numpy()))
-
-        lh_arr = out["lead_hours"].astype(int).to_numpy()
-        slr_target = np.array([slr_ml_map[lh] for lh in lh_arr], dtype=np.float64)
-        comp_arr = np.array([comp_map[lh] for lh in lh_arr], dtype=np.float64)
-        slr_orig = np.clip(out["slr"].to_numpy(dtype=np.float64), 1.0, 35.0)
-        slr_cal = np.clip(0.5 * slr_orig + 0.5 * slr_target, 1.0, 35.0)
-        ratio = np.clip((slr_cal / slr_orig) * np.clip(comp_arr, 0.7, 1.4), 0.5, 1.8)
-        out["slr"] = slr_cal
-        out["snowfall_mm"] = np.maximum(out["snowfall_mm"].to_numpy(dtype=np.float64) * ratio, 0.0)
-        applied["phase2_ml"] = True
-
-    if emos is not None:
-        step_emos = EMOSCalibrator(
-            a0=emos.a0 * 0.25,
-            a1=emos.a1,
-            a_elev=emos.a_elev * 0.25,
-            a_upslope=emos.a_upslope * 0.25,
-            b0=emos.b0,
-            b1=emos.b1,
-            b_wind=emos.b_wind,
-        )
-        for idx in out.groupby("lead_hours", sort=False).groups.values():
-            sub_snow = out.loc[idx, "snowfall_mm"].to_numpy(dtype=np.float64)
-            if np.max(sub_snow) <= 0.05:
-                continue
-            wind_val = float(np.nanmedian(out.loc[idx, "wind_gust_mps"].to_numpy(dtype=np.float64)))
-            cal_row = step_emos.transform(
-                sub_snow[None, :],
-                elevation_m=np.array([elev_m]),
-                upslope=np.array([0.0]),
-                wind_mps=np.array([wind_val * 0.65]),
-            )[0]
-            out.loc[idx, "snowfall_mm"] = cal_row
-        applied["phase3_emos"] = True
-
+        if emos is not None:
+            snow = out["snowfall_mm"].to_numpy(dtype=float, copy=True)
+            for positions in out.groupby(_groups(out), sort=False, dropna=False).indices.values():
+                group = out.iloc[positions]
+                lead = group["lead_hours"].iloc[0]
+                if isinstance(emos, Mapping):
+                    matches = [m for (lo, hi), m in emos.items() if lo < lead <= hi]
+                    if len(matches) != 1:
+                        raise ValueError(f"No unique EMOS lead_range_h for {lead}h")
+                    model = matches[0]
+                else:
+                    model = emos
+                _validate(model, group, window)
+                covariates = {}
+                for coefficient, column, arg in (
+                    (model.a_elev, "dem_elevation_m", "elevation_m"),
+                    (model.a_upslope, "upslope_700_mps", "upslope"),
+                    (model.b_wind, "wind_10m_mps", "wind_mps"),
+                ):
+                    if coefficient:
+                        value = group[column].mean() if column in group else terrain.get(column)
+                        if value is None or not np.isfinite(value):
+                            raise ValueError(f"Missing EMOS feature: {column}")
+                        covariates[arg] = np.array([value])
+                if np.max(snow[positions]) > 0:
+                    snow[positions] = model.transform(snow[positions][None, :], **covariates)[0]
+            out["snowfall_mm"] = snow
+            applied["phase3_emos"] = True
+    except ValueError as exc:
+        return stitched_df.copy(), {"phase2_ml": False, "phase3_emos": False,
+                                    "calibrated": False, "reason": str(exc)}
     return out, applied

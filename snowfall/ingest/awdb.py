@@ -10,7 +10,7 @@ import numpy as np
 import pandas as pd
 
 from snowfall.catalog import PilotStation
-from snowfall.store import OBSERVATION_COLUMNS, compute_water_year
+from snowfall.store import OBSERVATION_COLUMNS, observation_intervals
 
 logger = logging.getLogger(__name__)
 
@@ -141,9 +141,12 @@ def parse_awdb_response(
         return pd.DataFrame(columns=list(OBSERVATION_COLUMNS))
 
     df = pd.DataFrame(rows)
-    df["obs_time_utc"] = pd.to_datetime(df["obs_time_utc"], utc=True)
-    df["water_year"] = compute_water_year(df["obs_time_utc"])
-    return df[list(OBSERVATION_COLUMNS)]
+    # Pilot AWDB date labels use station standard time (no DST).
+    labels = pd.to_datetime(df.obs_time_utc, format="mixed")
+    if labels.dt.tz is None:
+        offsets = df.region.map({"wasatch": 7, "green_mountains": 5})
+        df["obs_end_utc"] = labels.dt.tz_localize("UTC") + pd.to_timedelta(offsets, unit="h")
+    return observation_intervals(df, freq)
 
 
 def fetch_awdb_observations(

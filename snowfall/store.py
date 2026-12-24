@@ -12,7 +12,13 @@ import pandas as pd
 
 from snowfall.catalog import PilotCatalog
 
+_INTERVAL_COLUMNS = (
+    "obs_start_utc", "obs_end_utc", "precip_measured_mm", "new_snow_cm",
+    "swe_proxy_mm", "depth_change_cm", "measurement_type",
+)
+
 OBSERVATION_COLUMNS: tuple[str, ...] = (
+    *_INTERVAL_COLUMNS,
     "station_id",
     "network",
     "region",
@@ -48,6 +54,7 @@ BASELINE_COLUMNS: tuple[str, ...] = (
 )
 
 DERIVED_EVENT_COLUMNS: tuple[str, ...] = (
+    *_INTERVAL_COLUMNS,
     "station_id",
     "region",
     "obs_time_utc",
@@ -120,7 +127,8 @@ def _normalize_observations(df: pd.DataFrame) -> pd.DataFrame:
     for col in OBSERVATION_COLUMNS:
         if col not in out.columns:
             out[col] = np.nan
-    out["obs_time_utc"] = pd.to_datetime(out["obs_time_utc"], utc=True)
+    for col in ("obs_time_utc", "obs_start_utc", "obs_end_utc"):
+        out[col] = pd.to_datetime(out[col], utc=True)
     if out["water_year"].isna().any():
         out["water_year"] = compute_water_year(out["obs_time_utc"])
     else:
@@ -139,9 +147,34 @@ def _normalize_observations(df: pd.DataFrame) -> pd.DataFrame:
         "rh_pct",
     ):
         out[col] = pd.to_numeric(out[col], errors="coerce").astype("float64")
-    for col in ("station_id", "network", "region", "source"):
+    for col in ("station_id", "network", "region", "source", "measurement_type"):
         out[col] = out[col].astype("string")
     return out[list(OBSERVATION_COLUMNS)]
+
+
+def observation_intervals(df: pd.DataFrame, freq: str = "daily") -> pd.DataFrame:
+    """Compute interval measurements after merging batches, never across gaps or sources.
+
+    Date-only labels are nominal interval ends unless a station time is supplied.
+    """
+    out = _normalize_observations(df).sort_values(["station_id", "source", "obs_time_utc"])
+    step = pd.Timedelta(hours=1 if freq == "hourly" else 24)
+    out["obs_end_utc"] = out.obs_end_utc.fillna(out.obs_time_utc)
+    out["obs_start_utc"] = out.obs_start_utc.fillna(out.obs_end_utc - step)
+    groups = out.groupby(["station_id", "source"], dropna=False)
+    adjacent = groups.obs_end_utc.shift().eq(out.obs_start_utc) & out.qc_passed & groups.qc_passed.shift().eq(True)
+    prec = groups.precip_accum_mm.diff().where(adjacent)
+    swe = groups.swe_mm.diff().where(adjacent)
+    out["precip_measured_mm"] = out.precip_mm.fillna(prec.where(prec >= 0))
+    # A reset is unknown, not a dry observation or permission to substitute SWE.
+    out["swe_proxy_mm"] = swe.where((swe >= 0) & ~prec.lt(0))
+    out["depth_change_cm"] = groups.snow_depth_mm.diff().where(adjacent) / 10
+    out["new_snow_cm"] = out.snowfall_mm / 10
+    out["measurement_type"] = np.select(
+        [out.new_snow_cm.notna(), out.depth_change_cm.notna()],
+        ["new_snow", "net_depth_change"], default="unknown",
+    )
+    return out.reset_index(drop=True)
 
 
 def _normalize_baselines(df: pd.DataFrame) -> pd.DataFrame:
@@ -203,6 +236,34 @@ class GroundTruthStore:
     def baselines_path(self) -> Path:
         return self.root / "baselines.parquet"
 
+    @property
+    def hindcasts_path(self) -> Path:
+        return self.root / "hindcasts.parquet"
+
+    def write_hindcasts(self, df: pd.DataFrame) -> int:
+        """Upsert station intervals without collapsing different cycles or members."""
+        from snowfall.ingest.hindcasts import HINDCAST_KEY_COLUMNS, normalize_hindcasts
+
+        incoming = normalize_hindcasts(df)
+        if incoming.empty:
+            return 0
+        if self.hindcasts_path.exists():
+            incoming = pd.concat([self.read_hindcasts(), incoming], ignore_index=True)
+        combined = incoming.drop_duplicates(list(HINDCAST_KEY_COLUMNS), keep="last")
+        _atomic_write_parquet(combined, self.hindcasts_path)
+        return len(combined)
+
+    def read_hindcasts(self, *, replay_cutoff_utc: str | pd.Timestamp | None = None) -> pd.DataFrame:
+        from snowfall.ingest.hindcasts import (
+            filter_available_forecasts,
+            normalize_hindcasts,
+        )
+
+        df = pd.read_parquet(self.hindcasts_path) if self.hindcasts_path.exists() else pd.DataFrame()
+        if replay_cutoff_utc is not None:
+            return filter_available_forecasts(df, replay_cutoff_utc)
+        return normalize_hindcasts(df)
+
     def _obs_path(self, freq: Literal["daily", "hourly"]) -> Path:
         if freq == "daily":
             return self.daily_obs_path
@@ -231,7 +292,7 @@ class GroundTruthStore:
             .sort_values(["region", "station_id", "obs_time_utc"], kind="mergesort")
             .reset_index(drop=True)
         )
-        _atomic_write_parquet(combined, path)
+        _atomic_write_parquet(observation_intervals(combined, freq), path)
         return len(combined)
 
     def read_observations(
@@ -246,7 +307,7 @@ class GroundTruthStore:
         path = self._obs_path(freq)
         if not path.exists():
             return _empty_observations()
-        df = _normalize_observations(pd.read_parquet(path, engine="pyarrow"))
+        df = observation_intervals(pd.read_parquet(path, engine="pyarrow"), freq)
         if qc_only:
             df = df[df["qc_passed"]]
         if region is not None:
@@ -315,6 +376,7 @@ class GroundTruthStore:
                 ("observations_daily", self.daily_obs_path),
                 ("observations_hourly", self.hourly_obs_path),
                 ("baselines", self.baselines_path),
+                ("hindcasts", self.hindcasts_path),
             ):
                 if path.exists():
                     safe_path = path.as_posix().replace("'", "''")
@@ -324,6 +386,9 @@ class GroundTruthStore:
             return con.execute(sql).df()
         finally:
             con.close()
+
+
+SnowfallStore = GroundTruthStore
 
 
 def derive_daily_snow_events(
@@ -341,55 +406,14 @@ def derive_daily_snow_events(
     if obs_df.empty:
         return pd.DataFrame(columns=list(DERIVED_EVENT_COLUMNS))
 
-    df = _normalize_observations(obs_df)
-    df = df[df["qc_passed"]].sort_values(
-        ["station_id", "obs_time_utc"], kind="mergesort"
-    ).reset_index(drop=True)
-
-    parts: list[pd.DataFrame] = []
-    one_day = pd.Timedelta(days=1)
-
-    for _, grp in df.groupby("station_id", sort=False):
-        g = grp.copy()
-        dt_gap = g["obs_time_utc"].diff()
-        consecutive = dt_gap == one_day
-
-        delta_swe = g["swe_mm"].diff().where(consecutive, np.nan)
-        delta_depth = g["snow_depth_mm"].diff().where(consecutive, np.nan)
-        delta_precip_accum = g["precip_accum_mm"].diff().where(consecutive, np.nan)
-
-        # Prefer direct daily liquid precip; fall back to positive SWE gain, then positive PREC diff.
-        pos_delta_swe = delta_swe.clip(lower=0.0)
-        pos_delta_prec = delta_precip_accum.clip(lower=0.0)
-        qpf = g["precip_mm"].where(g["precip_mm"].notna(), pos_delta_swe)
-        qpf = qpf.where(qpf.notna(), pos_delta_prec)
-
-        # Prefer direct new-snow board measurement (GHCN SNOW); fall back to positive depth gain.
-        pos_delta_depth = delta_depth.clip(lower=0.0)
-        qsf = g["snowfall_mm"].where(g["snowfall_mm"].notna(), pos_delta_depth)
-
-        valid_slr_denom = (qpf >= min_qpf_mm) & (qsf > 0.0)
-        slr = pd.Series(np.nan, index=g.index, dtype="float64")
-        slr.loc[valid_slr_denom] = qsf.loc[valid_slr_denom] / qpf.loc[valid_slr_denom]
-        slr_qc_passed = (slr >= min_slr) & (slr <= max_slr)
-
-        parts.append(
-            pd.DataFrame(
-                {
-                    "station_id": g["station_id"],
-                    "region": g["region"],
-                    "obs_time_utc": g["obs_time_utc"],
-                    "water_year": g["water_year"],
-                    "qpf_mm": qpf.astype("float64"),
-                    "qsf_mm": qsf.astype("float64"),
-                    "delta_swe_mm": delta_swe.astype("float64"),
-                    "delta_depth_mm": delta_depth.astype("float64"),
-                    "slr": slr,
-                    "slr_qc_passed": slr_qc_passed.fillna(False).astype("bool"),
-                    "temp_obs_c": g["temp_obs_c"].astype("float64"),
-                    "rh_pct": g["rh_pct"].astype("float64"),
-                }
-            )
-        )
-
-    return pd.concat(parts, ignore_index=True)[list(DERIVED_EVENT_COLUMNS)]
+    df = observation_intervals(obs_df)
+    groups = df.groupby(["station_id", "source"], dropna=False)
+    consecutive = groups.obs_end_utc.shift().eq(df.obs_start_utc) & groups.qc_passed.shift().eq(True)
+    df["delta_swe_mm"] = groups.swe_mm.diff().where(consecutive)
+    df["delta_depth_mm"] = df.depth_change_cm * 10
+    df["qpf_mm"] = df.precip_measured_mm.fillna(df.swe_proxy_mm)
+    df["qsf_mm"] = df.snowfall_mm.fillna(df.delta_depth_mm.clip(lower=0))
+    valid = (df.qpf_mm >= min_qpf_mm) & (df.qsf_mm > 0)
+    df["slr"] = df.qsf_mm / df.qpf_mm.where(valid)
+    df["slr_qc_passed"] = df.slr.between(min_slr, max_slr)
+    return df.loc[df.qc_passed, list(DERIVED_EVENT_COLUMNS)].reset_index(drop=True)

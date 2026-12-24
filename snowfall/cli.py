@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import argparse
+import json
+from collections import Counter
+from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
 import pandas as pd
 
-from snowfall.catalog import filter_stations, load_pilot_catalog
+from snowfall.catalog import PilotResort, filter_stations, load_pilot_catalog
 from snowfall.ensemble.calibrate import EMOSCalibrator, apply_live_calibration
 from snowfall.ensemble.stitch import fetch_live_multimodel_point, stitch_ensembles
 from snowfall.ingest.awdb import fetch_awdb_observations
@@ -22,11 +25,14 @@ from snowfall.serve.deploy_check import (
     inspect_payload_bundle,
 )
 from snowfall.serve.payload import (
-    build_public_scorecard_payload,
     build_resort_payload,
     write_payload_bundle,
 )
-from snowfall.serve.shadow import archive_payload_snapshot, run_shadow_verification
+from snowfall.serve.shadow import (
+    public_scorecard,
+    run_shadow_verification,
+    save_forecast_inputs,
+)
 from snowfall.store import GroundTruthStore
 from snowfall.ui.server import serve_ui
 
@@ -51,7 +57,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub = parser.add_subparsers(dest="cmd", required=True)
 
-    p_sync = sub.add_parser("sync-obs", help="Fetch AWDB (SNOTEL/SCAN) and GHCN-Daily observations.")
+    p_sync = sub.add_parser("sync-obs", aliases=["sync-data"], help="Fetch AWDB and GHCN observations.")
     p_sync.add_argument("--begin", required=True, help="Start date YYYY-MM-DD.")
     p_sync.add_argument("--end", required=True, help="End date YYYY-MM-DD.")
     p_sync.add_argument("--region", choices=("wasatch", "green_mountains"), default=None)
@@ -99,6 +105,10 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Archive timestamped payload snapshot for shadow verification (defaults to <store>/payload_archive).",
     )
+
+    replay = sub.add_parser("replay-forecast", help="Rebuild payloads offline from a forecast snapshot.")
+    replay.add_argument("--snapshot-dir", "--snapshot", type=Path, required=True)
+    replay.add_argument("--out-dir", type=Path, required=True)
 
     p_shadow = sub.add_parser(
         "verify-shadow",
@@ -200,13 +210,37 @@ def _load_calibration_artifacts(
     return ml_bundle, emos, terrain_by_entity
 
 
+def _publish_snapshot(snapshot: Path, out_dir: Path) -> list[Path]:
+    inputs = json.loads((snapshot / "forecast_inputs.json").read_text())
+    trajectories = pd.read_parquet(snapshot / "shadow_trajectories.parquet")
+    payloads = {}
+    for slug, frame in trajectories.groupby("resort_slug"):
+        meta = inputs["resorts"][slug]
+        applied = meta["calibration_applied"]
+        payload = build_resort_payload(
+            PilotResort(**meta["resort"]), frame,
+            init_time_utc=inputs["init_time_utc"], generated_at_utc=inputs["generated_at_utc"],
+            model_mix_weights=meta["model_mix_weights"], feed_ages_hours=meta["feed_ages_hours"],
+            calibration_applied=applied,
+        )
+        payload["metadata"].update(
+            ml_applied=applied["phase2_ml"], emos_applied=applied["phase3_emos"],
+            rejection_reasons=[applied["reason"]] if applied.get("reason") else [],
+        )
+        payloads[slug] = payload
+    return write_payload_bundle(out_dir, payloads, inputs["scorecard"])
+
+
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    if args.cmd == "replay-forecast":
+        _publish_snapshot(args.snapshot_dir, args.out_dir)
+        return 0
     catalog = load_pilot_catalog(args.ski_tracker if args.ski_tracker.exists() else None)
     store = GroundTruthStore(args.store)
     store.write_catalog(catalog)
 
-    if args.cmd == "sync-obs":
+    if args.cmd in ("sync-obs", "sync-data"):
         stations = filter_stations(catalog.stations, region=args.region)
         awdb_df = fetch_awdb_observations(stations, args.begin, args.end, freq=args.freq)
         n_awdb = store.upsert_observations(awdb_df, freq=args.freq)
@@ -238,7 +272,8 @@ def main(argv: list[str] | None = None) -> int:
         )
 
         init_ts = pd.Timestamp.now(tz="UTC").floor("6h")
-        resort_payloads: dict[str, dict[str, Any]] = {}
+        metadata: dict[str, dict[str, Any]] = {}
+        paths = []
         for resort in resorts:
             reg_6h, glb_6h, feed_ages = fetch_live_multimodel_point(
                 resort, init_time_utc=init_ts
@@ -254,29 +289,32 @@ def main(argv: list[str] | None = None) -> int:
                 ml_bundle=ml_bundle,
                 emos=emos,
             )
-            active = [k for k, age in feed_ages.items() if age <= 12.0]
-            weights = {k: (1.0 / len(active) if k in active and active else 0.0) for k in feed_ages}
-            resort_payloads[resort.slug] = build_resort_payload(
-                resort,
-                stitched_cal,
-                init_time_utc=init_ts,
-                model_mix_weights=weights,
-                feed_ages_hours=feed_ages,
-                calibration_applied=cal_applied,
-            )
+            contributions: Counter[str] = Counter()
+            for weights in stitched["source_weights"]:
+                contributions.update(weights)
+            metadata[resort.slug] = {
+                "resort": asdict(resort),
+                "model_mix_weights": {k: v / len(stitched) for k, v in contributions.items()},
+                "feed_ages_hours": feed_ages,
+                "calibration_applied": cal_applied,
+            }
+            paths.append(stitched_cal)
 
+        if not paths:
+            print("No forecast trajectories available; nothing published.")
+            return 1
         sc_path = args.scorecard_parquet or (args.store / "scorecard.parquet")
         sc_df = pd.read_parquet(sc_path) if sc_path.exists() else pd.DataFrame()
-        scorecard_payload = build_public_scorecard_payload(sc_df)
-        written = write_payload_bundle(args.out_dir, resort_payloads, scorecard_payload)
+        generated = pd.Timestamp.now(tz="UTC")
         archive_dir = args.archive_dir or (args.store / "payload_archive")
-        snap = archive_payload_snapshot(args.out_dir, archive_dir)
-        cal_summary = f"ml={ml_bundle is not None}, emos={emos is not None}"
-        print(
-            f"Wrote {len(resort_payloads)} resort payloads + scorecard/manifest "
-            f"({len(written)} files, {cal_summary}) to {args.out_dir}"
-            + (f" (archived snapshot: {snap})" if snap is not None else "")
-        )
+        snapshot = archive_dir / generated.strftime("%Y%m%dT%H%M%S%fZ")
+        inputs = {
+            "init_time_utc": init_ts.isoformat(), "generated_at_utc": generated.isoformat(),
+            "resorts": metadata, "scorecard": public_scorecard(sc_df),
+        }
+        save_forecast_inputs(snapshot, pd.concat(paths, ignore_index=True), inputs)
+        written = _publish_snapshot(snapshot, args.out_dir)
+        print(f"Wrote {len(written)} files to {args.out_dir} (archived snapshot: {snapshot})")
         return 0
 
     if args.cmd == "verify-shadow":

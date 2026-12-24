@@ -100,7 +100,7 @@ def wet_bulb_temperature(
         df = _des_dt_water(tw) + gamma
         step = f / df
         tw_next = np.clip(tw - step, td_k, tk)
-        if np.nanmax(np.abs(tw_next - tw)) < tol:
+        if np.nanmax(np.abs(tw_next - tw), initial=0.0) < tol:
             tw = tw_next
             break
         tw = tw_next
@@ -113,13 +113,16 @@ def wet_bulb_snow_level(
     rh_water_prof: np.ndarray,
     z_m_prof: np.ndarray,
     *,
+    surface_p_pa: np.ndarray | float | None = None,
     tw_threshold_c: float = 0.5,
     axis: int = -1,
 ) -> dict[str, np.ndarray]:
     """Compute wet-bulb snow level (m MSL) and warm-nose diagnostics from vertical profiles.
 
     Profiles may be ordered either surface-to-top or top-to-surface along `axis`;
-    they are sorted by ascending height `z_m_prof` internally.
+    they are sorted by ascending height `z_m_prof` internally. When `surface_p_pa`
+    is supplied, subterranean levels (`p_pa > surface_p_pa`) are masked out before
+    computing snow level and warm-nose diagnostics.
 
     Returns dict with:
     - `snow_level_m`: highest elevation where `T_w` crosses `tw_threshold_c` going upward
@@ -134,10 +137,16 @@ def wet_bulb_snow_level(
     rh = np.moveaxis(np.asarray(rh_water_prof, dtype=np.float64), axis, -1)
     z = np.moveaxis(np.asarray(z_m_prof, dtype=np.float64), axis, -1)
 
+    tk, p, rh, z = np.broadcast_arrays(tk, p, rh, z)
+    if surface_p_pa is not None:
+        above_ground = p <= np.asarray(surface_p_pa)[..., None]
+        tk = np.where(above_ground, tk, np.nan)
+        rh = np.where(above_ground, rh, np.nan)
     tw_c = wet_bulb_temperature(tk, p, rh) - KELVIN_OFFSET
 
-    # Sort each column by ascending height z
-    order = np.argsort(z, axis=-1)
+    # Sort each column by ascending height z (push non-finite z to end)
+    z_sort_key = np.where(np.isfinite(z), z, np.inf)
+    order = np.argsort(z_sort_key, axis=-1)
     z_s = np.take_along_axis(z, order, axis=-1)
     tw_s = np.take_along_axis(tw_c, order, axis=-1)
 
@@ -152,10 +161,12 @@ def wet_bulb_snow_level(
     wn_depth = np.zeros(n_pts, dtype=np.float64)
 
     for i in range(n_pts):
-        zi = z_flat[i]
-        twi = tw_flat[i]
-        if not np.any(np.isfinite(twi)):
+        valid = np.isfinite(z_flat[i]) & np.isfinite(tw_flat[i])
+        if not np.any(valid):
             continue
+        zi = z_flat[i][valid]
+        twi = tw_flat[i][valid]
+        n_valid = len(zi)
         # Walk from top downward to find the highest warm (> threshold) crossing
         warm = twi > tw_threshold_c
         if not np.any(warm):
@@ -165,7 +176,7 @@ def wet_bulb_snow_level(
         else:
             # Find highest index where warm[k] is True and warm[k+1] is False
             found = False
-            for k in range(n_lev - 2, -1, -1):
+            for k in range(n_valid - 2, -1, -1):
                 if warm[k] and not warm[k + 1]:
                     denom = twi[k] - twi[k + 1]
                     frac = (twi[k] - tw_threshold_c) / denom if abs(denom) > 1e-9 else 0.5
@@ -184,7 +195,7 @@ def wet_bulb_snow_level(
             if len(aloft_tw) > 0 and np.any(aloft_tw > 0.0):
                 max_wn_tw[i] = float(np.nanmax(aloft_tw))
                 # Integrate layer thickness where midpoint Tw > 0
-                for k in range(k0, n_lev - 1):
+                for k in range(k0, n_valid - 1):
                     if 0.5 * (twi[k] + twi[k + 1]) > 0.0:
                         wn_depth[i] += max(0.0, float(zi[k + 1] - zi[k]))
 
@@ -193,6 +204,129 @@ def wet_bulb_snow_level(
         "max_warm_nose_tw_c": max_wn_tw.reshape(batch_shape),
         "warm_nose_depth_m": wn_depth.reshape(batch_shape),
     }
+
+
+def interpolate_profile_at_elevation(
+    target_elev_m: np.ndarray | float,
+    t_k_prof: np.ndarray,
+    p_pa_prof: np.ndarray,
+    rh_water_prof: np.ndarray,
+    z_m_prof: np.ndarray,
+    *,
+    surface_p_pa: np.ndarray | float | None = None,
+    lapse_c_per_km: float = 6.5,
+    axis: int = -1,
+) -> dict[str, np.ndarray]:
+    """Interpolate above-ground `T`, `RH`, and `log(p)` to `target_elev_m`, then compute exact `T_w`.
+
+    Subterranean levels (`p_pa > surface_p_pa`) are excluded before interpolation.
+    Outside the valid height span, `T` is extrapolated with `lapse_c_per_km`, `RH` is
+    held constant at the boundary valid level, and `log(p)` is linearly extrapolated.
+    """
+    tk = np.moveaxis(np.asarray(t_k_prof, dtype=np.float64), axis, -1)
+    p = np.moveaxis(np.asarray(p_pa_prof, dtype=np.float64), axis, -1)
+    rh = np.moveaxis(np.asarray(rh_water_prof, dtype=np.float64), axis, -1)
+    z = np.moveaxis(np.asarray(z_m_prof, dtype=np.float64), axis, -1)
+    tk, p, rh, z, target = np.broadcast_arrays(
+        tk, p, rh, z, np.asarray(target_elev_m, dtype=float)[..., None]
+    )
+    batch_shape = z.shape[:-1]
+    n_lev = z.shape[-1]
+
+    if surface_p_pa is not None:
+        p_sfc = np.broadcast_to(
+            np.asarray(surface_p_pa, dtype=np.float64)[..., None], p.shape
+        )
+        valid_mask = np.isfinite(p) & np.isfinite(p_sfc) & (p <= p_sfc)
+    else:
+        valid_mask = np.isfinite(p)
+    valid_mask = valid_mask & np.isfinite(tk) & np.isfinite(rh) & np.isfinite(z) & (p > 0.0)
+
+    if np.any(valid_mask & (rh > 1.5)):
+        rh = rh / 100.0
+    rh = np.clip(rh, 0.0, 1.0)
+    z_target = target[..., 0]
+
+    t_flat = tk.reshape(-1, n_lev)
+    p_flat = p.reshape(-1, n_lev)
+    rh_flat = rh.reshape(-1, n_lev)
+    z_flat = z.reshape(-1, n_lev)
+    v_flat = valid_mask.reshape(-1, n_lev)
+    zt_flat = z_target.reshape(-1)
+    n_pts = z_flat.shape[0]
+
+    t_out = np.full(n_pts, np.nan, dtype=np.float64)
+    p_out = np.full(n_pts, np.nan, dtype=np.float64)
+    rh_out = np.full(n_pts, np.nan, dtype=np.float64)
+
+    for i in range(n_pts):
+        v = v_flat[i]
+        if not np.any(v):
+            continue
+        zi = z_flat[i][v]
+        ti = t_flat[i][v]
+        pi = p_flat[i][v]
+        rhi = rh_flat[i][v]
+
+        order = np.argsort(zi)
+        zi = zi[order]
+        ti = ti[order]
+        logp_i = np.log(pi[order])
+        rhi = rhi[order]
+
+        zt = float(zt_flat[i])
+        offset = zt - np.clip(zt, zi[0], zi[-1])
+        t_out[i] = np.interp(zt, zi, ti) - lapse_c_per_km * offset / 1000
+        rh_out[i] = np.interp(zt, zi, rhi)
+        slope = -1 / 8400.0  # hydrostatic scale height for a single level
+        if offset and len(zi) > 1:
+            j = 0 if offset < 0 else -2
+            dz = zi[j + 1] - zi[j]
+            if dz > 0:
+                slope = (logp_i[j + 1] - logp_i[j]) / dz
+        p_out[i] = np.exp(np.interp(zt, zi, logp_i) + slope * offset)
+
+    tw_k = wet_bulb_temperature(t_out, p_out, rh_out)
+    tw_c = tw_k - KELVIN_OFFSET
+    return {
+        "t_k": t_out.reshape(batch_shape),
+        "rh": rh_out.reshape(batch_shape),
+        "p_pa": p_out.reshape(batch_shape),
+        "tw_k": tw_k.reshape(batch_shape),
+        "tw_c": tw_c.reshape(batch_shape),
+    }
+
+
+def compute_midpoint_profile(
+    t_k_start: np.ndarray,
+    t_k_end: np.ndarray,
+    rh_start: np.ndarray,
+    rh_end: np.ndarray,
+    p_pa_prof: np.ndarray,
+    z_m_start: np.ndarray,
+    z_m_end: np.ndarray,
+    *,
+    omega_start: np.ndarray | None = None,
+    omega_end: np.ndarray | None = None,
+) -> dict[str, np.ndarray]:
+    """Compute step-midpoint atmospheric profile for phase and SLR integration."""
+    out: dict[str, np.ndarray] = {
+        "t_k": 0.5 * (
+            np.asarray(t_k_start, dtype=np.float64) + np.asarray(t_k_end, dtype=np.float64)
+        ),
+        "rh": 0.5 * (
+            np.asarray(rh_start, dtype=np.float64) + np.asarray(rh_end, dtype=np.float64)
+        ),
+        "p_pa": np.asarray(p_pa_prof, dtype=np.float64),
+        "z_m": 0.5 * (
+            np.asarray(z_m_start, dtype=np.float64) + np.asarray(z_m_end, dtype=np.float64)
+        ),
+    }
+    if omega_start is not None and omega_end is not None:
+        out["omega_pas"] = 0.5 * (
+            np.asarray(omega_start, dtype=np.float64) + np.asarray(omega_end, dtype=np.float64)
+        )
+    return out
 
 
 def precip_phase_probability(

@@ -6,10 +6,27 @@
   <meta name="theme-color" content="#f4f5f7" />
   <meta name="description" content="Snowfall, rain/snow line, snow level and snow ratio forecast maps for the Green Mountains and the Wasatch." />
   <title>Snowfall Studio</title>
+  <!-- Runs before any stylesheet so the data requests are never blocked on CSS. -->
+  <script>
+    window.__PREFETCH = {
+      bundle: fetch('/api/bundle-fast')
+        .then((r) => (r.ok ? r.json() : fetch('/api/bundle').then((x) => (x.ok ? x.json() : null))))
+        .catch(() => null),
+      dem_green_mountains: fetch('/api/dem/green_mountains')
+        .then((r) => (r.ok ? r.json() : null))
+        .catch(() => null),
+    };
+  </script>
+  <link rel="preconnect" href="https://tiles.openfreemap.org" crossorigin />
+  <link rel="preconnect" href="https://s3.amazonaws.com" crossorigin />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@500;600&family=Newsreader:opsz,wght@6..72,400;6..72,500&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.css" crossorigin="" />
+  <link rel="modulepreload" href="./app.js" />
+  <link rel="modulepreload" href="./map.js" />
+  <link rel="modulepreload" href="./charts.js" />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@500;600&family=Newsreader:opsz,wght@6..72,400;6..72,500&display=swap" rel="stylesheet" media="print" onload="this.media='all'" />
+  <noscript><link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@500;600&family=Newsreader:opsz,wght@6..72,400;6..72,500&display=swap" rel="stylesheet" /></noscript>
+  <link rel="stylesheet" href="./vendor/maplibre-gl.css?v=4.7.1" onerror="this.onerror=null;this.href='https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.css'" />
   <link rel="stylesheet" href="./styles.css" />
 </head>
 <body>
@@ -121,7 +138,11 @@
 
   <noscript>Snowfall Studio needs JavaScript to draw the forecast map.</noscript>
 
-  <script src="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.js" crossorigin=""></script>
+  <script src="./vendor/maplibre-gl.js?v=4.7.1"></script>
+  <!-- document.write keeps the fallback parser-blocking: map.js reads window.maplibregl as it loads. -->
+  <script>
+    window.maplibregl || document.write('<script src="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.js" crossorigin=""><\/script>');
+  </script>
   <script type="module" src="./app.js"></script>
 </body>
 </html>

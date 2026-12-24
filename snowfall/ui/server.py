@@ -5,7 +5,10 @@ Serves static assets from ``snowfall/ui/static`` and exposes these JSON endpoint
 * ``GET /api/health`` -- lightweight readiness probe.
 * ``GET /api/bundle`` -- full UI bundle assembled from the latest payloads plus
   optional terrain, daily observations, and ablation artifacts.
+* ``GET /api/bundle-fast`` -- the same bundle with array-encoded timelines.
 * ``GET /api/dem/<region>`` -- regional elevation grid for the topographic maps.
+
+``GET /vendor/<file>`` serves third-party assets cached in ``<store_dir>/vendor``.
 
 The server itself uses only the Python standard library (with pandas lazily used
 for optional Parquet enrichment).
@@ -397,6 +400,48 @@ def build_ui_bundle(
     return sanitize_json(bundle)
 
 
+# Codes used in the compact timeline; app.js holds the matching decode tables.
+_PTYPE_CODES = {"snow": 0, "mix": 1, "rain": 2}
+_UNKNOWN_PTYPE_CODE = 3
+_RISK_CODES = {"low": 0, "moderate": 1, "high": 2}
+
+
+def _compact_step(step: dict[str, Any]) -> list[Any]:
+    """Encode one timeline step as the 19-element array decoded by app.js."""
+    row = [
+        step.get("lead_hours"),
+        step.get("snow_level_ft"),
+        step.get("slr"),
+        _PTYPE_CODES.get(step.get("precip_type"), _UNKNOWN_PTYPE_CODE),
+        _RISK_CODES.get(step.get("rime_risk"), 0),
+        step.get("wind_gust_mph"),
+        _RISK_CODES.get(step.get("wind_hold_risk"), 0),
+    ]
+    for name in ("base", "mid", "summit"):
+        band = step.get(name) or {}
+        row += [
+            band.get("p10_in"),
+            band.get("p50_in"),
+            band.get("p90_in"),
+            _PTYPE_CODES.get(band.get("precip_type"), _UNKNOWN_PTYPE_CODE),
+        ]
+    return row
+
+
+def compact_ui_bundle(bundle: dict[str, Any]) -> dict[str, Any]:
+    """Shrink a UI bundle by replacing each verbose ``timeline`` with ``tl`` arrays.
+
+    ``valid_end_utc`` is dropped because it equals ``init_time_utc`` plus
+    ``lead_hours``.
+    """
+    resorts = []
+    for resort in bundle["resorts"]:
+        entry = {k: v for k, v in resort.items() if k != "timeline"}
+        entry["tl"] = [_compact_step(step) for step in resort["timeline"]]
+        resorts.append(entry)
+    return {**bundle, "compact": True, "resorts": resorts}
+
+
 def _content_type_for(path: Path) -> str:
     suffix = path.suffix.lower()
     if suffix in _CONTENT_TYPES:
@@ -419,6 +464,9 @@ class _UIServer(ThreadingHTTPServer):
         super().__init__(server_address, _UIRequestHandler)
         self.payloads_dir = Path(payloads_dir)
         self.store_dir = Path(store_dir) if store_dir is not None else None
+        self.vendor_dir = (
+            (self.store_dir / "vendor").resolve() if self.store_dir is not None else None
+        )
         self.static_dir = Path(static_dir).resolve()
         self.bundle_lock = threading.Lock()
 
@@ -487,11 +535,13 @@ class _UIRequestHandler(BaseHTTPRequestHandler):
                 head_only=head_only,
             )
             return True
-        if route == "/api/bundle":
+        if route in ("/api/bundle", "/api/bundle-fast"):
             with self.server.bundle_lock:
                 bundle = build_ui_bundle(
                     self.server.payloads_dir, self.server.store_dir
                 )
+            if route == "/api/bundle-fast":
+                bundle = compact_ui_bundle(bundle)
             self._send_json(HTTPStatus.OK, bundle, head_only=head_only)
             return True
         prefix, _, region = route.rpartition("/")
@@ -512,25 +562,30 @@ class _UIRequestHandler(BaseHTTPRequestHandler):
             return True
         return False
 
-    def _resolve_static(self, route: str) -> tuple[int, Path | None]:
-        """Resolve a static route safely inside static_dir."""
-        if route in ("", "/"):
-            route = "/index.html"
-        rel = route.lstrip("/")
+    @staticmethod
+    def _resolve_under(root: Path, rel: str) -> tuple[int, Path | None]:
+        """Resolve a relative URL path safely inside the resolved directory ``root``."""
         if "\x00" in rel or "\\" in rel:
             return HTTPStatus.FORBIDDEN, None
         parts = [p for p in rel.split("/") if p not in ("", ".")]
         if any(p == ".." for p in parts):
             return HTTPStatus.FORBIDDEN, None
-        candidate = (self.server.static_dir / Path(*parts)).resolve()
+        candidate = (root / Path(*parts)).resolve()
         try:
-            candidate.relative_to(self.server.static_dir)
+            candidate.relative_to(root)
         except ValueError:
             return HTTPStatus.FORBIDDEN, None
         return HTTPStatus.OK, candidate
 
     def _serve_static(self, route: str, *, head_only: bool) -> None:
-        status, path = self._resolve_static(route)
+        rel = route.lstrip("/") or "index.html"
+        root = self.server.static_dir
+        cache_control = "no-store"
+        if self.server.vendor_dir is not None and rel.startswith("vendor/"):
+            rel = rel.removeprefix("vendor/")
+            root = self.server.vendor_dir
+            cache_control = "public, max-age=31536000, immutable"
+        status, path = self._resolve_under(root, rel)
         if path is None:
             body = b"Forbidden\n" if status == HTTPStatus.FORBIDDEN else b"Not Found\n"
             self._send_bytes(status, body, "text/plain; charset=utf-8", head_only=head_only)
@@ -553,7 +608,13 @@ class _UIRequestHandler(BaseHTTPRequestHandler):
                 head_only=head_only,
             )
             return
-        self._send_bytes(HTTPStatus.OK, body, _content_type_for(path), head_only=head_only)
+        self._send_bytes(
+            HTTPStatus.OK,
+            body,
+            _content_type_for(path),
+            head_only=head_only,
+            cache_control=cache_control,
+        )
 
     def _dispatch(self, *, head_only: bool) -> None:
         route = self._route_path()

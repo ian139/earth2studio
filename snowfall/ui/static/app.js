@@ -64,6 +64,9 @@ let charts = [];
 let playTimer = null;
 let noticeTimer = null;
 let frameRequest = null;
+let colorbarMode = null;
+/** Jump buttons with the timeline index each one selects. */
+let jumps = [];
 const syntheticTerrain = new Set();
 
 const lead = () => timeline[S.timeIndex].lead_hours;
@@ -74,30 +77,42 @@ const selectedResort = () => S.bundle.resorts.find((r) => r.resort_slug === S.se
 /* Time formatting (always in the region's local time)                        */
 /* -------------------------------------------------------------------------- */
 
-function timeParts(date, options) {
-  const parts = new Intl.DateTimeFormat('en-US', { timeZone: regionTimeZone(S.region), ...options })
-    .formatToParts(date);
-  return Object.fromEntries(parts.map((p) => [p.type, p.value]));
+const TIME_FORMATS = {
+  hour: { weekday: 'short', month: 'short', day: 'numeric', hour: 'numeric' },
+  issued: { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' },
+  step: {
+    weekday: 'short', month: 'short', day: 'numeric',
+    hour: 'numeric', minute: '2-digit', timeZoneName: 'short',
+  },
+};
+const formatters = new Map();
+
+function timeParts(date, format) {
+  const timeZone = regionTimeZone(S.region);
+  const key = `${timeZone}|${format}`;
+  let formatter = formatters.get(key);
+  if (!formatter) {
+    formatter = new Intl.DateTimeFormat('en-US', { timeZone, ...TIME_FORMATS[format] });
+    formatters.set(key, formatter);
+  }
+  return Object.fromEntries(formatter.formatToParts(date).map((p) => [p.type, p.value]));
 }
 
 /** "Wed Dec 23 7 PM" */
 function fmtHour(date) {
-  const p = timeParts(date, { weekday: 'short', month: 'short', day: 'numeric', hour: 'numeric' });
+  const p = timeParts(date, 'hour');
   return `${p.weekday} ${p.month} ${p.day} ${p.hour} ${p.dayPeriod}`;
 }
 
 /** "Dec 23 6:11 PM" */
 function fmtIssued(date) {
-  const p = timeParts(date, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
+  const p = timeParts(date, 'issued');
   return `${p.month} ${p.day} ${p.hour}:${p.minute} ${p.dayPeriod}`;
 }
 
 /** "Fri Dec 25 · 1:00 AM EST" */
 function fmtStep(date) {
-  const p = timeParts(date, {
-    weekday: 'short', month: 'short', day: 'numeric',
-    hour: 'numeric', minute: '2-digit', timeZoneName: 'short',
-  });
+  const p = timeParts(date, 'step');
   return `${p.weekday} ${p.month} ${p.day} · ${p.hour}:${p.minute} ${p.dayPeriod} ${p.timeZoneName}`;
 }
 
@@ -134,7 +149,11 @@ function renderControls() {
   press(el.percentileSwitch, S.percentile);
   press(el.accumSwitch, S.accum);
   el.stationsToggle.setAttribute('aria-pressed', String(S.showStations));
+  if (colorbarMode !== S.mode) renderColorbar();
+}
 
+function renderColorbar() {
+  colorbarMode = S.mode;
   const { title, blocks, top } = COLORBARS[S.mode];
   const onEdges = top !== undefined;
   el.colorbar.className = `surface colorbar${onEdges ? ' is-edges' : ''}`;
@@ -182,9 +201,7 @@ function renderTime() {
   el.timeSlider.value = String(S.timeIndex);
   el.timeSlider.setAttribute('aria-valuetext', label);
   el.timeSlider.style.setProperty('--progress', `${(S.timeIndex / (timeline.length - 1)) * 100}%`);
-  for (const btn of el.jumpSwitch.querySelectorAll('button')) {
-    btn.setAttribute('aria-pressed', String(indexNearLead(Number(btn.dataset.value)) === S.timeIndex));
-  }
+  for (const { btn, index } of jumps) btn.setAttribute('aria-pressed', String(index === S.timeIndex));
 }
 
 /** Redraw everything that depends on state, at most once per frame. */
@@ -215,6 +232,10 @@ function selectTimeline(targetLead) {
   timeline = regionResorts().reduce((a, r) => (r.timeline.length > a.length ? r.timeline : a), []);
   S.timeIndex = indexNearLead(targetLead);
   el.timeSlider.max = String(timeline.length - 1);
+  jumps = Array.from(el.jumpSwitch.querySelectorAll('button'), (btn) => ({
+    btn,
+    index: indexNearLead(Number(btn.dataset.value)),
+  }));
 }
 
 function setTime(index) {
@@ -288,6 +309,9 @@ function renderCardCharts() {
 }
 
 function openResort(slug) {
+  // Measure the map before touching the DOM so opening costs one layout.
+  const onRight = Boolean(map) && map.screenFraction(slug) > 0.55;
+  const alreadyOpen = S.selectedSlug === slug;
   S.selectedSlug = slug;
   const resort = selectedResort();
   el.cardName.textContent = resort.name;
@@ -296,13 +320,14 @@ function openResort(slug) {
   if (resort.metadata?.stale_feeds?.length) warnings.push('stale model feed');
   el.cardSub.textContent = [REGION_NAMES[resort.region], ...warnings].join(' · ');
   // Keep the card on the side of the map away from the resort.
-  el.card.classList.toggle('is-left', Boolean(map) && map.screenFraction(slug) > 0.55);
+  el.card.classList.toggle('is-left', onRight);
   el.card.hidden = false;
+  if (!alreadyOpen) {
+    renderCardCharts();
+    render(); // Fills in the card values before the next paint.
+  }
   el.card.scrollTop = 0;
-  renderCardCharts();
-  renderCardValues();
   el.card.focus({ preventScroll: true });
-  render();
 }
 
 function closeCard() {
@@ -500,13 +525,80 @@ function bindEvents() {
   });
 }
 
+const PTYPES = ['snow', 'mix', 'rain']; // Any other code means unknown.
+const RISKS = ['low', 'moderate', 'high'];
+
+/** Inflate a `/api/bundle-fast` response into the shape of `/api/bundle`. */
+function expandBundle(raw) {
+  if (!raw.compact) return raw;
+  const { compact, ...bundle } = raw;
+  const validEnds = new Map(); // Resorts share the same few dozen timestamps.
+  const validEnd = (ms) => {
+    let iso = validEnds.get(ms);
+    if (iso === undefined) {
+      iso = `${new Date(ms).toISOString().slice(0, 19)}+00:00`;
+      validEnds.set(ms, iso);
+    }
+    return iso;
+  };
+  const bandAt = (row, k) => ({
+    p10_in: row[k],
+    p50_in: row[k + 1],
+    p90_in: row[k + 2],
+    precip_type: PTYPES[row[k + 3]] ?? null,
+  });
+  bundle.resorts = raw.resorts.map(({ tl, ...resort }) => {
+    const init = Date.parse(resort.init_time_utc ?? raw.init_time_utc);
+    resort.timeline = tl.map((row) => ({
+      valid_end_utc: validEnd(init + row[0] * 3600_000),
+      lead_hours: row[0],
+      snow_level_ft: row[1],
+      slr: row[2],
+      precip_type: PTYPES[row[3]] ?? null,
+      rime_risk: RISKS[row[4]],
+      wind_gust_mph: row[5],
+      wind_hold_risk: RISKS[row[6]],
+      base: bandAt(row, 7),
+      mid: bandAt(row, 11),
+      summit: bandAt(row, 15),
+    }));
+    return resort;
+  });
+  return bundle;
+}
+
+/** The request index.html already started, or a fresh one when retrying. */
+async function fetchBundle() {
+  const prefetched = window.__PREFETCH?.bundle;
+  if (prefetched) {
+    delete window.__PREFETCH.bundle;
+    const raw = await prefetched;
+    if (raw) return expandBundle(raw);
+  }
+  let response = await fetch('/api/bundle-fast');
+  if (!response.ok) response = await fetch('/api/bundle');
+  if (!response.ok) throw new Error(`the server answered ${response.status}`);
+  return expandBundle(await response.json());
+}
+
+/** Fetch the other region's terrain while idle so switching to it is instant. */
+function prefetchWasatch() {
+  const start = () => {
+    if (S.region === 'wasatch') return; // The map has already requested it.
+    window.__PREFETCH ??= {};
+    window.__PREFETCH.dem_wasatch = fetch('/api/dem/wasatch')
+      .then((r) => (r.ok ? r.json() : null))
+      .catch(() => null);
+  };
+  if (window.requestIdleCallback) requestIdleCallback(start, { timeout: 5000 });
+  else setTimeout(start, 1500);
+}
+
 async function load() {
   notify('Loading forecast…');
   let bundle;
   try {
-    const response = await fetch('/api/bundle');
-    if (!response.ok) throw new Error(`the server answered ${response.status}`);
-    bundle = await response.json();
+    bundle = await fetchBundle();
   } catch (error) {
     notify(`The forecast could not be loaded: ${error.message}.`, { retry: true });
     return;
@@ -544,6 +636,8 @@ async function load() {
     notify('The map library could not be loaded. Check your connection.');
   }
   render();
+  // Wait for the frame after the first render, so its paint is not delayed.
+  if (map) requestAnimationFrame(() => requestAnimationFrame(prefetchWasatch));
 }
 
 bindEvents();

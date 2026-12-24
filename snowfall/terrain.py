@@ -171,6 +171,45 @@ def extract_center_terrain_features(
     )
 
 
+def wind_from_azimuth_deg(
+    u_mps: np.ndarray | float,
+    v_mps: np.ndarray | float,
+) -> np.ndarray:
+    """Meteorological wind-from azimuth in degrees [0, 360) (0=N, 90=E, 180=S, 270=W)."""
+    u = np.asarray(u_mps, dtype=np.float64)
+    v = np.asarray(v_mps, dtype=np.float64)
+    return np.degrees(np.arctan2(-u, -v)) % 360.0
+
+
+def interpolate_sector_exposure(
+    sector_upslope: np.ndarray,
+    wind_from_deg: np.ndarray | float,
+) -> np.ndarray:
+    """Circularly interpolate directional upslope exposure at `wind_from_deg`.
+
+    Accepts `sector_upslope` with shape `(n_sectors,)` or `(n_rows, n_sectors)`.
+    """
+    sectors = np.asarray(sector_upslope, dtype=np.float64)
+    az = np.asarray(wind_from_deg, dtype=np.float64) % 360.0
+    n_sectors = sectors.shape[-1]
+    if n_sectors == 0:
+        return np.zeros_like(az, dtype=np.float64)
+
+    pos = (az / 360.0) * float(n_sectors)
+    idx0 = np.floor(pos).astype(np.int64) % n_sectors
+    idx1 = (idx0 + 1) % n_sectors
+    frac = pos - np.floor(pos)
+
+    if sectors.ndim == 1:
+        v0 = sectors[idx0]
+        v1 = sectors[idx1]
+    else:
+        rows = np.arange(sectors.shape[0])
+        v0 = sectors[rows, idx0]
+        v1 = sectors[rows, idx1]
+    return (1.0 - frac) * v0 + frac * v1
+
+
 def upslope_forcing(
     u_mps: np.ndarray | float,
     v_mps: np.ndarray | float,
