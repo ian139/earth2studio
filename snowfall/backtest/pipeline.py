@@ -144,6 +144,10 @@ def build_pilot_dataset() -> pd.DataFrame:
         on="station_id",
         how="left",
     )
+    terrain_path = FORECASTS_DIR.parent / "pilot_terrain.parquet"
+    if terrain_path.exists():
+        terr = pd.read_parquet(terrain_path)
+        st_meta = st_meta.merge(terr, on="station_id", how="left")
     df = df.merge(st_meta, on="station_id", how="left")
 
     # Elevation gaps relative to each source's actual grid cell
@@ -221,6 +225,25 @@ def build_pilot_dataset() -> pd.DataFrame:
     df["w700"] = w700
     df["spd700"] = np.hypot(u700, v700)
     df["dgz_flag"] = ((df["t700_c"] >= -18.0) & (df["t700_c"] <= -12.0)).astype(np.float64)
+    # Directional 700 hPa upslope lift (m/s) from 30m DEM gradient
+    if {"grad_z_x", "grad_z_y"}.issubset(df.columns):
+        df["upslope_700"] = df["u700"] * df["grad_z_x"] + df["v700"] * df["grad_z_y"]
+    else:
+        df["upslope_700"] = np.nan
+    # Physics snowfall & wind/compaction signals as issue-time features
+    t_eff = np.where(np.isfinite(df["t700_c"]), 0.55 * df["t2m_adj_c"] + 0.45 * (df["t700_c"] + 6.0), df["t2m_adj_c"])
+    slr_phys = np.clip(7.0 - 0.85 * t_eff + 2.0 * np.nan_to_num(df["dgz_flag"], nan=0.0), 5.0, 24.0)
+    p_snow_tw = 1.0 / (1.0 + np.exp((np.nan_to_num(df["tw2m_c"], nan=0.0) - 0.8) / 0.9))
+    oro_dz = np.clip(1.0 + np.nan_to_num(df["dz_nbm_ft"], nan=0.0) / 10000.0, 0.85, 1.25)
+    phys_snow = np.maximum(0.0, np.nan_to_num(df["nbm_qpf_in"], nan=0.0) * oro_dz * p_snow_tw * slr_phys)
+    gust_arr = np.nan_to_num(df["nbm_gust_mph"].to_numpy(dtype=np.float64), nan=12.0)
+    wind_fac = 1.0 - 0.22 * np.clip((gust_arr - 18.0) / 30.0, 0.0, 1.0)
+    warm_fac = np.clip((np.nan_to_num(df["t2m_adj_c"].to_numpy(dtype=np.float64), nan=-3.0) + 8.0) / 8.0, 0.25, 1.0)
+    depth_fac = np.clip((phys_snow - 4.0) / 14.0, 0.0, 1.0)
+    df["phys_snow_in"] = phys_snow
+    df["wind_compaction_snow_in"] = phys_snow * wind_fac * (1.0 - 0.16 * warm_fac * depth_fac)
+    df["p_snow_tw"] = p_snow_tw
+    df["slr_phys"] = slr_phys
     # Approximate lapse rate between 850 and 700 hPa
     df["dt_850_700"] = df["t850_c"] - df["t700_c"]
     # NBM raw spread where available (f024-f048)
