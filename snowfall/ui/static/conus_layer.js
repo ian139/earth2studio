@@ -56,7 +56,7 @@ const PROB_BINS = [
 ];
 
 const SLR_BINS = [
-  { min: 0, color: '#f2a65a' },
+  { min: 0.5, color: '#f2a65a' },
   { min: 8, color: '#fde08b' },
   { min: 10, color: '#a6dba0' },
   { min: 12, color: '#67a9cf' },
@@ -204,10 +204,10 @@ float latFraction(float v) {
 // Shared contract decoders for normalized RGBA8 texels.
 vec4 decodeSnowQpf(vec4 s) {
   return vec4(
-    96.0 * s.r * s.r,
-    96.0 * s.g * s.g,
-    96.0 * s.b * s.b,
-    12.0 * s.a * s.a
+    u_snowMax * s.r * s.r,
+    u_snowMax * s.g * s.g,
+    u_snowMax * s.b * s.b,
+    16.0 * s.a * s.a
   );
 }
 
@@ -226,9 +226,13 @@ float pickPercentile(vec4 snow) {
   return snow.r;
 }
 
-// Fast logistic approximation to standard normal CDF.
+// A&S 7.1.26 erf approximation to standard normal CDF.
 float normCdf(float z) {
-  return 1.0 / (1.0 + exp(-1.702 * clamp(z, -6.0, 6.0)));
+  float x = abs(z) * 0.7071067811865476;
+  float t = 1.0 / (1.0 + 0.3275911 * x);
+  float poly = t * (0.254829592 + t * (-0.284496736 + t * (1.421413741 + t * (-1.453152027 + t * 1.061405429))));
+  float erfv = 1.0 - poly * exp(-x * x);
+  return 0.5 * (1.0 + (z >= 0.0 ? erfv : -erfv));
 }
 
 float crossing(float edge, float value, float feather) {
@@ -277,6 +281,8 @@ uniform sampler2DArray u_snowTex;
 uniform sampler2DArray u_phaseTex;
 uniform float u_frame;
 uniform float u_maxFrame;
+uniform float u_snowMax;
+uniform vec2 u_gridSize;
 uniform float u_yNorth;
 uniform float u_mercSpan;
 uniform float u_northRad;
@@ -295,14 +301,25 @@ varying vec2 v_uv;
 
 ${SHARED_COLOR_FUNCTIONS}
 
+vec4 sampleSnowSlice(vec2 uv, int slice) {
+  vec2 maxIdx = max(vec2(0.0), u_gridSize - 1.0);
+  vec2 pos = clamp(uv * maxIdx, vec2(0.0), maxIdx);
+  ivec2 p0 = ivec2(floor(pos));
+  ivec2 p1 = min(p0 + ivec2(1), ivec2(maxIdx));
+  vec2 t = pos - vec2(p0);
+  vec4 c00 = decodeSnowQpf(texelFetch(u_snowTex, ivec3(p0.x, p0.y, slice), 0));
+  vec4 c10 = decodeSnowQpf(texelFetch(u_snowTex, ivec3(p1.x, p0.y, slice), 0));
+  vec4 c01 = decodeSnowQpf(texelFetch(u_snowTex, ivec3(p0.x, p1.y, slice), 0));
+  vec4 c11 = decodeSnowQpf(texelFetch(u_snowTex, ivec3(p1.x, p1.y, slice), 0));
+  return mix(mix(c00, c10, t.x), mix(c01, c11, t.x), t.y);
+}
+
 vec4 sampleSnowAt(vec2 uv, float frameIdx) {
   float f = clamp(frameIdx, 0.0, u_maxFrame);
-  float f0 = floor(f);
-  float f1 = min(f0 + 1.0, u_maxFrame);
-  float frac = f - f0;
-  vec4 a = decodeSnowQpf(texture(u_snowTex, vec3(uv, f0)));
-  vec4 b = decodeSnowQpf(texture(u_snowTex, vec3(uv, f1)));
-  return mix(a, b, frac);
+  int f0 = int(floor(f));
+  int f1 = min(f0 + 1, int(u_maxFrame));
+  float frac = f - float(f0);
+  return mix(sampleSnowSlice(uv, f0), sampleSnowSlice(uv, f1), frac);
 }
 
 vec4 samplePhaseAt(vec2 uv, float frameIdx) {
@@ -315,34 +332,50 @@ vec4 samplePhaseAt(vec2 uv, float frameIdx) {
   return mix(a, b, frac);
 }
 
+vec4 samplePhaseNearest(vec2 uv, float frameIdx) {
+  ivec2 p = clamp(ivec2(floor(uv * u_gridSize)), ivec2(0), ivec2(u_gridSize) - 1);
+  int slice = int(floor(clamp(frameIdx, 0.0, u_maxFrame) + 0.5));
+  return texelFetch(u_phaseTex, ivec3(p, slice), 0);
+}
+
 void main() {
   vec2 uv = clamp(v_uv, 0.0, 1.0);
   vec2 texUv = vec2(uv.x, latFraction(uv.y));
 
   vec4 snow = sampleSnowAt(texUv, u_frame);
-  vec4 snowPrev = sampleSnowAt(texUv, max(0.0, u_frame - 1.0));
+  vec4 snowPrev = u_frame < 0.5 ? vec4(0.0) : sampleSnowAt(texUv, max(0.0, u_frame - 1.0));
   vec4 phase = samplePhaseAt(texUv, u_frame);
+  vec4 phaseNearest = samplePhaseNearest(texUv, u_frame);
   vec4 stepSnow = max(vec4(0.0), snow - snowPrev);
 
   vec4 color = vec4(0.0);
   if (u_mode == 0) {
-    float v = u_accum == 1 ? pickPercentile(snow) : pickPercentile(u_frame < 0.5 ? snow : stepSnow);
+    float v = u_accum == 1 ? pickPercentile(snow) : pickPercentile(stepSnow);
     float feather = max(fwidth(v) * 0.75, 0.01);
     color = binColor(v, feather);
   } else if (u_mode == 1) {
-    float ptype = phase.b;
-    float rateIn = u_frame < 0.5 ? snow.r : max(stepSnow.r, stepSnow.a * 8.0);
+    float ptype = phaseNearest.b;
+    float rateIn = max(stepSnow.r, snow.a * 8.0);
     float fType = max(fwidth(ptype) * 0.75, 0.01);
     float fRate = max(fwidth(rateIn) * 0.75, 0.01);
     color = precipColor(ptype, rateIn, fType, fRate);
   } else if (u_mode == 2) {
-    float level = phase.r;
-    float feather = max(fwidth(level) * 0.75, 10.0);
-    color = binColor(level, feather);
+    if (phaseNearest.r > 254.5 / 255.0 || phase.r > 254.5 * 60.0) {
+      color = vec4(0.0);
+    } else {
+      float level = phase.r;
+      float feather = max(fwidth(level) * 0.75, 10.0);
+      color = binColor(level, feather);
+    }
   } else if (u_mode == 3) {
     float slr = phase.g;
-    float feather = max(fwidth(slr) * 0.75, 0.05);
-    color = binColor(slr, feather);
+    float ptype = phaseNearest.b;
+    if (slr < 0.5 || ptype < 0.78) {
+      color = vec4(0.0);
+    } else {
+      float feather = max(fwidth(slr) * 0.75, 0.05);
+      color = binColor(slr, feather);
+    }
   } else {
     float sigma = max(0.25, (snow.g - snow.b) / 2.5631);
     float prob = 100.0 * (1.0 - normCdf((6.0 - snow.r) / sigma));
@@ -368,9 +401,14 @@ precision highp float;
 
 uniform sampler2D u_snow0;
 uniform sampler2D u_snow1;
+uniform sampler2D u_snowPrev0;
+uniform sampler2D u_snowPrev1;
 uniform sampler2D u_phase0;
 uniform sampler2D u_phase1;
+uniform float u_frame;
 uniform float u_frameFrac;
+uniform float u_snowMax;
+uniform vec2 u_gridSize;
 uniform float u_yNorth;
 uniform float u_mercSpan;
 uniform float u_northRad;
@@ -389,28 +427,64 @@ varying vec2 v_uv;
 
 ${SHARED_COLOR_FUNCTIONS}
 
+vec4 sampleSnow2D(sampler2D tex, vec2 uv) {
+  vec2 maxIdx = max(vec2(0.0), u_gridSize - 1.0);
+  vec2 pos = clamp(uv * maxIdx, vec2(0.0), maxIdx);
+  vec2 p0 = floor(pos);
+  vec2 p1 = min(p0 + 1.0, maxIdx);
+  vec2 t = pos - p0;
+  vec2 uv00 = (p0 + 0.5) / u_gridSize;
+  vec2 uv10 = (vec2(p1.x, p0.y) + 0.5) / u_gridSize;
+  vec2 uv01 = (vec2(p0.x, p1.y) + 0.5) / u_gridSize;
+  vec2 uv11 = (p1 + 0.5) / u_gridSize;
+  vec4 c00 = decodeSnowQpf(texture2D(tex, uv00));
+  vec4 c10 = decodeSnowQpf(texture2D(tex, uv10));
+  vec4 c01 = decodeSnowQpf(texture2D(tex, uv01));
+  vec4 c11 = decodeSnowQpf(texture2D(tex, uv11));
+  return mix(mix(c00, c10, t.x), mix(c01, c11, t.x), t.y);
+}
+
 void main() {
   vec2 uv = clamp(v_uv, 0.0, 1.0);
   vec2 texUv = vec2(uv.x, latFraction(uv.y));
 
-  vec4 snow = mix(decodeSnowQpf(texture2D(u_snow0, texUv)), decodeSnowQpf(texture2D(u_snow1, texUv)), u_frameFrac);
+  vec4 snow = mix(sampleSnow2D(u_snow0, texUv), sampleSnow2D(u_snow1, texUv), u_frameFrac);
+  vec4 snowPrev = u_frame < 0.5
+    ? vec4(0.0)
+    : mix(sampleSnow2D(u_snowPrev0, texUv), sampleSnow2D(u_snowPrev1, texUv), u_frameFrac);
   vec4 phase = mix(decodePhaseEnv(texture2D(u_phase0, texUv)), decodePhaseEnv(texture2D(u_phase1, texUv)), u_frameFrac);
+  vec2 nearestUv = (clamp(floor(texUv * u_gridSize), vec2(0.0), u_gridSize - 1.0) + 0.5) / u_gridSize;
+  vec4 phaseNearest = u_frameFrac < 0.5 ? texture2D(u_phase0, nearestUv) : texture2D(u_phase1, nearestUv);
+  vec4 stepSnow = max(vec4(0.0), snow - snowPrev);
 
   vec4 color = vec4(0.0);
   if (u_mode == 0) {
-    float v = pickPercentile(snow);
+    float v = u_accum == 1 ? pickPercentile(snow) : pickPercentile(stepSnow);
     float feather = max(fwidth(v) * 0.75, 0.01);
     color = binColor(v, feather);
   } else if (u_mode == 1) {
-    float fType = max(fwidth(phase.b) * 0.75, 0.01);
-    float fRate = max(fwidth(snow.r) * 0.75, 0.01);
-    color = precipColor(phase.b, snow.r, fType, fRate);
+    float ptype = phaseNearest.b;
+    float rateIn = max(stepSnow.r, snow.a * 8.0);
+    float fType = max(fwidth(ptype) * 0.75, 0.01);
+    float fRate = max(fwidth(rateIn) * 0.75, 0.01);
+    color = precipColor(ptype, rateIn, fType, fRate);
   } else if (u_mode == 2) {
-    float feather = max(fwidth(phase.r) * 0.75, 10.0);
-    color = binColor(phase.r, feather);
+    if (phaseNearest.r > 254.5 / 255.0 || phase.r > 254.5 * 60.0) {
+      color = vec4(0.0);
+    } else {
+      float level = phase.r;
+      float feather = max(fwidth(level) * 0.75, 10.0);
+      color = binColor(level, feather);
+    }
   } else if (u_mode == 3) {
-    float feather = max(fwidth(phase.g) * 0.75, 0.05);
-    color = binColor(phase.g, feather);
+    float slr = phase.g;
+    float ptype = phaseNearest.b;
+    if (slr < 0.5 || ptype < 0.78) {
+      color = vec4(0.0);
+    } else {
+      float feather = max(fwidth(slr) * 0.75, 0.05);
+      color = binColor(slr, feather);
+    }
   } else {
     float sigma = max(0.25, (snow.g - snow.b) / 2.5631);
     float prob = 100.0 * (1.0 - normCdf((6.0 - snow.r) / sigma));
@@ -467,11 +541,13 @@ function decodePtypeByte(b) {
   return 'snow';
 }
 
-function normCdf(x) {
-  const t = 1 / (1 + 0.2316419 * Math.abs(x));
-  const d = 0.3989423 * Math.exp(-0.5 * x * x);
-  const p = d * t * (0.3193815 + t * (-0.3565638 + t * (1.781478 + t * (-1.821256 + t * 1.330274))));
-  return x > 0 ? 1 - p : p;
+export function normCdf(z) {
+  const x = Math.abs(z) * Math.SQRT1_2;
+  const t = 1.0 / (1.0 + 0.3275911 * x);
+  const poly =
+    t * (0.254829592 + t * (-0.284496736 + t * (1.421413741 + t * (-1.453152027 + t * 1.061405429))));
+  const erfv = 1.0 - poly * Math.exp(-x * x);
+  return 0.5 * (1.0 + (z >= 0.0 ? erfv : -erfv));
 }
 
 function pointInBounds(bounds, lat, lon) {
@@ -483,7 +559,7 @@ function pointInBounds(bounds, lat, lon) {
  * Sample one frame of snow_qpf and phase_env with bilinear interpolation.
  * C-order layout: (t, y, x, 4), y=0 North -> y=H-1 South, x=0 West -> x=W-1 East.
  */
-function sampleGridFrame(entry, frameIdx, x0, y0, x1, y1, tx, ty, nx, ny) {
+function sampleGridFrame(entry, frameIdx, x0, y0, x1, y1, tx, ty, nx, ny, snowMax = 96) {
   const { width, height } = entry.meta;
   const frameStride = width * height * 4;
   const rowStride = width * 4;
@@ -509,28 +585,34 @@ function sampleGridFrame(entry, frameIdx, x0, y0, x1, y1, tx, ty, nx, ny) {
   };
 
   const p50 =
-    w00 * sq(sb[i00], 96) +
-    w10 * sq(sb[i10], 96) +
-    w01 * sq(sb[i01], 96) +
-    w11 * sq(sb[i11], 96);
+    w00 * sq(sb[i00], snowMax) +
+    w10 * sq(sb[i10], snowMax) +
+    w01 * sq(sb[i01], snowMax) +
+    w11 * sq(sb[i11], snowMax);
   const p90 =
-    w00 * sq(sb[i00 + 1], 96) +
-    w10 * sq(sb[i10 + 1], 96) +
-    w01 * sq(sb[i01 + 1], 96) +
-    w11 * sq(sb[i11 + 1], 96);
+    w00 * sq(sb[i00 + 1], snowMax) +
+    w10 * sq(sb[i10 + 1], snowMax) +
+    w01 * sq(sb[i01 + 1], snowMax) +
+    w11 * sq(sb[i11 + 1], snowMax);
   const p10 =
-    w00 * sq(sb[i00 + 2], 96) +
-    w10 * sq(sb[i10 + 2], 96) +
-    w01 * sq(sb[i01 + 2], 96) +
-    w11 * sq(sb[i11 + 2], 96);
+    w00 * sq(sb[i00 + 2], snowMax) +
+    w10 * sq(sb[i10 + 2], snowMax) +
+    w01 * sq(sb[i01 + 2], snowMax) +
+    w11 * sq(sb[i11 + 2], snowMax);
   const qpf =
-    w00 * sq(sb[i00 + 3], 12) +
-    w10 * sq(sb[i10 + 3], 12) +
-    w01 * sq(sb[i01 + 3], 12) +
-    w11 * sq(sb[i11 + 3], 12);
+    w00 * sq(sb[i00 + 3], 16) +
+    w10 * sq(sb[i10 + 3], 16) +
+    w01 * sq(sb[i01 + 3], 16) +
+    w11 * sq(sb[i11 + 3], 16);
 
-  const snowLevel =
-    (w00 * pb[i00] + w10 * pb[i10] + w01 * pb[i01] + w11 * pb[i11]) * 60;
+  let slSum = 0;
+  let slW = 0;
+  for (const [w, byte] of [[w00, pb[i00]], [w10, pb[i10]], [w01, pb[i01]], [w11, pb[i11]]]) {
+    if (byte === 255) continue;
+    slSum += w * byte;
+    slW += w;
+  }
+  const snowLevel = slW > 0 ? (slSum / slW) * 60 : NaN;
   const slr =
     (w00 * pb[i00 + 1] + w10 * pb[i10 + 1] + w01 * pb[i01 + 1] + w11 * pb[i11 + 1]) * (30 * INV_255);
   const gust =
@@ -589,10 +671,14 @@ export class ConusTextureArrayLayer {
         // WebGL1 fallback 2D slice handles
         snowTex0: null,
         snowTex1: null,
+        snowPrevTex0: null,
+        snowPrevTex1: null,
         phaseTex0: null,
         phaseTex1: null,
         uploadedSlice0: -1,
         uploadedSlice1: -1,
+        uploadedPrevSlice0: -1,
+        uploadedPrevSlice1: -1,
       });
     }
 
@@ -606,10 +692,14 @@ export class ConusTextureArrayLayer {
         entry.phaseTex = null;
         entry.snowTex0 = null;
         entry.snowTex1 = null;
+        entry.snowPrevTex0 = null;
+        entry.snowPrevTex1 = null;
         entry.phaseTex0 = null;
         entry.phaseTex1 = null;
         entry.uploadedSlice0 = -1;
         entry.uploadedSlice1 = -1;
+        entry.uploadedPrevSlice0 = -1;
+        entry.uploadedPrevSlice1 = -1;
       }
       this.map?.triggerRepaint();
     };
@@ -656,7 +746,7 @@ export class ConusTextureArrayLayer {
   }
 
   _deleteEntryTextures(gl, entry) {
-    for (const key of ['snowTex', 'phaseTex', 'snowTex0', 'snowTex1', 'phaseTex0', 'phaseTex1']) {
+    for (const key of ['snowTex', 'phaseTex', 'snowTex0', 'snowTex1', 'snowPrevTex0', 'snowPrevTex1', 'phaseTex0', 'phaseTex1']) {
       if (entry[key]) {
         gl.deleteTexture(entry[key]);
         entry[key] = null;
@@ -776,11 +866,14 @@ export class ConusTextureArrayLayer {
     const { x0, y0, x1, y1, tx, ty, nx, ny } = this._gridCoords(entry, lat, lon);
 
     const out = new Array(frames);
+    const snowMax = this.manifest?.snow_max_in ?? 96;
     let prevP10 = 0;
     let prevP50 = 0;
     let prevP90 = 0;
+    let cumQpf = 0;
     for (let t = 0; t < frames; t++) {
-      const s = sampleGridFrame(entry, t, x0, y0, x1, y1, tx, ty, nx, ny);
+      const s = sampleGridFrame(entry, t, x0, y0, x1, y1, tx, ty, nx, ny, snowMax);
+      cumQpf += s.qpf;
       const leadHours = leads[t] ?? t * 6;
       const validTime = validTimes[t] ?? (Number.isFinite(initMs) ? new Date(initMs + leadHours * 3600_000).toISOString() : '');
       out[t] = {
@@ -789,7 +882,8 @@ export class ConusTextureArrayLayer {
         cum_p10_in: s.p10,
         cum_p50_in: s.p50,
         cum_p90_in: s.p90,
-        cum_qpf_in: s.qpf,
+        step_qpf_in: s.qpf,
+        cum_qpf_in: cumQpf,
         step_p10_in: Math.max(0, s.p10 - prevP10),
         step_p50_in: Math.max(0, s.p50 - prevP50),
         step_p90_in: Math.max(0, s.p90 - prevP90),
@@ -812,12 +906,17 @@ export class ConusTextureArrayLayer {
     const maxFrame = Math.max(0, entry.meta.frames - 1);
     const f = Math.min(maxFrame, Math.max(0, Math.round(frameIdx)));
     const { x0, y0, x1, y1, tx, ty, nx, ny } = this._gridCoords(entry, lat, lon);
-    const s = sampleGridFrame(entry, f, x0, y0, x1, y1, tx, ty, nx, ny);
+    const snowMax = this.manifest?.snow_max_in ?? 96;
+    const s = sampleGridFrame(entry, f, x0, y0, x1, y1, tx, ty, nx, ny, snowMax);
+    let cumQpf = 0;
+    for (let t = 0; t <= f; t++) {
+      cumQpf += sampleGridFrame(entry, t, x0, y0, x1, y1, tx, ty, nx, ny, snowMax).qpf;
+    }
     let stepP10 = s.p10;
     let stepP50 = s.p50;
     let stepP90 = s.p90;
     if (f > 0) {
-      const prev = sampleGridFrame(entry, f - 1, x0, y0, x1, y1, tx, ty, nx, ny);
+      const prev = sampleGridFrame(entry, f - 1, x0, y0, x1, y1, tx, ty, nx, ny, snowMax);
       stepP10 = Math.max(0, s.p10 - prev.p10);
       stepP50 = Math.max(0, s.p50 - prev.p50);
       stepP90 = Math.max(0, s.p90 - prev.p90);
@@ -829,7 +928,8 @@ export class ConusTextureArrayLayer {
       cum_p10_in: s.p10,
       cum_p50_in: s.p50,
       cum_p90_in: s.p90,
-      cum_qpf_in: s.qpf,
+      step_qpf_in: s.qpf,
+      cum_qpf_in: cumQpf,
       step_p10_in: stepP10,
       step_p50_in: stepP50,
       step_p90_in: stepP90,
@@ -848,7 +948,7 @@ export class ConusTextureArrayLayer {
       throw new Error(`Grid "${entry.id}" truncated: expected ${expected} bytes`);
     }
 
-    const makeArrayTex = (data) => {
+    const makeArrayTex = (data, filter) => {
       const tex = gl.createTexture();
       gl.bindTexture(gl.TEXTURE_2D_ARRAY, tex);
       gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
@@ -864,8 +964,8 @@ export class ConusTextureArrayLayer {
         gl.UNSIGNED_BYTE,
         data
       );
-      gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-      gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MIN_FILTER, filter);
+      gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MAG_FILTER, filter);
       gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
       gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
       if (gl.TEXTURE_WRAP_R) {
@@ -876,22 +976,22 @@ export class ConusTextureArrayLayer {
 
     if (entry.snowTex) gl.deleteTexture(entry.snowTex);
     if (entry.phaseTex) gl.deleteTexture(entry.phaseTex);
-    entry.snowTex = makeArrayTex(entry.snowData);
-    entry.phaseTex = makeArrayTex(entry.phaseData);
+    entry.snowTex = makeArrayTex(entry.snowData, gl.NEAREST);
+    entry.phaseTex = makeArrayTex(entry.phaseData, gl.LINEAR);
     entry.uploaded = true;
     // Free JS heap copy once uploaded to GPU VRAM.
     entry.snowData = null;
     entry.phaseData = null;
   }
 
-  _ensureWebGL1Slices(gl, entry, f0, f1) {
+  _ensureWebGL1Slices(gl, entry, f0, f1, pf0, pf1) {
     const { width, height } = entry.meta;
     const frameBytes = width * height * 4;
-    const createSliceTex = () => {
+    const createSliceTex = (filter) => {
       const tex = gl.createTexture();
       gl.bindTexture(gl.TEXTURE_2D, tex);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, filter);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, filter);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
       return tex;
@@ -905,10 +1005,12 @@ export class ConusTextureArrayLayer {
     };
 
     if (!entry.snowTex0) {
-      entry.snowTex0 = createSliceTex();
-      entry.snowTex1 = createSliceTex();
-      entry.phaseTex0 = createSliceTex();
-      entry.phaseTex1 = createSliceTex();
+      entry.snowTex0 = createSliceTex(gl.NEAREST);
+      entry.snowTex1 = createSliceTex(gl.NEAREST);
+      entry.snowPrevTex0 = createSliceTex(gl.NEAREST);
+      entry.snowPrevTex1 = createSliceTex(gl.NEAREST);
+      entry.phaseTex0 = createSliceTex(gl.LINEAR);
+      entry.phaseTex1 = createSliceTex(gl.LINEAR);
     }
     if (entry.uploadedSlice0 !== f0) {
       uploadSlice(entry.snowTex0, entry.snowData, f0);
@@ -919,6 +1021,14 @@ export class ConusTextureArrayLayer {
       uploadSlice(entry.snowTex1, entry.snowData, f1);
       uploadSlice(entry.phaseTex1, entry.phaseData, f1);
       entry.uploadedSlice1 = f1;
+    }
+    if (entry.uploadedPrevSlice0 !== pf0) {
+      uploadSlice(entry.snowPrevTex0, entry.snowData, pf0);
+      entry.uploadedPrevSlice0 = pf0;
+    }
+    if (entry.uploadedPrevSlice1 !== pf1) {
+      uploadSlice(entry.snowPrevTex1, entry.snowData, pf1);
+      entry.uploadedPrevSlice1 = pf1;
     }
     entry.uploaded = true;
   }
@@ -952,7 +1062,10 @@ export class ConusTextureArrayLayer {
     } else {
       const f0 = Math.floor(frame);
       const f1 = Math.min(f0 + 1, maxFrame);
-      this._ensureWebGL1Slices(gl, entry, f0, f1);
+      const prevFrame = Math.max(0, frame - 1.0);
+      const pf0 = Math.floor(prevFrame);
+      const pf1 = Math.min(pf0 + 1, maxFrame);
+      this._ensureWebGL1Slices(gl, entry, f0, f1, pf0, pf1);
       gl.activeTexture(gl.TEXTURE0);
       gl.bindTexture(gl.TEXTURE_2D, entry.snowTex0);
       gl.uniform1i(u.u_snow0, 0);
@@ -965,8 +1078,18 @@ export class ConusTextureArrayLayer {
       gl.activeTexture(gl.TEXTURE3);
       gl.bindTexture(gl.TEXTURE_2D, entry.phaseTex1);
       gl.uniform1i(u.u_phase1, 3);
+      gl.activeTexture(gl.TEXTURE4);
+      gl.bindTexture(gl.TEXTURE_2D, entry.snowPrevTex0);
+      gl.uniform1i(u.u_snowPrev0, 4);
+      gl.activeTexture(gl.TEXTURE5);
+      gl.bindTexture(gl.TEXTURE_2D, entry.snowPrevTex1);
+      gl.uniform1i(u.u_snowPrev1, 5);
+      gl.uniform1f(u.u_frame, frame);
       gl.uniform1f(u.u_frameFrac, frame - f0);
     }
+
+    gl.uniform1f(u.u_snowMax, this.manifest?.snow_max_in ?? 96.0);
+    gl.uniform2f(u.u_gridSize, entry.meta.width, entry.meta.height);
 
     const q = entry.quad;
     this._setQuadMatrix(m, q);

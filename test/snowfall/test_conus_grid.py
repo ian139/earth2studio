@@ -229,8 +229,8 @@ def test_parse_idx_and_select_nbm_messages() -> None:
         "snow_p90",
         "snow_level",
     }
-    # Deterministic ASNOW preferred over 50% level when both exist.
-    assert by_name["snow_p50"].record.msg_num == 4
+    # 50% level preferred over deterministic for ASNOW median when both exist.
+    assert by_name["snow_p50"].record.msg_num == 6
     assert np.isclose(by_name["snow_p50"].unit_scale, METERS_TO_INCHES)
     assert np.isclose(by_name["snow_p10"].unit_scale, METERS_TO_INCHES)
     assert np.isclose(by_name["snow_p90"].unit_scale, METERS_TO_INCHES)
@@ -246,11 +246,37 @@ def test_parse_idx_and_select_nbm_messages() -> None:
     assert sel_12[0].record.msg_num == 10
 
 
+def test_select_nbm_messages_rejects_1h_and_dt1_windows() -> None:
+    sample_idx = "\n".join(
+        [
+            "1:0:d=2026122400:APCP:surface:5-6 hour acc fcst:",
+            "2:1024:d=2026122400:ASNOW:surface:5-6 hour acc fcst:50% level",
+            "3:2048:d=2026122400:APCP:surface:0-6 hour acc fcst:",
+            "4:3072:d=2026122400:ASNOW:surface:0-6 hour acc fcst:50% level",
+            "5:4096:d=2026122400:APCP:surface:53-54 hour acc fcst:",
+            "6:5120:d=2026122400:ASNOW:surface:53-54 hour acc fcst:50% level",
+            "7:6144:d=2026122400:APCP:surface:48-54 hour acc fcst:dt=1 hour",
+            "8:7168:d=2026122400:ASNOW:surface:48-54 hour acc fcst:dt=1 hour:50% level",
+            "9:8192:d=2026122400:APCP:surface:48-54 hour acc fcst:",
+            "10:9216:d=2026122400:ASNOW:surface:48-54 hour acc fcst:50% level",
+        ]
+    )
+    records = parse_idx(sample_idx)
+    selected = select_nbm_messages(records, lead_hours=(6, 54))
+    by_key = {(m.lead_hour, m.field_name): m.record.msg_num for m in selected}
+    assert by_key == {
+        (6, "qpf"): 3,
+        (6, "snow_p50"): 4,
+        (54, "qpf"): 9,
+        (54, "snow_p50"): 10,
+    }
+
+
 def test_encode_decode_snow_qpf_and_phase_env() -> None:
     p50 = np.array([[[0.0, 1.0, 12.0, 48.0, 96.0, 150.0]]], dtype=np.float32)
     p90 = np.array([[[0.0, 2.0, 18.0, 60.0, 96.0, 200.0]]], dtype=np.float32)
     p10 = np.array([[[0.0, 0.25, 6.0, 30.0, 80.0, -5.0]]], dtype=np.float32)
-    qpf = np.array([[[0.0, 0.1, 1.0, 4.0, 12.0, 25.0]]], dtype=np.float32)
+    qpf = np.array([[[0.0, 0.1, 1.0, 4.0, 16.0, 25.0]]], dtype=np.float32)
 
     packed = encode_snow_qpf_rgba8(p50, p90, p10, qpf)
     assert packed.dtype == np.uint8
@@ -262,32 +288,43 @@ def test_encode_decode_snow_qpf_and_phase_env() -> None:
     assert np.isclose(dp50[0, 0, 4], 96.0)
     assert np.isclose(dp50[0, 0, 5], 96.0)
     assert dp10[0, 0, 5] == 0.0
-    assert np.isclose(dqpf[0, 0, 5], 12.0)
+    assert np.isclose(dqpf[0, 0, 4], 16.0)
+    assert np.isclose(dqpf[0, 0, 5], 16.0)
     # Interior quantization well bounded for sqrt curve
     np.testing.assert_allclose(dp50[0, 0, 1:4], p50[0, 0, 1:4], atol=0.35)
-    np.testing.assert_allclose(dqpf[0, 0, 1:4], qpf[0, 0, 1:4], atol=0.06)
+    np.testing.assert_allclose(dqpf[0, 0, 1:4], qpf[0, 0, 1:4], atol=0.07)
 
-    lvl = np.array([[[0.0, 3000.0, 7500.0, 15300.0, 20000.0]]], dtype=np.float32)
-    slr = np.array([[[0.0, 10.0, 15.0, 30.0, 45.0]]], dtype=np.float32)
-    ptype = np.array([[[0, 85, 170, 255, 255]]], dtype=np.uint8)
-    gust = np.array([[[0.0, 25.5, 60.0, 127.0, 200.0]]], dtype=np.float32)
+    # Custom snow_max_in ceiling
+    packed_hi = encode_snow_qpf_rgba8(p50, p90, p10, qpf, snow_max_in=160.0)
+    dp50_hi, _, _, dqpf_hi = decode_snow_qpf_rgba8(packed_hi, snow_max_in=160.0)
+    np.testing.assert_allclose(dp50_hi[0, 0, 5], 150.0, atol=1.3)
+    assert np.isclose(dqpf_hi[0, 0, 4], 16.0)
+
+    lvl = np.array([[[0.0, 3000.0, 7500.0, 15240.0, 20000.0, np.nan]]], dtype=np.float32)
+    slr = np.array([[[0.0, 10.0, 15.0, 30.0, 45.0, 0.0]]], dtype=np.float32)
+    ptype = np.array([[[0, 85, 170, 255, 255, 0]]], dtype=np.uint8)
+    gust = np.array([[[0.0, 25.5, 60.0, 127.0, 200.0, 0.0]]], dtype=np.float32)
 
     packed_pe = encode_phase_env_rgba8(lvl, slr, ptype, gust)
     assert packed_pe.dtype == np.uint8
-    assert packed_pe.shape == (1, 1, 5, 4)
+    assert packed_pe.shape == (1, 1, 6, 4)
+    assert packed_pe[0, 0, 0, 0] == 0
+    assert packed_pe[0, 0, 4, 0] == 254
+    assert packed_pe[0, 0, 5, 0] == 255
 
     dlvl, dslr, dptype, dgust = decode_phase_env_rgba8(packed_pe)
     np.testing.assert_allclose(dlvl[0, 0, :4], lvl[0, 0, :4], atol=30.0)
-    assert dlvl[0, 0, 4] == 15300.0
+    assert dlvl[0, 0, 4] == 15240.0
+    assert np.isnan(dlvl[0, 0, 5])
     np.testing.assert_allclose(dslr[0, 0, :4], slr[0, 0, :4], atol=0.1)
     assert dslr[0, 0, 4] == 30.0
-    np.testing.assert_array_equal(dptype[0, 0], np.array([0, 85, 170, 255, 255]))
+    np.testing.assert_array_equal(dptype[0, 0], np.array([0, 85, 170, 255, 255, 0]))
     np.testing.assert_allclose(dgust[0, 0, :4], gust[0, 0, :4], atol=0.25)
     assert dgust[0, 0, 4] == 127.0
 
 
 def test_derive_slr_and_ptype() -> None:
-    snow = np.array([0.0, 0.0, 1.0, 2.0], dtype=np.float32)
+    snow = np.array([0.0, 0.005, 1.0, 2.0], dtype=np.float32)
     qpf = np.array([0.0, 0.5, 0.5, 0.2], dtype=np.float32)
     temp_c = np.array([5.0, 6.0, 1.0, -3.0], dtype=np.float32)
 
@@ -346,6 +383,7 @@ def test_write_conus_cycle_bundle(tmp_path: Path) -> None:
     manifest = json.loads((cycle_dir / "manifest.json").read_text(encoding="utf-8"))
     assert manifest["cycle_id"] == "20261224T00Z"
     assert manifest["init_time_utc"] == "2026-12-24T00:00:00Z"
+    assert manifest["snow_max_in"] == 96.0
     assert manifest["lead_hours"] == [6, 12]
     assert manifest["grids"]["conus"] == {
         "width": 512,
@@ -360,6 +398,12 @@ def test_write_conus_cycle_bundle(tmp_path: Path) -> None:
     pe_bytes = gzip.decompress((cycle_dir / "conus" / "phase_env.bin.gz").read_bytes())
     assert len(sq_bytes) == expected_bytes
     assert len(pe_bytes) == expected_bytes
+
+    # Verify channel A stores per-step qpf_in (0.5 in), not cum_qpf_in (1.0 in on frame 1).
+    sq_rgba = np.frombuffer(sq_bytes, dtype=np.uint8).reshape((frames, h, w, 4))
+    _, _, _, dqpf = decode_snow_qpf_rgba8(sq_rgba, snow_max_in=float(manifest["snow_max_in"]))
+    np.testing.assert_allclose(dqpf[0], qpf[0], atol=0.05)
+    np.testing.assert_allclose(dqpf[1], qpf[1], atol=0.05)
 
     latest = json.loads((tmp_path / "latest.json").read_text(encoding="utf-8"))
     assert latest["cycle_id"] == "20261224T00Z"

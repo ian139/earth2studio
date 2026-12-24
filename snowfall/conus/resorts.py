@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -32,12 +33,20 @@ def _ptype_label(value: float) -> str:
     return "snow"
 
 
+def _prob_6in(p10: float, p50: float, p90: float) -> float:
+    sigma = max(0.25, (p90 - p10) / 2.5631)
+    z = (6.0 - p50) / sigma
+    prob = 1.0 - 0.5 * (1.0 + math.erf(z / math.sqrt(2.0)))
+    return round(prob, 3)
+
+
 def sample_grid_at_resorts(
     grid_bounds: Sequence[Sequence[float]],
     field_thw: np.ndarray,
     resorts: Sequence[USResort],
+    method: str = "bilinear",
 ) -> np.ndarray:
-    """Bilinearly interpolate a `(T, H, W)` grid at resort `(lat, lon)` coordinates.
+    """Interpolate a `(T, H, W)` grid at resort `(lat, lon)` coordinates.
 
     Grid orientation matches the CONUS binary contract:
     `y=0` is NORTH (`grid_bounds[1][0]`), `y=H-1` is SOUTH (`grid_bounds[0][0]`),
@@ -70,6 +79,11 @@ def sample_grid_at_resorts(
     else:
         fx = np.zeros(n_resorts, dtype=np.float64)
 
+    if method == "nearest":
+        ry = np.rint(fy).astype(np.intp)
+        rx = np.rint(fx).astype(np.intp)
+        return arr[:, ry, rx].astype(np.float32, copy=False)
+
     y0 = np.floor(fy).astype(np.intp)
     x0 = np.floor(fx).astype(np.intp)
     y1 = np.minimum(y0 + 1, h_len - 1)
@@ -82,12 +96,29 @@ def sample_grid_at_resorts(
     w10 = wy * (1.0 - wx)
     w11 = wy * wx
 
-    out = (
-        arr[:, y0, x0] * w00
-        + arr[:, y0, x1] * w01
-        + arr[:, y1, x0] * w10
-        + arr[:, y1, x1] * w11
+    c00 = arr[:, y0, x0]
+    c01 = arr[:, y0, x1]
+    c10 = arr[:, y1, x0]
+    c11 = arr[:, y1, x1]
+
+    v00 = np.isfinite(c00)
+    v01 = np.isfinite(c01)
+    v10 = np.isfinite(c10)
+    v11 = np.isfinite(c11)
+
+    eff_w00 = np.where(v00, w00, 0.0)
+    eff_w01 = np.where(v01, w01, 0.0)
+    eff_w10 = np.where(v10, w10, 0.0)
+    eff_w11 = np.where(v11, w11, 0.0)
+    w_sum = eff_w00 + eff_w01 + eff_w10 + eff_w11
+
+    num = (
+        np.where(v00, c00, 0.0) * eff_w00
+        + np.where(v01, c01, 0.0) * eff_w01
+        + np.where(v10, c10, 0.0) * eff_w10
+        + np.where(v11, c11, 0.0) * eff_w11
     )
+    out = np.where(w_sum > 0.0, num / np.where(w_sum > 0.0, w_sum, 1.0), np.nan)
     return out.astype(np.float32, copy=False)
 
 
@@ -113,7 +144,8 @@ def _elevation_scale(
     """Mild elevation-band scaling factor relative to mid elevation and snow level."""
     orographic = np.clip(1.0 + (elev_ft - mid_ft) / 12000.0, 0.88, 1.15)
     below_sl = np.clip(0.5 + (elev_ft - snow_level_ft) / 2000.0, 0.1, 1.0)
-    return np.where(elev_ft >= snow_level_ft, orographic, orographic * below_sl).astype(
+    has_sl = np.isfinite(snow_level_ft)
+    return np.where(~has_sl | (elev_ft >= snow_level_ft), orographic, orographic * below_sl).astype(
         np.float32
     )
 
@@ -175,7 +207,7 @@ def build_conus_resort_outputs(
     raw_p50 = np.zeros((n_steps, n_resorts), dtype=np.float32)
     raw_p90 = np.zeros((n_steps, n_resorts), dtype=np.float32)
     qpf = np.zeros((n_steps, n_resorts), dtype=np.float32)
-    snow_level = np.full((n_steps, n_resorts), 5000.0, dtype=np.float32)
+    snow_level = np.full((n_steps, n_resorts), np.nan, dtype=np.float32)
     slr = np.full((n_steps, n_resorts), 10.0, dtype=np.float32)
     ptype = np.zeros((n_steps, n_resorts), dtype=np.float32)
     gust = np.zeros((n_steps, n_resorts), dtype=np.float32)
@@ -187,19 +219,20 @@ def build_conus_resort_outputs(
         subset = [resorts[i] for i in idxs]
         idx_arr = np.asarray(idxs, dtype=np.intp)
 
-        def _sample(name: str, default: float) -> np.ndarray:
+        def _sample(name: str, default: float, method: str = "bilinear") -> np.ndarray:
             arr = fields.get(name)
             if arr is None:
                 return np.full((n_steps, len(subset)), default, dtype=np.float32)
-            return sample_grid_at_resorts(bounds, arr, subset)
+            return sample_grid_at_resorts(bounds, arr, subset, method=method)
 
         raw_p50[:, idx_arr] = _sample("snow_p50_in", 0.0)
         raw_p90[:, idx_arr] = _sample("snow_p90_in", 0.0)
         raw_p10[:, idx_arr] = _sample("snow_p10_in", 0.0)
         qpf[:, idx_arr] = np.maximum(_sample("qpf_in", 0.0), 0.0)
-        snow_level[:, idx_arr] = np.maximum(_sample("snow_level_ft", 5000.0), 0.0)
+        sl_sampled = _sample("snow_level_ft", np.nan)
+        snow_level[:, idx_arr] = np.where(np.isfinite(sl_sampled), np.maximum(sl_sampled, 0.0), np.nan)
         slr[:, idx_arr] = np.clip(_sample("slr", 10.0), 0.0, 30.0)
-        ptype[:, idx_arr] = np.clip(_sample("ptype", 0.0), 0.0, 255.0)
+        ptype[:, idx_arr] = np.clip(_sample("ptype", 0.0, method="nearest"), 0.0, 255.0)
         gust[:, idx_arr] = np.maximum(_sample("gust_mph", 0.0), 0.0)
 
     raw_p10, raw_p50, raw_p90 = _clamp_snow_triplets(raw_p10, raw_p50, raw_p90)
@@ -218,7 +251,7 @@ def build_conus_resort_outputs(
     lh_arr = np.asarray(lead_hours, dtype=np.int32)
     window_masks = {label: lh_arr <= max_h for label, max_h in SUMMARY_WINDOWS_H}
 
-    # Precompute cumulative window sums per band: shape (N,)
+    # Precompute cumulative window sums per band using rho=0.75 spread accumulation: shape (N,)
     window_totals: dict[str, dict[str, tuple[np.ndarray, np.ndarray, np.ndarray]]] = {
         label: {} for label, _ in SUMMARY_WINDOWS_H
     }
@@ -226,9 +259,16 @@ def build_conus_resort_outputs(
         for band in _BANDS:
             b10, b50, b90 = band_snow[band]
             if np.any(mask):
-                w10 = b10[mask].sum(axis=0)
-                w50 = b50[mask].sum(axis=0)
-                w90 = b90[mask].sum(axis=0)
+                m10, m50, m90 = b10[mask], b50[mask], b90[mask]
+                w50 = m50.sum(axis=0)
+                step_sigma = np.maximum(0.0, (m90 - m10) / 2.5631)
+                s1 = step_sigma.sum(axis=0)
+                s2 = np.square(step_sigma).sum(axis=0)
+                cum_sigma = np.sqrt(0.75 * s1 * s1 + 0.25 * s2)
+                w10 = np.maximum(0.0, w50 - 1.28155 * cum_sigma)
+                w90 = w50 + 1.28155 * cum_sigma
+                w10 = np.where(w50 <= 0.0, 0.0, w10)
+                w90 = np.where(w50 <= 0.0, 0.0, w90)
             else:
                 w10 = np.zeros(n_resorts, dtype=np.float32)
                 w50 = np.zeros(n_resorts, dtype=np.float32)
@@ -244,10 +284,19 @@ def build_conus_resort_outputs(
                 "p10": round(float(window_totals[label]["mid"][0][i]), 1),
                 "p50": round(float(window_totals[label]["mid"][1][i]), 1),
                 "p90": round(float(window_totals[label]["mid"][2][i]), 1),
+                "prob_6in": _prob_6in(
+                    float(window_totals[label]["mid"][0][i]),
+                    float(window_totals[label]["mid"][1][i]),
+                    float(window_totals[label]["mid"][2][i]),
+                ),
             }
             for label, _ in SUMMARY_WINDOWS_H
         }
-        cur_sl = int(round(float(snow_level[0, i]))) if n_steps > 0 else 0
+        cur_sl = (
+            int(round(float(snow_level[0, i])))
+            if n_steps > 0 and np.isfinite(snow_level[0, i])
+            else None
+        )
         cur_ptype = _ptype_label(float(ptype[0, i])) if n_steps > 0 else "none"
 
         summary_rows.append(
@@ -273,6 +322,11 @@ def build_conus_resort_outputs(
                     "p10_in": round(float(window_totals[label][band][0][i]), 2),
                     "p50_in": round(float(window_totals[label][band][1][i]), 2),
                     "p90_in": round(float(window_totals[label][band][2][i]), 2),
+                    "prob_6in": _prob_6in(
+                        float(window_totals[label][band][0][i]),
+                        float(window_totals[label][band][1][i]),
+                        float(window_totals[label][band][2][i]),
+                    ),
                 }
                 for band in _BANDS
             }
@@ -283,7 +337,11 @@ def build_conus_resort_outputs(
             {
                 "lead_hours": int(lead_hours[t]),
                 "valid_time_utc": valid_times_utc[t],
-                "snow_level_ft": int(round(float(snow_level[t, i]))),
+                "snow_level_ft": (
+                    int(round(float(snow_level[t, i])))
+                    if np.isfinite(snow_level[t, i])
+                    else None
+                ),
                 "slr": round(float(slr[t, i]), 1),
                 "ptype": _ptype_label(float(ptype[t, i])),
                 "gust_mph": round(float(gust[t, i]), 1),

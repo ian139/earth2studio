@@ -15,6 +15,7 @@ import {
   stepIndexAt,
   toNum,
 } from './charts.js';
+import { normCdf } from './conus_layer.js';
 import { COLORBARS, createConusMap, createMap, nearestWindow, probProfile, snowProfile } from './map.js';
 
 const TITLES = {
@@ -361,7 +362,7 @@ function renderCardValues() {
           ['SLR', `${Math.round(step.slr)}:1`],
           ['Gusts', `${Math.round(step.wind_gust_mph)} mph`],
           ['Type', ptype === 'unknown' ? 'dry' : ptype],
-          ['Liquid', `${(toNum(step.cum_qpf_in) ?? 0).toFixed(2)}"`],
+          ['Liquid', `${(toNum(S.accum === 'step' ? step.step_qpf_in : step.cum_qpf_in) ?? 0).toFixed(2)}"`],
         ]
       : [['Forecast ends', `+${resort.timeline[resort.timeline.length - 1].lead_hours}h`]];
     el.cardFacts.innerHTML = facts
@@ -374,7 +375,11 @@ function renderCardValues() {
   el.cardBands.hidden = false;
   el.cardWindows.hidden = true;
   const snow = snowProfile(resort, { ...S, lead: lead() });
-  const span = S.accum === 'step' ? 'in 6 h' : `to +${lead()}h`;
+  const stepH =
+    i > 0
+      ? resort.timeline[i].lead_hours - resort.timeline[i - 1].lead_hours
+      : (resort.timeline[0]?.lead_hours ?? 6);
+  const span = S.accum === 'step' ? `in ${stepH} h` : `to +${lead()}h`;
 
   el.cardBands.innerHTML = BANDS.map((band, b) => {
     const ptype = normalizePtype(step?.[band]?.precip_type);
@@ -457,6 +462,7 @@ function buildPointForecast(lat, lon, place, sample) {
       snow_level_ft: f.snow_level_ft,
       slr: f.slr,
       wind_gust_mph: f.gust_mph,
+      step_qpf_in: f.step_qpf_in,
       cum_qpf_in: f.cum_qpf_in,
       base: bandData,
       mid: bandData,
@@ -615,11 +621,20 @@ function normalizeConusDetail(detail, slug) {
     for (const winKey of ['24h', '72h', '7d', '15d']) {
       const w = windows[winKey]?.[band];
       if (w) {
+        const p10 = toNum(w.p10_in ?? w.p10) ?? 0;
+        const p50 = toNum(w.p50_in ?? w.p50) ?? 0;
+        const p90 = toNum(w.p90_in ?? w.p90) ?? 0;
+        const rawProb = toNum(w.prob_6in);
+        const sigma = Math.max(0.25, (p90 - p10) / 2.5631);
+        const prob6 = rawProb !== null ? rawProb : 1 - normCdf((6 - p50) / sigma);
         totals[winKey] = {
-          snow_p10_in: toNum(w.p10_in ?? w.p10) ?? 0,
-          snow_p50_in: toNum(w.p50_in ?? w.p50) ?? 0,
-          snow_p90_in: toNum(w.p90_in ?? w.p90) ?? 0,
-          prob_6in: (toNum(w.p50_in ?? w.p50) ?? 0) >= 6 ? 0.75 : (toNum(w.p90_in ?? w.p90) ?? 0) >= 6 ? 0.25 : 0,
+          p10_in: p10,
+          p50_in: p50,
+          p90_in: p90,
+          snow_p10_in: p10,
+          snow_p50_in: p50,
+          snow_p90_in: p90,
+          prob_6in: prob6,
         };
       }
     }

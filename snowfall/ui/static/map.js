@@ -71,7 +71,7 @@ const PROB_BINS = [
 ];
 
 const SLR_BINS = [
-  { min: 0, color: '#f2a65a', label: '<8:1' },
+  { min: 0.5, color: '#f2a65a', label: '<8:1' },
   { min: 8, color: '#fde08b', label: '8–10' },
   { min: 10, color: '#a6dba0', label: '10–12' },
   { min: 12, color: '#67a9cf', label: '12–15' },
@@ -96,7 +96,7 @@ const INTENSITY = [0.05, 0.5, 2];
 /** Rows match intensity class: none, light, moderate, heavy. */
 const PTYPE_COLORS = {
   rain: ['#d3eadd', '#6ee7b7', '#10b981', '#047857'],
-  mix: ['#fbe3b5', '#f59e0b', '#ec4899', '#ec4899'],
+  mix: ['#fbe3b5', '#f59e0b', '#ec4899', '#be185d'],
   snow: ['#dbe8f8', '#93c5fd', '#2563eb', '#1e3a8a'],
 };
 
@@ -108,7 +108,7 @@ const edges = (bins, unit, top) => ({
 
 /** Colorbar content per mode, blocks listed top to bottom. */
 export const COLORBARS = {
-  snowfall: { title: 'Inches', ...edges(SNOW_BINS, '"', '72"+') },
+  snowfall: { title: 'Inches', ...edges(SNOW_BINS, '"', '60"+') },
   prob6: { title: 'Chance', ...edges(PROB_BINS, '%', null) },
   slr: { title: 'SLR', blocks: cells(SLR_BINS) },
   snowlevel: { title: 'Feet', blocks: cells(LEVEL_BINS) },
@@ -118,11 +118,11 @@ export const COLORBARS = {
       { color: PTYPE_COLORS.snow[3], label: 'Heavy snow' },
       { color: PTYPE_COLORS.snow[2], label: 'Moderate' },
       { color: PTYPE_COLORS.snow[1], label: 'Light' },
-      { color: PTYPE_COLORS.snow[0], label: 'Above line' },
+      { color: PTYPE_COLORS.snow[0], label: 'Lightest snow' },
       { color: PTYPE_COLORS.mix[2], label: 'Heavy mix', gap: true },
       { color: PTYPE_COLORS.mix[1], label: 'Light mix' },
-      { color: PTYPE_COLORS.mix[0], label: 'Snow line' },
-      { color: PTYPE_COLORS.rain[0], label: 'Below line', gap: true },
+      { color: PTYPE_COLORS.mix[0], label: 'Lightest mix' },
+      { color: PTYPE_COLORS.rain[0], label: 'Lightest rain', gap: true },
       { color: PTYPE_COLORS.rain[1], label: 'Light' },
       { color: PTYPE_COLORS.rain[2], label: 'Moderate' },
       { color: PTYPE_COLORS.rain[3], label: 'Heavy rain' },
@@ -1131,8 +1131,8 @@ function formatPlaceValue(sample, view) {
   }
   if (view.mode === 'snowlevel') {
     const ft = sample.snow_level_ft;
-    if (!Number.isFinite(ft) || ft <= 0 || Math.round(ft) === 4921) return '—';
-    return `${(ft / 1000).toFixed(1)}k`;
+    if (!Number.isFinite(ft) || ft < 0) return '—';
+    return ft < 1000 ? `${Math.round(ft)} ft` : `${(ft / 1000).toFixed(1)}k`;
   }
   if (view.mode === 'slr') {
     const slr = sample.slr;
@@ -1320,8 +1320,20 @@ export function createConusMap({
   function updateMarkerValues() {
     for (const entry of markerMap.values()) {
       if (!entry.mounted) continue;
-      const snow = summarySnowValue(entry.resort, view.lead);
-      const text = snow === null ? '—' : fmtSnow(snow);
+      let text = '—';
+      if (view.mode === 'prob6') {
+        const p = toNum(entry.resort.totals?.[nearestWindow(view.lead).key]?.prob_6in);
+        text = p === null ? '—' : `${Math.round(p * 100)}%`;
+      } else if (view.mode === 'precip') {
+        const ptypeMap = { snow: 'Snow', mix: 'Mix', rain: 'Rain', none: '—' };
+        text = ptypeMap[entry.resort.ptype] ?? '—';
+      } else if (view.mode === 'snowlevel') {
+        const ft = toNum(entry.resort.snow_level_ft);
+        text = ft === null || ft < 0 ? '—' : ft < 1000 ? `${Math.round(ft)} ft` : `${(ft / 1000).toFixed(1)}k`;
+      } else {
+        const snow = summarySnowValue(entry.resort, view.lead);
+        text = snow === null ? '—' : fmtSnow(snow);
+      }
       if (entry.lastText !== text) {
         entry.value.textContent = text;
         entry.node.setAttribute('aria-label', `${entry.resort.name ?? entry.slug}: ${text}`);

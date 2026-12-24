@@ -24,7 +24,7 @@ export const TOTAL_WINDOWS = [
   { key: '24h', lead: 24, label: '24 h' },
   { key: '72h', lead: 72, label: '72 h' },
   { key: '7d', lead: 168, label: '7 days' },
-  { key: '15d', lead: 360, label: '15 days' },
+  { key: '15d', lead: 264, label: '11 days' },
 ];
 
 const PRECIP_COLOR = {
@@ -124,15 +124,9 @@ export function stepIndexAt(resort, lead) {
   return resort.timeline.findIndex((s) => s.lead_hours === lead);
 }
 
-/**
- * The payload writes 1500 m (4921 ft) when no model supplied a snow level,
- * which today is every step after +48 h.
- */
-const MISSING_SNOW_LEVEL_FT = 4921;
-
 /** Snow level in feet, or null when the models gave none. */
 export function snowLevelAt(step) {
-  return step.snow_level_ft === MISSING_SNOW_LEVEL_FT ? null : step.snow_level_ft;
+  return toNum(step?.snow_level_ft);
 }
 
 /**

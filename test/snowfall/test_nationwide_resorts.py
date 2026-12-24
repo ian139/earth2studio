@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import time
 from pathlib import Path
 
@@ -194,3 +195,92 @@ def test_build_conus_resort_outputs_300_resorts(tmp_path: Path) -> None:
         for band in ("base", "mid", "summit"):
             b = step[band]
             assert 0.0 <= b["p10_in"] <= b["p50_in"] <= b["p90_in"]
+
+    for row in summary:
+        for win in ("24h", "72h", "7d", "15d"):
+            t = row["totals"][win]
+            assert "prob_6in" in t
+            assert 0.0 <= t["prob_6in"] <= 1.0
+    for win in ("24h", "72h", "7d", "15d"):
+        for band in ("base", "mid", "summit"):
+            w = sample_detail["windows"][win][band]
+            assert "prob_6in" in w
+            assert 0.0 <= w["prob_6in"] <= 1.0
+            sigma = max(0.25, (w["p90_in"] - w["p10_in"]) / 2.5631)
+            expected_prob = round(1.0 - 0.5 * (1.0 + math.erf(((6.0 - w["p50_in"]) / sigma) / math.sqrt(2.0))), 3)
+            assert w["prob_6in"] == expected_prob
+
+
+def test_sample_grid_nearest_preserves_categorical_ptype() -> None:
+    bounds = [[40.0, -110.0], [42.0, -108.0]]
+    grid = np.array([[[0.0, 85.0], [170.0, 255.0]]], dtype=np.float32)
+    resorts = [
+        USResort("r0", "R0", "CO", "colorado_rockies", 41.9, -109.9, 8000, 9000, 10000),
+        USResort("r1", "R1", "CO", "colorado_rockies", 41.2, -108.8, 8000, 9000, 10000),
+        USResort("r2", "R2", "CO", "colorado_rockies", 40.7, -109.4, 8000, 9000, 10000),
+        USResort("r3", "R3", "CO", "colorado_rockies", 40.1, -108.1, 8000, 9000, 10000),
+    ]
+    sampled = sample_grid_at_resorts(bounds, grid, resorts, method="nearest")
+    assert sampled.shape == (1, 4)
+    assert set(sampled[0].tolist()).issubset({0.0, 85.0, 170.0, 255.0})
+    np.testing.assert_array_equal(sampled[0], np.array([0.0, 85.0, 170.0, 255.0], dtype=np.float32))
+
+
+def test_snow_level_zero_and_nan_serialization(tmp_path: Path) -> None:
+    resorts = [
+        USResort("sl-zero", "SL Zero", "CO", "colorado_rockies", 40.5, -109.5, 6000, 7500, 9000),
+        USResort("sl-nan", "SL NaN", "CO", "colorado_rockies", 41.5, -108.5, 6000, 7500, 9000),
+    ]
+    sl_grid = np.array(
+        [
+            [[np.nan, np.nan], [0.0, 0.0]],
+        ],
+        dtype=np.float32,
+    )
+    grids = {
+        "conus": {
+            "bounds": [[40.0, -110.0], [42.0, -108.0]],
+            "fields": {
+                "snow_p10_in": np.full((1, 2, 2), 1.0, dtype=np.float32),
+                "snow_p50_in": np.full((1, 2, 2), 2.0, dtype=np.float32),
+                "snow_p90_in": np.full((1, 2, 2), 4.0, dtype=np.float32),
+                "qpf_in": np.full((1, 2, 2), 0.2, dtype=np.float32),
+                "snow_level_ft": sl_grid,
+                "slr": np.full((1, 2, 2), 10.0, dtype=np.float32),
+                "ptype": np.full((1, 2, 2), 255.0, dtype=np.float32),
+                "gust_mph": np.full((1, 2, 2), 15.0, dtype=np.float32),
+            },
+        }
+    }
+    # Force exact corners via a 2-resort grid with sl-zero at south and sl-nan at north
+    sl_grid_clean = np.array(
+        [
+            [[np.nan, np.nan], [np.nan, np.nan]],
+        ],
+        dtype=np.float32,
+    )
+    out_zero = tmp_path / "zero"
+    grids_zero = {
+        "conus": {
+            "bounds": [[40.0, -110.0], [42.0, -108.0]],
+            "fields": {**grids["conus"]["fields"], "snow_level_ft": np.zeros((1, 2, 2), dtype=np.float32)},
+        }
+    }
+    build_conus_resort_outputs(grids_zero, [6], ["2026-12-24T06:00:00Z"], "2026-12-24T00:00:00Z", [resorts[0]], out_zero)
+    summary_zero = json.loads((out_zero / "summary.json").read_text(encoding="utf-8"))
+    detail_zero = json.loads((out_zero / "resorts" / "sl-zero.json").read_text(encoding="utf-8"))
+    assert summary_zero[0]["snow_level_ft"] == 0
+    assert detail_zero["steps"][0]["snow_level_ft"] == 0
+
+    out_nan = tmp_path / "nan"
+    grids_nan = {
+        "conus": {
+            "bounds": [[40.0, -110.0], [42.0, -108.0]],
+            "fields": {**grids["conus"]["fields"], "snow_level_ft": sl_grid_clean},
+        }
+    }
+    build_conus_resort_outputs(grids_nan, [6], ["2026-12-24T06:00:00Z"], "2026-12-24T00:00:00Z", [resorts[1]], out_nan)
+    summary_nan = json.loads((out_nan / "summary.json").read_text(encoding="utf-8"))
+    detail_nan = json.loads((out_nan / "resorts" / "sl-nan.json").read_text(encoding="utf-8"))
+    assert summary_nan[0]["snow_level_ft"] is None
+    assert detail_nan["steps"][0]["snow_level_ft"] is None
