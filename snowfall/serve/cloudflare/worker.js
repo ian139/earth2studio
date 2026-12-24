@@ -91,7 +91,8 @@ async function serveConusBinary(key, request, url, env) {
   if (!resp) return jsonError("Artifact unavailable", 404);
   const headers = new Headers();
   headers.set("content-type", "application/octet-stream");
-  headers.set("cache-control", CONUS_IMMUTABLE_CACHE);
+  const isVersioned = url.pathname.startsWith("/cycles/") || url.searchParams.has("v");
+  headers.set("cache-control", isVersioned ? CONUS_IMMUTABLE_CACHE : CONUS_LATEST_CACHE);
   headers.set("vary", "Accept-Encoding");
   if (request.method === "HEAD" || acceptsGzip(request)) {
     headers.set("content-encoding", "gzip");

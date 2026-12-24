@@ -431,8 +431,16 @@ def derive_ptype(
     return ptype
 
 
-def _lut_cache_path(cache_dir: Path, grid_id: str, src_shape: tuple[int, int]) -> Path:
-    return cache_dir / f"nbm_lcc_{src_shape[0]}x{src_shape[1]}_{grid_id}.npz"
+def _lut_cache_path(
+    cache_dir: Path,
+    spec: GridSpec,
+    src_shape: tuple[int, int],
+) -> Path:
+    key = (
+        f"{spec.width}x{spec.height}_"
+        f"{spec.south:.4f}_{spec.west:.4f}_{spec.north:.4f}_{spec.east:.4f}"
+    )
+    return cache_dir / f"nbm_lcc_{src_shape[0]}x{src_shape[1]}_{spec.grid_id}_{key}.npz"
 
 
 def _load_or_build_luts(
@@ -444,7 +452,7 @@ def _load_or_build_luts(
     luts: dict[str, ReprojectionLUT] = {}
     for spec in specs:
         cache_path = (
-            _lut_cache_path(lut_cache_dir, spec.grid_id, src_shape)
+            _lut_cache_path(lut_cache_dir, spec, src_shape)
             if lut_cache_dir is not None
             else None
         )

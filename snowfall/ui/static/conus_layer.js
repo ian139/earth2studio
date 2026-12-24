@@ -164,8 +164,9 @@ function boundsIntersect(gridBounds, viewBounds) {
   return gWest <= vEast && gEast >= vWest && gSouth <= vNorth && gNorth >= vSouth;
 }
 
-async function fetchLayerBlob(gridId, layerName) {
-  const url = `/api/conus/grid/${encodeURIComponent(gridId)}/${encodeURIComponent(layerName)}.bin`;
+async function fetchLayerBlob(gridId, layerName, version = '') {
+  const qs = version ? `?v=${encodeURIComponent(version)}` : '';
+  const url = `/api/conus/grid/${encodeURIComponent(gridId)}/${encodeURIComponent(layerName)}.bin${qs}`;
   const response = await fetch(url);
   if (!response.ok) throw new Error(`HTTP ${response.status} for ${url}`);
   const buffer = await response.arrayBuffer();
@@ -650,7 +651,8 @@ export class ConusTextureArrayLayer {
     entry.status = 'loading';
     this.onCorridorStatus?.({ id: gridId, status: 'loading' });
 
-    Promise.all([fetchLayerBlob(gridId, 'snow_qpf'), fetchLayerBlob(gridId, 'phase_env')])
+    const version = this.manifest?.generated_at_utc || this.manifest?.cycle_id || '';
+    Promise.all([fetchLayerBlob(gridId, 'snow_qpf', version), fetchLayerBlob(gridId, 'phase_env', version)])
       .then(([snowData, phaseData]) => {
         entry.snowData = snowData;
         entry.phaseData = phaseData;
