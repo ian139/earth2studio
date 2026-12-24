@@ -20,8 +20,13 @@ const maplibregl = window.maplibregl;
 
 const BASEMAP_STYLE = 'https://tiles.openfreemap.org/styles/positron';
 const TERRAIN_TILES = 'https://s3.amazonaws.com/elevation-tiles-prod/terrarium/{z}/{x}/{y}.png';
-/** The USA and southern Canada. */
-const HOME_BOUNDS = [[-125, 26], [-66, 52]];
+/** The opening view: the contiguous USA and southern Canada, or on phones the USA edge to edge. */
+const HOME_BOUNDS = [[-125, 25], [-66.5, 54]];
+const PHONE_BOUNDS = [[-124.8, 24.5], [-66.9, 49.4]];
+/** Pixels the phone view sits below center, so Canada rather than Latin America fills the slack. */
+const PHONE_DROP = 60;
+/** The only countries the basemap names. */
+const COUNTRIES = ['US', 'CA', 'MX'];
 /** Basemap city names stay hidden below this zoom, where pills carry the names. */
 const CITY_LABEL_ZOOM = 6;
 const PLACE_LABEL_LAYERS = ['label_city', 'label_city_capital', 'label_town', 'label_village'];
@@ -66,20 +71,24 @@ function pillValue(sample, { mode, percentile }) {
 const overlaps = (a, b) => a[0] < b[2] && a[2] > b[0] && a[1] < b[3] && a[3] > b[1];
 
 /** Returns null when MapLibre failed to load or the browser has no WebGL. */
-export function createMap({ container, manifest, ageElement, occluders, onSelect, onGridReady, onError }) {
+export function createMap({ container, manifest, ageElement, header, timebar, card, onSelect, onGridReady, onError }) {
   if (!maplibregl) return null;
 
   const narrow = matchMedia('(max-width: 820px)');
+  // The opening view fits between the header and the time bar.
+  const top = header.getBoundingClientRect().bottom + 8;
+  const bottom = container.clientHeight - timebar.getBoundingClientRect().top + 8;
+  const side = narrow.matches ? 4 : 24;
+
   let map;
   try {
     map = new maplibregl.Map({
       container,
       style: BASEMAP_STYLE,
-      bounds: HOME_BOUNDS,
+      bounds: narrow.matches ? PHONE_BOUNDS : HOME_BOUNDS,
       fitBoundsOptions: {
-        padding: narrow.matches
-          ? { top: 100, bottom: 200, left: 6, right: 6 }
-          : { top: 40, bottom: 140, left: 30, right: 30 },
+        padding: { top, bottom, left: side, right: side },
+        offset: [0, narrow.matches ? PHONE_DROP : 0],
       },
       minZoom: 2,
       maxZoom: 14.5,
@@ -168,7 +177,7 @@ export function createMap({ container, manifest, ageElement, occluders, onSelect
   function layout() {
     const { clientWidth: width, clientHeight: height } = container;
     const taken = [];
-    for (const element of [...occluders, map.getContainer().querySelector('.maplibregl-ctrl-bottom-right')]) {
+    for (const element of [header, timebar, card, map.getContainer().querySelector('.maplibregl-ctrl-bottom-right')]) {
       const r = element.getBoundingClientRect();
       if (r.width && r.height) taken.push([r.left, r.top, r.right, r.bottom]);
     }
@@ -274,6 +283,10 @@ export function createMap({ container, manifest, ageElement, occluders, onSelect
     for (const [id] of labelFilters) {
       const { minzoom = 0, maxzoom = 24 } = map.getLayer(id);
       map.setLayerZoomRange(id, Math.max(minzoom, CITY_LABEL_ZOOM), maxzoom);
+    }
+    for (const { id } of layers) {
+      if (!id.startsWith('label_country')) continue;
+      map.setFilter(id, ['all', map.getFilter(id), ['match', ['get', 'iso_a2'], COUNTRIES, true, false]]);
     }
     // MapLibre places symbols from the top layer down, so these claim their space first.
     map.addSource('pill-space', { type: 'geojson', data: { type: 'FeatureCollection', features: [] } });

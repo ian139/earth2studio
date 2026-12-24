@@ -183,7 +183,10 @@ function renderTotals() {
   const { frames } = S.selected;
   el.cardTotals.innerHTML = TOTALS.map(({ lead, label }) => {
     const f = frameAt(frames, lead);
-    return `<div><dt>${label}</dt><dd><b>${fmtSnow(f.cum_p50_in)}</b><small>${fmtSnow(f.cum_p10_in)}–${fmtSnow(f.cum_p90_in)}</small></dd></div>`;
+    const low = fmtSnow(f.cum_p10_in);
+    const high = fmtSnow(f.cum_p90_in);
+    const range = low === '0″' && high === '0″' ? '' : `<small>${low}–${high}</small>`;
+    return `<div><dt>${label}</dt><dd><b>${fmtSnow(f.cum_p50_in)}</b>${range}</dd></div>`;
   }).join('');
 }
 
@@ -383,11 +386,16 @@ async function load() {
     fail('The forecast could not be loaded.');
     return;
   }
+  // The time bar takes its full size first: the map frames its opening view around it.
+  el.timebar.hidden = false;
+  renderLayer();
   map = createMap({
     container: el.map,
     manifest,
     ageElement: age,
-    occluders: [el.header, el.timebar, el.card],
+    header: el.header,
+    timebar: el.timebar,
+    card: el.card,
     onSelect: openPoint,
     onGridReady: () => {
       if (S.selected && !S.selected.frames) fillCard();
@@ -395,15 +403,14 @@ async function load() {
     onError: () => fail('The forecast could not be loaded.'),
   });
   if (!map) {
+    el.timebar.hidden = true;
     fail('The map could not be loaded. Check your connection.');
     return;
   }
   S.timeIndex = indexNearLead(DEFAULT_LEAD);
   el.timeSlider.max = String(leads().length - 1);
-  el.timebar.hidden = false;
   el.layerButton.disabled = false;
   bindEvents();
-  renderLayer();
   renderAge();
   render();
 }

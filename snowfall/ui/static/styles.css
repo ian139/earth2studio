@@ -6,7 +6,6 @@
   --ink: #111111;
   --text: #111827;
   --muted: #4b5563;
-  --faint: #6b7280;
   --serif: 'Newsreader', 'Iowan Old Style', Georgia, serif;
   --sans: 'Inter', system-ui, -apple-system, 'Segoe UI', sans-serif;
   --mono: 'JetBrains Mono', ui-monospace, 'SF Mono', Menlo, monospace;
@@ -401,7 +400,7 @@ button:disabled {
 
 .card-head p {
   margin-top: 2px;
-  color: var(--faint);
+  color: var(--muted);
   font-size: 12px;
 }
 
@@ -461,7 +460,7 @@ button:disabled {
 
 .hint {
   margin: 6px 0 12px;
-  color: var(--faint);
+  color: var(--muted);
   font-size: 11.5px;
 }
 
@@ -503,7 +502,7 @@ summary::after {
 }
 
 .facts dt {
-  color: var(--faint);
+  color: var(--muted);
   font-size: 11px;
 }
 
@@ -527,7 +526,7 @@ summary::after {
 
 .chart-empty {
   padding: 24px 0;
-  color: var(--faint);
+  color: var(--muted);
 }
 
 .c-plot {
@@ -541,7 +540,7 @@ summary::after {
 
 .c-axis,
 .c-ref-label {
-  fill: #6b7280;
+  fill: var(--muted);
   font: 500 9px var(--mono);
 }
 

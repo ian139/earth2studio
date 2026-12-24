@@ -1,5 +1,5 @@
 /**
- * Curated US winter cities and major mountain passes for snow.immemorized.com.
+ * Curated winter cities and mountain passes in the USA and southern Canada, for snow.immemorized.com.
  * `priority` (1 = highest) breaks ties when map pills compete for space.
  * `basemapName` is the basemap's spelling where it differs from the pill's.
  */
@@ -115,4 +115,22 @@ export const US_PLACES = [
   { id: 'pittsburgh-pa', name: 'Pittsburgh', state: 'PA', lat: 40.4406, lon: -79.9959, elev_ft: 730, kind: 'city', priority: 1 },
   { id: 'washington-dc', name: 'Washington', state: 'DC', lat: 38.9072, lon: -77.0369, elev_ft: 72, kind: 'city', priority: 1 },
   { id: 'charleston-wv', name: 'Charleston', state: 'WV', lat: 38.3498, lon: -81.6326, elev_ft: 601, kind: 'city', priority: 1 },
+
+  // ---------------------------------------------------------------------------
+  // Southern Canada (state holds the province code)
+  // ---------------------------------------------------------------------------
+  { id: 'rogers-pass-bc', name: 'Rogers Pass', state: 'BC', lat: 51.2999, lon: -117.5189, elev_ft: 4331, kind: 'pass', priority: 1 },
+  { id: 'whistler-bc', name: 'Whistler', state: 'BC', lat: 50.1182, lon: -122.9540, elev_ft: 2208, kind: 'city', priority: 1 },
+  { id: 'revelstoke-bc', name: 'Revelstoke', state: 'BC', lat: 50.9971, lon: -118.1953, elev_ft: 1506, kind: 'city', priority: 2 },
+  { id: 'kelowna-bc', name: 'Kelowna', state: 'BC', lat: 49.8831, lon: -119.4857, elev_ft: 1148, kind: 'city', priority: 2 },
+  { id: 'prince-george-bc', name: 'Prince George', state: 'BC', lat: 53.9166, lon: -122.7530, elev_ft: 1896, kind: 'city', priority: 2 },
+  { id: 'banff-ab', name: 'Banff', state: 'AB', lat: 51.1762, lon: -115.5698, elev_ft: 4554, kind: 'city', priority: 1 },
+  { id: 'jasper-ab', name: 'Jasper', state: 'AB', lat: 52.8795, lon: -118.0804, elev_ft: 3484, kind: 'city', priority: 2 },
+  { id: 'calgary-ab', name: 'Calgary', state: 'AB', lat: 51.0501, lon: -114.0853, elev_ft: 3438, kind: 'city', priority: 1 },
+  { id: 'thunder-bay-on', name: 'Thunder Bay', state: 'ON', lat: 48.3820, lon: -89.2502, elev_ft: 617, kind: 'city', priority: 1 },
+  { id: 'sault-ste-marie-on', name: 'Sault Ste. Marie', state: 'ON', lat: 46.5168, lon: -84.3333, elev_ft: 610, kind: 'city', priority: 2 },
+  { id: 'ottawa-on', name: 'Ottawa', state: 'ON', lat: 45.4112, lon: -75.6981, elev_ft: 233, kind: 'city', priority: 1 },
+  { id: 'mont-tremblant-qc', name: 'Mont-Tremblant', state: 'QC', lat: 46.2127, lon: -74.5844, elev_ft: 843, kind: 'city', priority: 2 },
+  { id: 'montreal-qc', name: 'Montréal', state: 'QC', lat: 45.5088, lon: -73.5878, elev_ft: 118, kind: 'city', priority: 1 },
+  { id: 'quebec-city-qc', name: 'Québec City', basemapName: 'Québec', state: 'QC', lat: 46.8123, lon: -71.2145, elev_ft: 177, kind: 'city', priority: 1 },
 ];

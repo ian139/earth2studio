@@ -285,21 +285,25 @@ function createFrame(container, { frames, height, label, onSelectStep }) {
     tip.hidden = true;
     wrap.appendChild(tip);
 
-    let hovered = null;
     const leave = () => {
-      hovered = null;
       moveHover(null);
       tip.hidden = true;
     };
-    svg.addEventListener('pointerleave', leave);
-    svg.addEventListener('pointermove', (event) => {
+    /** The forecast step under the pointer, or null outside the plot. */
+    const entryAt = (event) => {
       const rect = svg.getBoundingClientRect();
       const vx = ((event.clientX - rect.left) / rect.width) * CHART_W;
-      if (vx < plot.x - 4 || vx > plot.right + 4) {
+      if (vx < plot.x - 4 || vx > plot.right + 4) return null;
+      return entries.reduce((a, b) => (Math.abs(x(b.lead) - vx) < Math.abs(x(a.lead) - vx) ? b : a));
+    };
+    svg.addEventListener('pointerleave', leave);
+    svg.addEventListener('pointermove', (event) => {
+      const hovered = entryAt(event);
+      if (!hovered) {
         leave();
         return;
       }
-      hovered = entries.reduce((a, b) => (Math.abs(x(b.lead) - vx) < Math.abs(x(a.lead) - vx) ? b : a));
+      const rect = svg.getBoundingClientRect();
       moveHover(hovered, dotY(hovered));
       const when = fmtWhen(new Date(hovered.step.valid_time_utc));
       tip.innerHTML = `<div class="tip-title">${escapeHtml(when)}</div>${tipHtml(hovered)}`;
@@ -309,8 +313,10 @@ function createFrame(container, { frames, height, label, onSelectStep }) {
       tip.style.left = `${Math.max(0, flip ? px - tip.offsetWidth - 12 : px + 12)}px`;
       tip.style.top = `${MARGIN.t}px`;
     });
-    svg.addEventListener('click', () => {
-      if (hovered) onSelectStep(hovered.index);
+    // Reads the click itself: a tap sends no pointermove first.
+    svg.addEventListener('click', (event) => {
+      const entry = entryAt(event);
+      if (entry) onSelectStep(entry.index);
     });
 
     const updateStep = (index) => {
