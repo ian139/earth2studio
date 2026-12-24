@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import numpy as np
 import pandas as pd
 import pytest
 
 from snowfall.catalog import load_pilot_catalog
-from snowfall.ensemble.calibrate import EMOSCalibrator
+from snowfall.ensemble.calibrate import EMOSCalibrator, apply_live_calibration
 from snowfall.ensemble.elevation import downscale_elevation_profile
 from snowfall.ensemble.stitch import (
     align_accumulation_to_6h,
@@ -175,3 +177,40 @@ def test_parse_open_meteo_hourly_handles_ensemble_members() -> None:
     assert len(df) == 4
     assert set(df["member_id"]) == {0, 1}
     assert df[df["member_id"] == 0]["snowfall_mm"].tolist() == pytest.approx([15.0, 30.0])
+
+
+def test_emos_persistence_and_apply_live_calibration(tmp_path: Path) -> None:
+    emos = EMOSCalibrator(a0=2.0, a1=1.2, b0=0.8)
+    path = tmp_path / "emos.joblib"
+    emos.save(path)
+    loaded = EMOSCalibrator.load(path)
+    assert loaded.a1 == pytest.approx(1.2)
+
+    init = pd.Timestamp("2026-12-23T00:00:00Z")
+    stitched = pd.DataFrame(
+        [
+            {
+                "init_time_utc": init,
+                "valid_end_utc": init + pd.Timedelta(hours=lh),
+                "lead_hours": lh,
+                "resort_slug": "alta-ski-area",
+                "region": "wasatch",
+                "member_id": m,
+                "snowfall_mm": 0.0 if lh == 6 else 10.0 + 2.0 * m,
+                "qpf_mm": 0.0 if lh == 6 else 1.5,
+                "slr": 12.0,
+                "tw2m_c": -8.0,
+                "snow_level_m": 1500.0,
+                "wind_gust_mps": 8.0,
+            }
+            for lh in (6, 12)
+            for m in range(5)
+        ]
+    )
+    cal_df, flags = apply_live_calibration(
+        stitched, terrain_row={"dem_elevation_m": 3000.0}, ml_bundle=None, emos=loaded
+    )
+    assert flags == {"phase2_ml": False, "phase3_emos": True}
+    # Dry 6h bucket remains strictly 0.0 mm; wet 12h bucket gets calibrated upward by a1=1.2
+    assert cal_df[cal_df["lead_hours"] == 6]["snowfall_mm"].max() == 0.0
+    assert cal_df[cal_df["lead_hours"] == 12]["snowfall_mm"].mean() > stitched[stitched["lead_hours"] == 12]["snowfall_mm"].mean()

@@ -48,6 +48,7 @@ def build_resort_payload(
     feed_ages_hours: Mapping[str, float],
     max_staleness_hours: float = 12.0,
     generated_at_utc: pd.Timestamp | str | None = None,
+    calibration_applied: Mapping[str, bool] | None = None,
 ) -> dict[str, Any]:
     """Build a compact, schema-validated per-resort 0-15d JSON payload for R2/KV serving."""
     init_ts = pd.to_datetime(init_time_utc, utc=True)
@@ -186,6 +187,9 @@ def build_resort_payload(
             "stale_feeds": stale_feeds,
             "degraded": len(stale_feeds) > 0,
             "n_members": n_members,
+            "calibration_applied": dict(
+                calibration_applied or {"phase2_ml": False, "phase3_emos": False}
+            ),
         },
         "elevations": elevations_summary,
         "timeline": timeline,

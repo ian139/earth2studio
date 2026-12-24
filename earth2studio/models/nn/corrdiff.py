@@ -28,7 +28,10 @@ import torch
 try:
     from physicsnemo.nn.module.rope import build_axial_rope_cos_sin_2d
 except ImportError:  # pragma: no cover - optional dependency
-    build_axial_rope_cos_sin_2d = None
+    try:
+        from snowfall.metal.natten_mps import build_axial_rope_cos_sin_2d
+    except ImportError:
+        build_axial_rope_cos_sin_2d = None
 
 
 def points_in_grid_footprint(

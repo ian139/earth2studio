@@ -400,16 +400,16 @@ def _tensor_data(
     policy: ArrayBackend,
     device: str | torch.device | int | None = None,
 ) -> Any:
-    if tensor.device.type not in ("cpu", "cuda"):
+    if tensor.device.type not in ("cpu", "cuda", "mps"):
         raise TypeError(f"Unsupported Torch device type '{tensor.device.type}'")
     if policy == "auto":
-        policy = "numpy" if tensor.device.type == "cpu" else "cupy"
+        policy = "numpy" if tensor.device.type in ("cpu", "mps") else "cupy"
     target = (
         torch.device("cuda", device)
         if isinstance(device, int)
         else torch.device(device) if device is not None else None
     )
-    if target is not None and target.type not in ("cpu", "cuda"):
+    if target is not None and target.type not in ("cpu", "cuda", "mps"):
         raise TypeError(f"Unsupported Torch device type '{target.type}'")
     if policy == "torch":
         return _TorchArray(tensor if target is None else tensor.to(target))

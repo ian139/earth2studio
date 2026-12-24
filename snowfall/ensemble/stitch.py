@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from typing import Any, Mapping
 
 import httpx
@@ -309,6 +310,24 @@ def fetch_live_multimodel_point(
     global_frames: list[pd.DataFrame] = []
     feed_ages: dict[str, float] = {}
 
+    def _get_with_retry(url: str, params: dict[str, Any], retries: int = 3) -> dict[str, Any]:
+        last_exc: Exception | None = None
+        for attempt in range(retries):
+            try:
+                resp = http.get(url, params=params)
+                if resp.status_code in (429, 500, 502, 503, 504) and attempt < retries - 1:
+                    time.sleep(1.5 * (attempt + 1))
+                    continue
+                resp.raise_for_status()
+                return resp.json()
+            except (httpx.TimeoutException, httpx.HTTPError) as exc:
+                last_exc = exc
+                if attempt < retries - 1:
+                    time.sleep(1.5 * (attempt + 1))
+                    continue
+                raise
+        raise RuntimeError(f"Open-Meteo request failed for {url}") from last_exc
+
     try:
         # 1. Regional 0-48h: HRRR CONUS (+ HRDPS for northern Green Mountains)
         reg_models = ["ncep_hrrr_conus"]
@@ -316,9 +335,9 @@ def fetch_live_multimodel_point(
             reg_models.append("gem_hrdps_continental")
         for model in reg_models:
             try:
-                r = http.get(
+                data = _get_with_retry(
                     OPEN_METEO_FORECAST_URL,
-                    params={
+                    {
                         "latitude": resort.lat,
                         "longitude": resort.lon,
                         "elevation": elev_m,
@@ -329,23 +348,24 @@ def fetch_live_multimodel_point(
                         "timezone": "UTC",
                     },
                 )
-                r.raise_for_status()
                 df_h = parse_open_meteo_hourly(
-                    r.json(), resort, source=model, init_time_utc=init_ts
+                    data, resort, source=model, init_time_utc=init_ts
                 )
                 if not df_h.empty:
                     regional_frames.append(align_accumulation_to_6h(df_h, native_step_hours=1))
                     feed_ages[model] = 0.5
-            except httpx.HTTPError:
+                else:
+                    feed_ages[model] = 999.0
+            except (httpx.HTTPError, RuntimeError):
                 feed_ages[model] = 999.0
 
         # 2. Global 0-15d ensembles: GEFS + IFS-ENS (Open-Meteo Ensemble API)
         ens_vars = "precipitation,snowfall,temperature_2m,relative_humidity_2m,wind_gusts_10m"
         for model in ("gfs_seamless", "ecmwf_ifs025"):
             try:
-                r = http.get(
+                data = _get_with_retry(
                     OPEN_METEO_ENSEMBLE_URL,
-                    params={
+                    {
                         "latitude": resort.lat,
                         "longitude": resort.lon,
                         "elevation": elev_m,
@@ -356,17 +376,17 @@ def fetch_live_multimodel_point(
                         "timezone": "UTC",
                     },
                 )
-                r.raise_for_status()
                 df_h = parse_open_meteo_hourly(
-                    r.json(), resort, source=model, init_time_utc=init_ts
+                    data, resort, source=model, init_time_utc=init_ts
                 )
                 if not df_h.empty:
-                    # Offset member_id by model index so pooled multi-model members stay distinct
                     offset = 100 * len(global_frames)
                     df_h["member_id"] = df_h["member_id"] + offset
                     global_frames.append(align_accumulation_to_6h(df_h, native_step_hours=1))
                     feed_ages[model] = 1.5
-            except httpx.HTTPError:
+                else:
+                    feed_ages[model] = 999.0
+            except (httpx.HTTPError, RuntimeError):
                 feed_ages[model] = 999.0
     finally:
         if owns_client:

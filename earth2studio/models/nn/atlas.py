@@ -38,13 +38,24 @@ except ImportError:
     PhysicsNeMoModule = object
 
 try:
-    import einops
     from natten import NeighborhoodAttention2D
+except ImportError:
+    try:
+        from snowfall.metal.natten_mps import (
+            MPSNeighborhoodAttention2D as NeighborhoodAttention2D,
+        )
+    except ImportError:
+        NeighborhoodAttention2D = None
+
+try:
+    import einops
     from timm.models.vision_transformer import Mlp, PatchEmbed
     from torch_harmonics import InverseRealSHT
 except ImportError:
     OptionalDependencyFailure("atlas")
     einops = None
+if NeighborhoodAttention2D is None:
+    OptionalDependencyFailure("atlas")
 
 
 @cache
