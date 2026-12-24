@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
@@ -17,7 +18,9 @@ from snowfall.backtest.truth import BACKTEST_DATA_DIR, SNOW_DAY_THRESHOLD_IN, lo
 from snowfall.catalog import load_pilot_catalog
 from snowfall.verify.metrics import fair_crps, storm_block_bootstrap_ci
 
-REPORTS_DIR = Path("/Users/ian/Projects/earth2studio/snowfall/reports")
+REPORTS_DIR = Path(
+    os.environ.get("SNOWFALL_REPORTS_DIR") or Path(__file__).resolve().parents[1] / "reports"
+)
 SCORES_CSV = REPORTS_DIR / "scores.csv"
 DIAG_JSON = REPORTS_DIR / "diagnostics.json"
 
@@ -72,7 +75,7 @@ SCORE_COLUMNS: tuple[str, ...] = (
 def git_short_commit() -> str:
     try:
         out = subprocess.check_output(
-            ["git", "-C", "/Users/ian/Projects/earth2studio", "rev-parse", "--short", "HEAD"],
+            ["git", "-C", str(Path(__file__).parent), "rev-parse", "--short", "HEAD"],
             text=True,
             stderr=subprocess.DEVNULL,
         ).strip()

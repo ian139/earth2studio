@@ -655,12 +655,16 @@ def _fetch_ifs_cycle(
         fh, stream, ext, ftype = spec
         base = f"https://storage.googleapis.com/ecmwf-open-data/{init_ymd}/12z/ifs/0p25/{stream}/{init_ymd}120000-{fh}h-{stream}-{ext}"
         idx = _parse_ifs_index(base + ".index")
+        if ftype is not None:
+            idx = [r for r in idx or [] if r.get("type") == ftype]
+            if not idx:
+                # Since mid-2026 ECMWF publishes the control run only in the oper stream.
+                base = f"https://storage.googleapis.com/ecmwf-open-data/{init_ymd}/12z/ifs/0p25/oper/{init_ymd}120000-{fh}h-oper-fc"
+                idx = _parse_ifs_index(base + ".index")
         if not idx:
             return fh, {}
         ranges: list[tuple[str, int, int | None]] = []
         for r in idx:
-            if ftype is not None and r.get("type") != ftype:
-                continue
             param = r.get("param")
             lt = r.get("levtype")
             lvl = str(r.get("levelist", ""))

@@ -11,7 +11,7 @@ import pandas as pd
 from snowfall.backtest.truth import BACKTEST_DATA_DIR, load_truth
 from snowfall.terrain import EARTH_RADIUS_M, horn_gradient
 
-DEM_DIR = Path("/Users/ian/Projects/earth2studio/snowfall/data/dem_tiles")
+DEM_DIR = BACKTEST_DATA_DIR.parent / "dem_tiles"
 TERRAIN_PARQUET = BACKTEST_DATA_DIR / "pilot_terrain.parquet"
 
 

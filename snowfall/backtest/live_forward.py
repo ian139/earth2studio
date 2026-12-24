@@ -27,6 +27,11 @@ import numpy as np
 import pandas as pd
 
 from snowfall.backtest.backfill import (
+    GFS_LEADS_24H,
+    HRRR_LEADS_24H,
+    IFS_ENFO_LEADS,
+    IFS_OPER_LEADS,
+    NBM_LEADS_24H,
     _GridSampler,
     _fetch_gfs_cycle,
     _fetch_hrrr_cycle,
@@ -81,6 +86,16 @@ _V2_MONOTONIC_TRIPLETS: list[tuple[str, str, str, str | None]] = [
 HISTORICAL_CUTOFF_UTC = "2026-05-31T23:59:59Z"
 PROSPECTIVE_START_UTC = "2026-12-25T12:00:00Z"
 
+# ECMWF finishes its 12Z run about 8 h after 12Z; later issues could no longer count as forecasts.
+MAX_ISSUE_DELAY_H = 12.0
+# Lead hours every station must have from each source before a forecast is archived.
+_REQUIRED_LEADS: dict[str, tuple[int, ...]] = {
+    "nbm": NBM_LEADS_24H,
+    "hrrr": HRRR_LEADS_24H,
+    "gfs": GFS_LEADS_24H,
+    "ifs": (*IFS_OPER_LEADS, *IFS_ENFO_LEADS),
+}
+
 
 def _paths_for_version(version: str) -> tuple[Path, Path, Path, Path]:
     if version == "v1":
@@ -88,6 +103,36 @@ def _paths_for_version(version: str) -> tuple[Path, Path, Path, Path]:
     if version == "v2":
         return FROZEN_JOBLIB_V2, FROZEN_MANIFEST_V2, LIVE_FC_DIR_V2, PROSPECTIVE_CSV_V2
     raise ValueError(f"Unsupported version: {version!r}")
+
+
+def _check_issue_time(init_ymd: str, now: pd.Timestamp) -> None:
+    init = pd.Timestamp(f"{init_ymd}T12:00:00Z")
+    delay_h = (now - init).total_seconds() / 3600.0
+    if not 0.0 <= delay_h <= MAX_ISSUE_DELAY_H:
+        raise RuntimeError(
+            f"Cycle {init_ymd}T12Z is {delay_h:.1f} h old; a forecast must be issued within {MAX_ISSUE_DELAY_H:.0f} h."
+        )
+
+
+def _check_complete(source: str, rows: list[dict[str, object]], station_ids: set[str]) -> None:
+    """Archived forecasts are never rewritten, so a partial download must not become one."""
+    got = {
+        (r["station_id"], r["lead_hours"])
+        for r in rows
+        if all(np.isfinite(float(r[c])) for c in ("snow_in", "qpf_in", "t2m_c"))  # type: ignore[arg-type]
+    }
+    missing = {(s, lead) for s in station_ids for lead in _REQUIRED_LEADS[source]} - got
+    if missing:
+        leads = sorted({lead for _, lead in missing})
+        raise RuntimeError(f"{source} is incomplete: {len(missing)} station-leads missing at hours {leads}")
+
+
+def _load_verified_model(joblib_path: Path, manifest_path: Path) -> dict[str, Any]:
+    want = json.loads(manifest_path.read_text(encoding="utf-8"))["joblib_sha256"]
+    got = hashlib.sha256(joblib_path.read_bytes()).hexdigest()
+    if got != want:
+        raise RuntimeError(f"{joblib_path.name} does not match its manifest: {got} != {want}")
+    return joblib.load(joblib_path)
 
 
 def _load_all_stations() -> pd.DataFrame:
@@ -348,10 +393,10 @@ def freeze_model_v2(
 
 def issue_live_forecast(init_ymd: str | None = None, *, version: str = "v2") -> Path:
     """Fetch today's live 12Z NBM/HRRR/GFS/IFS cycle and write immutable prospective forecast."""
-    joblib_path, _, fc_dir, _ = _paths_for_version(version)
+    joblib_path, manifest_path, fc_dir, _ = _paths_for_version(version)
     if not joblib_path.exists():
         raise SystemExit(f"Frozen model missing: {joblib_path}. Run `freeze --version {version}` first.")
-    bundle = joblib.load(joblib_path)
+    bundle = _load_verified_model(joblib_path, manifest_path)
     routing: dict[str, str] = bundle["routing"]
     storm_weight = float(bundle.get("storm_weight", 0.50))
     storm_thr = float(bundle.get("storm_thr", 3.0))
@@ -364,6 +409,7 @@ def issue_live_forecast(init_ymd: str | None = None, *, version: str = "v2") -> 
     if out_path.exists():
         print(f"[live-{version}] Snapshot already exists (immutable): {out_path}", flush=True)
         return out_path
+    _check_issue_time(init_ymd, pd.Timestamp.now(tz="UTC"))
 
     stations_df = _load_all_stations()
     elev_df = _load_all_elevations(stations_df)
@@ -372,8 +418,6 @@ def issue_live_forecast(init_ymd: str | None = None, *, version: str = "v2") -> 
 
     print(f"[live-{version}] Fetching live cycle {cycle_id} for {len(stations_df)} stations...", flush=True)
     nbm_rows = _fetch_nbm_cycle(init_ymd, stations_df, _GridSampler(lats, lons))
-    if not nbm_rows:
-        raise RuntimeError(f"Live NBM cycle {cycle_id} returned zero rows!")
     hrrr_rows = _fetch_hrrr_cycle(init_ymd, stations_df, _GridSampler(lats, lons))
     gfs_rows = _fetch_gfs_cycle(init_ymd, stations_df, _GridSampler(lats, lons))
     ifs_rows = _fetch_ifs_cycle(init_ymd, stations_df, _GridSampler(lats, lons))
@@ -381,6 +425,10 @@ def issue_live_forecast(init_ymd: str | None = None, *, version: str = "v2") -> 
         f"[live-{version}] Rows fetched: nbm={len(nbm_rows)} hrrr={len(hrrr_rows)} gfs={len(gfs_rows)} ifs={len(ifs_rows)}",
         flush=True,
     )
+
+    station_ids = set(stations_df["station_id"])
+    for source, rows in (("nbm", nbm_rows), ("hrrr", hrrr_rows), ("gfs", gfs_rows), ("ifs", ifs_rows)):
+        _check_complete(source, rows, station_ids)
 
     daily = _build_live_daily_features(
         pd.DataFrame(nbm_rows), pd.DataFrame(hrrr_rows),
@@ -481,6 +529,7 @@ def score_prospective(*, version: str = "v2") -> pd.DataFrame:
     # Fetch fresh GHCN daily obs for stations with mature windows
     stations_df = _load_all_stations()
     obs_frames = []
+    failed: list[str] = []
     start_s = mature["init_time_utc"].min().strftime("%Y-%m-%d")
     end_s = mature["valid_end_utc"].max().strftime("%Y-%m-%d")
     for st in stations_df.itertuples(index=False):
@@ -490,8 +539,10 @@ def score_prospective(*, version: str = "v2") -> pd.DataFrame:
                 date_start=start_s, date_end=end_s,
             )
             obs_frames.append(df_obs.loc[df_obs["qc_passed"]])
-        except Exception:
-            continue
+        except (OSError, KeyError, ValueError) as exc:
+            failed.append(f"{st.station_id} ({exc})")
+    if failed:
+        print(f"[prospective-{version}] No observations from {len(failed)} stations: {', '.join(failed)}", flush=True)
     if not obs_frames:
         print(f"[prospective-{version}] Failed to fetch GHCN observations.")
         return pd.DataFrame()

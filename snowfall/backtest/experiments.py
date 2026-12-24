@@ -28,7 +28,7 @@ from snowfall.backtest.score import (
 )
 from snowfall.backtest.truth import load_truth
 
-EXPERIMENTS_MD = Path("/Users/ian/Projects/earth2studio/snowfall/EXPERIMENTS.md")
+EXPERIMENTS_MD = Path(__file__).resolve().parents[1] / "EXPERIMENTS.md"
 
 
 def _package_preds(

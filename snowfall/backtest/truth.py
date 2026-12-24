@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
@@ -12,7 +13,10 @@ from typing import Sequence
 import numpy as np
 import pandas as pd
 
-BACKTEST_DATA_DIR = Path("/Users/ian/Projects/earth2studio/snowfall/data/backtest")
+BACKTEST_DATA_DIR = Path(
+    os.environ.get("SNOWFALL_BACKTEST_DIR")
+    or Path(__file__).resolve().parents[1] / "data" / "backtest"
+)
 TRUTH_PARQUET = BACKTEST_DATA_DIR / "pilot_truth_daily.parquet"
 STATIONS_PARQUET = BACKTEST_DATA_DIR / "pilot_stations.parquet"
 AUDIT_JSON = BACKTEST_DATA_DIR / "truth_audit.json"
