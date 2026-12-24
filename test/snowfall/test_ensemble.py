@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import httpx
 import numpy as np
 import pandas as pd
 import pytest
@@ -12,11 +13,16 @@ from snowfall.catalog import load_pilot_catalog
 from snowfall.ensemble.calibrate import EMOSCalibrator, apply_live_calibration
 from snowfall.ensemble.elevation import downscale_elevation_profile
 from snowfall.ensemble.stitch import (
+    STALE_FEED_AGE_H,
     align_accumulation_to_6h,
+    clear_meta_cache,
+    compute_feed_age_hours,
+    fetch_live_multimodel_point,
     handoff_weight,
     parse_open_meteo_hourly,
     stitch_ensembles,
 )
+from snowfall.serve.payload import build_resort_payload
 
 
 def test_align_accumulation_conserves_total_precip_across_cadences() -> None:
@@ -214,3 +220,159 @@ def test_emos_persistence_and_apply_live_calibration(tmp_path: Path) -> None:
     # Dry 6h bucket remains strictly 0.0 mm; wet 12h bucket gets calibrated upward by a1=1.2
     assert cal_df[cal_df["lead_hours"] == 6]["snowfall_mm"].max() == 0.0
     assert cal_df[cal_df["lead_hours"] == 12]["snowfall_mm"].mean() > stitched[stitched["lead_hours"] == 12]["snowfall_mm"].mean()
+
+
+def _make_hourly_df(init: pd.Timestamp, hours: int) -> pd.DataFrame:
+    return pd.DataFrame(
+        {
+            "lead_hours": list(range(1, hours + 1)),
+            "valid_end_utc": [init + pd.Timedelta(hours=h) for h in range(1, hours + 1)],
+        }
+    )
+
+
+def test_compute_feed_age_hours_fresh_stale_and_fallbacks() -> None:
+    init = pd.Timestamp("2026-12-23T00:00:00Z")
+    now_fresh = pd.Timestamp("2026-12-23T03:30:00Z")
+    df_hrrr = _make_hourly_df(init, 48)
+
+    # Fresh metadata -> 3.5h
+    age_fresh = compute_feed_age_hours(
+        "ncep_hrrr_conus",
+        df_hrrr,
+        now_utc=now_fresh,
+        meta_init_epoch=init.timestamp(),
+    )
+    assert age_fresh == pytest.approx(3.5)
+
+    # Stale metadata (> 12h threshold) -> 18.5h
+    stale_init = pd.Timestamp("2026-12-22T09:00:00Z")
+    age_stale = compute_feed_age_hours(
+        "ncep_hrrr_conus",
+        df_hrrr,
+        now_utc=now_fresh,
+        meta_init_epoch=stale_init.timestamp(),
+    )
+    assert age_stale == pytest.approx(18.5)
+
+    # Fallback to Last-Modified header when metadata is missing
+    age_lastmod = compute_feed_age_hours(
+        "ncep_hrrr_conus",
+        df_hrrr,
+        now_utc=now_fresh,
+        meta_init_epoch=None,
+        response_headers={"Last-Modified": "Wed, 23 Dec 2026 01:00:00 GMT"},
+    )
+    assert age_lastmod == pytest.approx(2.5)
+
+    # Fallback to first_valid_time relative to Date header (or now_utc)
+    age_horizon = compute_feed_age_hours(
+        "ncep_hrrr_conus",
+        df_hrrr,
+        now_utc=pd.Timestamp("2026-12-23T15:00:00Z"),
+        meta_init_epoch=None,
+        response_headers={"Date": "Wed, 23 Dec 2026 15:00:00 GMT"},
+    )
+    assert age_horizon == pytest.approx(14.0)
+
+    # Short horizon and empty dataframe -> STALE_FEED_AGE_H
+    assert (
+        compute_feed_age_hours(
+            "ncep_hrrr_conus",
+            _make_hourly_df(init, 6),
+            now_utc=now_fresh,
+            meta_init_epoch=init.timestamp(),
+        )
+        == STALE_FEED_AGE_H
+    )
+    assert (
+        compute_feed_age_hours(
+            "gfs_seamless",
+            pd.DataFrame(),
+            now_utc=now_fresh,
+            meta_init_epoch=init.timestamp(),
+        )
+        == STALE_FEED_AGE_H
+    )
+
+
+def test_fetch_live_multimodel_point_caches_metadata_and_marks_payload_degraded() -> None:
+    clear_meta_cache()
+    cat = load_pilot_catalog()
+    alta = cat.resorts_by_slug["alta-ski-area"]
+    init = pd.Timestamp("2026-12-23T00:00:00Z")
+    now = pd.Timestamp("2026-12-23T04:00:00Z")
+    stale_epoch = int((now - pd.Timedelta(hours=16)).timestamp())
+    fresh_epoch = int((now - pd.Timedelta(hours=2)).timestamp())
+    meta_calls: list[str] = []
+
+    def _hourly_payload(n_hours: int) -> dict[str, object]:
+        times = [(init + pd.Timedelta(hours=h)).strftime("%Y-%m-%dT%H:%M") for h in range(1, n_hours + 1)]
+        return {
+            "hourly": {
+                "time": times,
+                "precipitation": [1.0] * n_hours,
+                "snowfall": [1.2] * n_hours,
+                "temperature_2m": [-6.0] * n_hours,
+                "relative_humidity_2m": [85.0] * n_hours,
+                "wind_gusts_10m": [8.0] * n_hours,
+                "freezing_level_height": [1500.0] * n_hours,
+            }
+        }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if url.endswith("/static/meta.json"):
+            meta_calls.append(url)
+            if "/ncep_hrrr_conus/" in url:
+                return httpx.Response(200, json={"last_run_initialisation_time": fresh_epoch})
+            if "/ncep_nbm_conus/" in url:
+                return httpx.Response(200, json={"last_run_initialisation_time": stale_epoch})
+            if "/ncep_gefs025/" in url:
+                return httpx.Response(503)
+            if "/ecmwf_ifs025_ensemble/" in url:
+                return httpx.Response(200, json={"last_run_initialisation_time": fresh_epoch})
+            return httpx.Response(404)
+        model = request.url.params.get("models", "")
+        if model == "ncep_hrrr_conus":
+            return httpx.Response(200, json=_hourly_payload(48))
+        if model == "ncep_nbm_conus":
+            return httpx.Response(200, json=_hourly_payload(192))
+        if model == "gfs_seamless":
+            return httpx.Response(
+                200,
+                json=_hourly_payload(240),
+                headers={"Last-Modified": "Tue, 22 Dec 2026 10:00:00 GMT"},
+            )
+        if model == "ecmwf_ifs025":
+            return httpx.Response(200, json=_hourly_payload(240))
+        return httpx.Response(404)
+
+    cache: dict[str, float | None] = {}
+    transport = httpx.MockTransport(handler)
+    with httpx.Client(transport=transport) as client:
+        reg_6h, glb_6h, feed_ages = fetch_live_multimodel_point(
+            alta, init_time_utc=init, now_utc=now, client=client, meta_cache=cache
+        )
+        # Second resort call reuses cached metadata (no extra meta.json requests)
+        fetch_live_multimodel_point(
+            alta, init_time_utc=init, now_utc=now, client=client, meta_cache=cache
+        )
+
+    assert len(meta_calls) == 4
+    assert feed_ages["ncep_hrrr_conus"] == pytest.approx(2.0)
+    assert feed_ages["ncep_nbm_conus"] == pytest.approx(16.0)
+    assert feed_ages["gfs_seamless"] == pytest.approx(18.0)
+    assert feed_ages["ecmwf_ifs025"] == pytest.approx(2.0)
+
+    stitched = stitch_ensembles(reg_6h, glb_6h, n_target_members=5)
+    payload = build_resort_payload(
+        alta,
+        stitched,
+        init_time_utc=init,
+        model_mix_weights={"ncep_hrrr_conus": 0.5, "ecmwf_ifs025": 0.5},
+        feed_ages_hours=feed_ages,
+        max_staleness_hours=12.0,
+    )
+    assert payload["metadata"]["degraded"] is True
+    assert payload["metadata"]["stale_feeds"] == ["gfs_seamless", "ncep_nbm_conus"]

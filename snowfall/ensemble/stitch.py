@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import math
 import time
+from email.utils import parsedate_to_datetime
 from typing import Any, Mapping
 
 import httpx
@@ -13,6 +15,122 @@ from snowfall.catalog import PilotResort
 
 OPEN_METEO_FORECAST_URL = "https://api.open-meteo.com/v1/forecast"
 OPEN_METEO_ENSEMBLE_URL = "https://ensemble-api.open-meteo.com/v1/ensemble"
+OPEN_METEO_META_URL = "https://api.open-meteo.com/data/{domain}/static/meta.json"
+
+# Verified Open-Meteo /data/<domain>/static/meta.json domain paths per API model name.
+OPEN_METEO_META_DOMAINS: dict[str, str] = {
+    "ncep_hrrr_conus": "ncep_hrrr_conus",
+    "ncep_nbm_conus": "ncep_nbm_conus",
+    "gem_hrdps_continental": "cmc_gem_hrdps",
+    "gfs_seamless": "ncep_gefs025",
+    "ecmwf_ifs025": "ecmwf_ifs025_ensemble",
+}
+
+# Minimum expected forecast lead horizon (hours) per model; shorter responses are treated as stale.
+EXPECTED_MIN_HORIZON_H: dict[str, int] = {
+    "ncep_hrrr_conus": 18,
+    "gem_hrdps_continental": 24,
+    "ncep_nbm_conus": 120,
+    "gfs_seamless": 168,
+    "ecmwf_ifs025": 168,
+}
+
+STALE_FEED_AGE_H = 999.0
+_META_TTL_S = 300.0
+_META_CACHE: dict[str, tuple[float, float | None]] = {}
+
+
+def clear_meta_cache() -> None:
+    """Clear the process-local Open-Meteo metadata cache."""
+    _META_CACHE.clear()
+
+
+def _parse_http_datetime(value: str | None) -> pd.Timestamp | None:
+    if not value:
+        return None
+    try:
+        dt = parsedate_to_datetime(value)
+    except (TypeError, ValueError):
+        return None
+    ts = pd.Timestamp(dt)
+    return ts.tz_localize("UTC") if ts.tzinfo is None else ts.tz_convert("UTC")
+
+
+def _fetch_model_init_epoch(
+    http: httpx.Client,
+    model: str,
+    *,
+    meta_cache: dict[str, float | None] | None = None,
+) -> float | None:
+    """Fetch and cache `last_run_initialisation_time` (Unix seconds) for a model."""
+    domain = OPEN_METEO_META_DOMAINS.get(model)
+    if domain is None:
+        return None
+
+    if meta_cache is not None and domain in meta_cache:
+        return meta_cache[domain]
+    if meta_cache is None and domain in _META_CACHE:
+        fetched_at, cached_epoch = _META_CACHE[domain]
+        if (time.monotonic() - fetched_at) < _META_TTL_S:
+            return cached_epoch
+
+    init_epoch: float | None = None
+    try:
+        resp = http.get(OPEN_METEO_META_URL.format(domain=domain))
+        if resp.status_code == 200:
+            raw = resp.json().get("last_run_initialisation_time")
+            if raw is not None:
+                val = float(raw)
+                if math.isfinite(val):
+                    init_epoch = val
+    except (httpx.HTTPError, ValueError, TypeError, AttributeError):
+        init_epoch = None
+
+    if meta_cache is not None:
+        meta_cache[domain] = init_epoch
+    else:
+        _META_CACHE[domain] = (time.monotonic(), init_epoch)
+    return init_epoch
+
+
+def compute_feed_age_hours(
+    model: str,
+    df_h: pd.DataFrame,
+    *,
+    now_utc: pd.Timestamp,
+    meta_init_epoch: float | None = None,
+    response_headers: Mapping[str, str] | None = None,
+) -> float:
+    """Compute real feed age in hours from Open-Meteo metadata, HTTP headers, or horizon.
+
+    Returns `STALE_FEED_AGE_H` (`999.0`) when data is empty or shorter than the model's
+    expected minimum forecast horizon.
+    """
+    if df_h.empty or "lead_hours" not in df_h.columns:
+        return STALE_FEED_AGE_H
+
+    max_lead = float(pd.to_numeric(df_h["lead_hours"], errors="coerce").max())
+    min_horizon = float(EXPECTED_MIN_HORIZON_H.get(model, 12))
+    if not math.isfinite(max_lead) or max_lead < min_horizon:
+        return STALE_FEED_AGE_H
+
+    now_ts = pd.to_datetime(now_utc, utc=True)
+    if meta_init_epoch is not None and math.isfinite(float(meta_init_epoch)):
+        return round(max((now_ts.timestamp() - float(meta_init_epoch)) / 3600.0, 0.0), 2)
+
+    lower_headers = {k.lower(): v for k, v in (response_headers or {}).items()}
+    last_mod = _parse_http_datetime(lower_headers.get("last-modified"))
+    if last_mod is not None:
+        return round(max((now_ts - last_mod).total_seconds() / 3600.0, 0.0), 2)
+
+    if "valid_end_utc" in df_h.columns:
+        first_valid = pd.to_datetime(df_h["valid_end_utc"], utc=True).min()
+        if pd.notna(first_valid):
+            date_hdr = _parse_http_datetime(lower_headers.get("date"))
+            ref_ts = date_hdr if date_hdr is not None else now_ts
+            return round(max((ref_ts - first_valid).total_seconds() / 3600.0, 0.0), 2)
+
+    return STALE_FEED_AGE_H
 
 
 def handoff_weight(
@@ -290,14 +408,21 @@ def fetch_live_multimodel_point(
     init_time_utc: pd.Timestamp | None = None,
     timeout: float = 30.0,
     client: httpx.Client | None = None,
+    now_utc: pd.Timestamp | None = None,
+    meta_cache: dict[str, float | None] | None = None,
 ) -> tuple[pd.DataFrame, pd.DataFrame, dict[str, float]]:
     """Fetch live 0-48h regional (HRRR/HRDPS) and 0-15d global ensemble (GEFS+IFS) feeds.
 
     Uses public CC-BY-4.0 / public-domain Open-Meteo endpoints on M5 Ultra with zero
     GRIB download overhead, returning `(regional_6h, global_6h, feed_ages_hours)`.
     """
+    now_ts = (
+        pd.Timestamp.now(tz="UTC")
+        if now_utc is None
+        else pd.to_datetime(now_utc, utc=True)
+    )
     init_ts = (
-        pd.Timestamp.now(tz="UTC").floor("6h")
+        now_ts.floor("6h")
         if init_time_utc is None
         else pd.to_datetime(init_time_utc, utc=True)
     )
@@ -310,7 +435,9 @@ def fetch_live_multimodel_point(
     global_frames: list[pd.DataFrame] = []
     feed_ages: dict[str, float] = {}
 
-    def _get_with_retry(url: str, params: dict[str, Any], retries: int = 3) -> dict[str, Any]:
+    def _get_with_retry(
+        url: str, params: dict[str, Any], retries: int = 3
+    ) -> tuple[dict[str, Any], httpx.Headers]:
         last_exc: Exception | None = None
         for attempt in range(retries):
             try:
@@ -319,7 +446,7 @@ def fetch_live_multimodel_point(
                     time.sleep(1.5 * (attempt + 1))
                     continue
                 resp.raise_for_status()
-                return resp.json()
+                return resp.json(), resp.headers
             except (httpx.TimeoutException, httpx.HTTPError) as exc:
                 last_exc = exc
                 if attempt < retries - 1:
@@ -335,7 +462,7 @@ def fetch_live_multimodel_point(
             reg_models.append("gem_hrdps_continental")
         for model in reg_models:
             try:
-                data = _get_with_retry(
+                data, headers = _get_with_retry(
                     OPEN_METEO_FORECAST_URL,
                     {
                         "latitude": resort.lat,
@@ -353,16 +480,23 @@ def fetch_live_multimodel_point(
                 )
                 if not df_h.empty:
                     regional_frames.append(align_accumulation_to_6h(df_h, native_step_hours=1))
-                    feed_ages[model] = 0.5
+                    meta_epoch = _fetch_model_init_epoch(http, model, meta_cache=meta_cache)
+                    feed_ages[model] = compute_feed_age_hours(
+                        model,
+                        df_h,
+                        now_utc=now_ts,
+                        meta_init_epoch=meta_epoch,
+                        response_headers=headers,
+                    )
                 else:
-                    feed_ages[model] = 999.0
+                    feed_ages[model] = STALE_FEED_AGE_H
             except (httpx.HTTPError, RuntimeError):
-                feed_ages[model] = 999.0
+                feed_ages[model] = STALE_FEED_AGE_H
 
         # 2. High-res 2.5km CONUS NBM (0-10d) for terrain-calibrated mountain QPF/snowfall & freezing level
         nbm_6h = pd.DataFrame()
         try:
-            nbm_data = _get_with_retry(
+            nbm_data, nbm_headers = _get_with_retry(
                 OPEN_METEO_FORECAST_URL,
                 {
                     "latitude": resort.lat,
@@ -380,17 +514,26 @@ def fetch_live_multimodel_point(
             )
             if not nbm_h.empty:
                 nbm_6h = align_accumulation_to_6h(nbm_h, native_step_hours=1)
-                feed_ages["ncep_nbm_conus"] = 0.5
+                meta_epoch = _fetch_model_init_epoch(
+                    http, "ncep_nbm_conus", meta_cache=meta_cache
+                )
+                feed_ages["ncep_nbm_conus"] = compute_feed_age_hours(
+                    "ncep_nbm_conus",
+                    nbm_h,
+                    now_utc=now_ts,
+                    meta_init_epoch=meta_epoch,
+                    response_headers=nbm_headers,
+                )
             else:
-                feed_ages["ncep_nbm_conus"] = 999.0
+                feed_ages["ncep_nbm_conus"] = STALE_FEED_AGE_H
         except (httpx.HTTPError, RuntimeError):
-            feed_ages["ncep_nbm_conus"] = 999.0
+            feed_ages["ncep_nbm_conus"] = STALE_FEED_AGE_H
 
         # 3. Global 0-15d ensembles: GEFS + IFS-ENS (Open-Meteo Ensemble API)
         ens_vars = "precipitation,snowfall,temperature_2m,relative_humidity_2m,wind_gusts_10m"
         for model in ("gfs_seamless", "ecmwf_ifs025"):
             try:
-                data = _get_with_retry(
+                data, headers = _get_with_retry(
                     OPEN_METEO_ENSEMBLE_URL,
                     {
                         "latitude": resort.lat,
@@ -410,11 +553,18 @@ def fetch_live_multimodel_point(
                     offset = 100 * len(global_frames)
                     df_h["member_id"] = df_h["member_id"] + offset
                     global_frames.append(align_accumulation_to_6h(df_h, native_step_hours=1))
-                    feed_ages[model] = 1.5
+                    meta_epoch = _fetch_model_init_epoch(http, model, meta_cache=meta_cache)
+                    feed_ages[model] = compute_feed_age_hours(
+                        model,
+                        df_h,
+                        now_utc=now_ts,
+                        meta_init_epoch=meta_epoch,
+                        response_headers=headers,
+                    )
                 else:
-                    feed_ages[model] = 999.0
+                    feed_ages[model] = STALE_FEED_AGE_H
             except (httpx.HTTPError, RuntimeError):
-                feed_ages[model] = 999.0
+                feed_ages[model] = STALE_FEED_AGE_H
     finally:
         if owns_client:
             http.close()

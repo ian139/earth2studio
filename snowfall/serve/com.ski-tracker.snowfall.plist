@@ -5,6 +5,7 @@
   Aligned with 00Z and 12Z synoptic cycles (runs at 02:30 and 14:30 local time;
   adjust StartCalendarInterval Hour for your local UTC offset to trail 00Z/12Z
   IFS-ENS / AIFS-ENS / GEFS availability by ~2.5 hours).
+  SNOWFALL_UPLOAD_KV is enabled (1) for Phase 3 Cloudflare KV launch.
   Install: cp snowfall/serve/com.ski-tracker.snowfall.plist ~/Library/LaunchAgents/
            launchctl load ~/Library/LaunchAgents/com.ski-tracker.snowfall.plist
 -->
@@ -13,16 +14,20 @@
     <key>Label</key>
     <string>com.ski-tracker.snowfall</string>
     <key>WorkingDirectory</key>
-    <string>/Users/ian/Projects/earth2studio</string>
+    <string>/Users/ian/Projects/earth2studio-snowfall-p2</string>
     <key>ProgramArguments</key>
     <array>
-        <string>/Users/ian/Projects/earth2studio/.venv/bin/python</string>
-        <string>-m</string>
-        <string>snowfall.cli</string>
-        <string>run-forecast</string>
-        <string>--out-dir</string>
-        <string>snowfall/data/payloads</string>
+        <string>/Users/ian/Projects/earth2studio-snowfall-p2/snowfall/serve/run_scheduled_forecast.sh</string>
     </array>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PATH</key>
+        <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+        <key>SNOWFALL_UPLOAD_KV</key>
+        <string>1</string>
+        <key>SKI_TRACKER_DIR</key>
+        <string>/Users/ian/Projects/ski-tracker</string>
+    </dict>
     <key>StartCalendarInterval</key>
     <array>
         <dict>
@@ -39,9 +44,9 @@
         </dict>
     </array>
     <key>StandardOutPath</key>
-    <string>/Users/ian/Projects/earth2studio/snowfall/data/launchd.stdout.log</string>
+    <string>/Users/ian/Projects/earth2studio-snowfall-p2/snowfall/data/launchd.stdout.log</string>
     <key>StandardErrorPath</key>
-    <string>/Users/ian/Projects/earth2studio/snowfall/data/launchd.stderr.log</string>
+    <string>/Users/ian/Projects/earth2studio-snowfall-p2/snowfall/data/launchd.stderr.log</string>
     <key>RunAtLoad</key>
     <false/>
 </dict>
