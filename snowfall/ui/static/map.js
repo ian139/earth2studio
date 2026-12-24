@@ -1,936 +1,770 @@
 /**
- * Snowfall Studio — Leaflet map controller
+ * Snowfall Studio: weather.gov-style forecast map.
  *
- * Renders:
- *  - Carto Dark Matter / OpenTopoMap basemap switcher
- *  - A custom Canvas IDW spatial field layer (snowfall / rain-snow tint / SLR)
- *  - Mode-aware resort DivIcon markers
- *  - SNOTEL / GHCN station triangle overlays with latest-observation popups
+ * Pane order, bottom to top:
+ *   tilePane     light gray land and water
+ *   weatherPane  stepped forecast raster, computed from resort forecasts and the regional DEM
+ *   labelsPane   roads, boundaries and town names
+ *   markerPane   resort points and stations
+ *
+ * Raster pipeline, per time step:
+ *   1. Tabulate each resort's forecast as a function of elevation.
+ *   2. Blend resorts at every DEM cell (precomputed inverse-distance weights),
+ *      reading each table at that cell's real elevation.
+ *   3. Upsample the continuous field onto a Web Mercator canvas, then bin it, so
+ *      band edges are smooth contours instead of grid cells.
  */
 
-const L = typeof window !== 'undefined' ? window.L : null;
-const METRIC_KEYS = {
-  p10: 'p10_in',
-  p50: 'p50_in',
-  p90: 'p90_in',
-  prob6: 'prob_6in',
-  prob12: 'prob_12in',
-};
+import {
+  BANDS,
+  MIX_HALF_FT,
+  PERCENTILE_KEYS,
+  TOTAL_WINDOWS,
+  clamp,
+  cumulativeSeries,
+  escapeHtml,
+  fmtSnow,
+  normalizePtype,
+  rainSnowLine,
+  snowLevelAt,
+  stepIndexAt,
+  toNum,
+} from './charts.js';
 
-// Carto Dark Matter tiles now require an API key and return watermarked
-// imagery, so the Dark basemap uses Esri's keyless Dark Gray Canvas (base +
-// reference labels), which matches the same neutral slate aesthetic.
-const BASEMAPS = {
-  dark: {
-    layers: [
-      {
-        url: 'https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Base/MapServer/tile/{z}/{y}/{x}',
-        options: {
-          maxZoom: 16,
-          attribution:
-            'Tiles &copy; Esri &mdash; Esri, DeLorme, NAVTEQ, TomTom, Intermap, iPC, USGS, FAO, NPS, NRCAN, GeoBase, Kadaster NL, Ordnance Survey, Esri Japan, METI, Esri China (Hong Kong), and the GIS User Community',
-        },
-      },
-      {
-        url: 'https://services.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Reference/MapServer/tile/{z}/{y}/{x}',
-        options: {
-          maxZoom: 16,
-          zIndex: 2,
-          className: 'basemap-dark-labels',
-        },
-      },
-    ],
-  },
-  topo: {
-    layers: [
-      {
-        url: 'https://{s}.tile.opentopomap.org/{z}/{x}/{y}.png',
-        options: {
-          maxZoom: 17,
-          attribution:
-            '&copy; OpenStreetMap contributors, SRTM | &copy; OpenTopoMap (CC-BY-SA)',
-        },
-      },
-    ],
-  },
-};
+const L = window.L;
 
-const REGION_LABEL = {
-  wasatch: 'Wasatch (UT)',
-  green_mountains: 'Green Mtns (VT)',
-};
-
-const SNOW_STOPS = [
-  [0, [30, 41, 59]],
-  [2, [56, 189, 248]],
-  [6, [99, 102, 241]],
-  [12, [168, 85, 247]],
-  [24, [240, 171, 252]],
-];
-
-const PRECIP_RGB = {
-  snow: [56, 189, 248],
-  mix: [245, 158, 11],
-  rain: [52, 211, 153],
-  unknown: [100, 116, 139],
-};
-
-const SLR_STOPS = [
-  [5, [245, 158, 11]],
-  [8.5, [245, 158, 11]],
-  [10, [56, 189, 248]],
-  [15, [56, 189, 248]],
-  [17, [192, 132, 252]],
-  [24, [192, 132, 252]],
-];
+const ESRI = 'https://server.arcgisonline.com/ArcGIS/rest/services';
+const RASTER_OPACITY = 0.84;
 
 /* -------------------------------------------------------------------------- */
-/* Helpers                                                                    */
+/* Color scales (also drive the colorbar)                                     */
 /* -------------------------------------------------------------------------- */
 
-function toNum(v) {
-  if (v === null || v === undefined || v === '') return null;
-  const n = Number(v);
-  return Number.isFinite(n) ? n : null;
+/** Bins ordered low to high; `min` is the inclusive lower bound of each color. */
+const SNOW_BINS = [
+  { min: 0.1, color: '#bdd7e7' },
+  { min: 1, color: '#9ecae1' },
+  { min: 2, color: '#6baed6' },
+  { min: 3, color: '#3182bd' },
+  { min: 4, color: '#08519c' },
+  { min: 6, color: '#ffff99' },
+  { min: 8, color: '#fed976' },
+  { min: 12, color: '#fd8d3c' },
+  { min: 18, color: '#e31a1c' },
+  { min: 24, color: '#bd0026' },
+  { min: 30, color: '#800026' },
+  { min: 36, color: '#4d0018' },
+  { min: 48, color: '#bcbddc' },
+  { min: 60, color: '#807dba' },
+];
+
+const PROB_BINS = [
+  { min: 10, color: '#c6dbef' },
+  { min: 25, color: '#6baed6' },
+  { min: 50, color: '#2171b5' },
+  { min: 75, color: '#6a51a3' },
+  { min: 90, color: '#3f007d' },
+];
+
+const SLR_BINS = [
+  { min: 0, color: '#f2a65a', label: '<8:1' },
+  { min: 8, color: '#fde08b', label: '8–10' },
+  { min: 10, color: '#a6dba0', label: '10–12' },
+  { min: 12, color: '#67a9cf', label: '12–15' },
+  { min: 15, color: '#2c6fb3', label: '15–18' },
+  { min: 18, color: '#5e3c99', label: '18+:1' },
+];
+
+const LEVEL_BINS = [
+  { min: 0, color: '#5e4fa2', label: '<2k' },
+  { min: 2000, color: '#3288bd', label: '2–3k' },
+  { min: 3000, color: '#66c2a5', label: '3–4k' },
+  { min: 4000, color: '#abdda4', label: '4–5k' },
+  { min: 5000, color: '#e6f598', label: '5–6k' },
+  { min: 6000, color: '#fee08b', label: '6–8k' },
+  { min: 8000, color: '#f46d43', label: '8–10k' },
+  { min: 10000, color: '#9e0142', label: '10k+' },
+];
+
+/** Precipitation intensity class edges, in inches of snow per 6 h aloft. */
+const INTENSITY = [0.05, 0.5, 2];
+
+/** Rows match intensity class: none, light, moderate, heavy. */
+const PTYPE_COLORS = {
+  rain: ['#d3eadd', '#6ee7b7', '#10b981', '#047857'],
+  mix: ['#fbe3b5', '#f59e0b', '#ec4899', '#ec4899'],
+  snow: ['#dbe8f8', '#93c5fd', '#2563eb', '#1e3a8a'],
+};
+
+const cells = (bins) => bins.map(({ color, label }) => ({ color, label })).reverse();
+const edges = (bins, unit, top) => ({
+  blocks: bins.map((b) => ({ color: b.color, label: `${b.min}${unit}` })).reverse(),
+  top,
+});
+
+/** Colorbar content per mode, blocks listed top to bottom. */
+export const COLORBARS = {
+  snowfall: { title: 'Inches', ...edges(SNOW_BINS, '"', '72"+') },
+  prob6: { title: 'Chance', ...edges(PROB_BINS, '%', null) },
+  slr: { title: 'SLR', blocks: cells(SLR_BINS) },
+  snowlevel: { title: 'Feet', blocks: cells(LEVEL_BINS) },
+  precip: {
+    title: 'Type',
+    blocks: [
+      { color: PTYPE_COLORS.snow[3], label: 'Heavy snow' },
+      { color: PTYPE_COLORS.snow[2], label: 'Moderate' },
+      { color: PTYPE_COLORS.snow[1], label: 'Light' },
+      { color: PTYPE_COLORS.snow[0], label: 'Above line' },
+      { color: PTYPE_COLORS.mix[2], label: 'Heavy mix', gap: true },
+      { color: PTYPE_COLORS.mix[1], label: 'Light mix' },
+      { color: PTYPE_COLORS.mix[0], label: 'Snow line' },
+      { color: PTYPE_COLORS.rain[0], label: 'Below line', gap: true },
+      { color: PTYPE_COLORS.rain[1], label: 'Light' },
+      { color: PTYPE_COLORS.rain[2], label: 'Moderate' },
+      { color: PTYPE_COLORS.rain[3], label: 'Heavy rain' },
+    ],
+  },
+};
+
+/* -------------------------------------------------------------------------- */
+/* Forecast lookups                                                           */
+/* -------------------------------------------------------------------------- */
+
+/** Published-total window whose end is closest to `lead`. */
+export function nearestWindow(lead) {
+  return TOTAL_WINDOWS.reduce((a, b) => (Math.abs(b.lead - lead) < Math.abs(a.lead - lead) ? b : a));
 }
 
-function clamp(v, lo, hi) {
-  return Math.min(hi, Math.max(lo, v));
+/**
+ * Snowfall at the resort's base / mid / summit through `lead`, or null when the
+ * resort's own forecast has already ended.
+ */
+export function snowProfile(resort, { lead, percentile, accum }) {
+  const i = stepIndexAt(resort, lead);
+  if (i < 0) return null;
+  if (accum === 'step') {
+    const key = PERCENTILE_KEYS[percentile];
+    return BANDS.map((band) => toNum(resort.timeline[i][band]?.[key]) ?? 0);
+  }
+  const series = cumulativeSeries(resort)[percentile];
+  return BANDS.map((band) => series[band][i]);
 }
 
-function escapeHtml(value) {
-  return String(value ?? '')
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#39;');
+/** Chance (%) of 6 inches or more at base / mid / summit. */
+export function probProfile(resort, lead) {
+  if (stepIndexAt(resort, lead) < 0) return null;
+  const key = nearestWindow(lead).key;
+  return BANDS.map((band) => (toNum(resort.elevations?.[band]?.totals?.[key]?.prob_6in) ?? 0) * 100);
 }
 
-function lerpRgb(a, b, t) {
-  return [
-    Math.round(a[0] + (b[0] - a[0]) * t),
-    Math.round(a[1] + (b[1] - a[1]) * t),
-    Math.round(a[2] + (b[2] - a[2]) * t),
-  ];
+/**
+ * Rain/snow line over steps `from..to`, weighted by when the snow actually falls.
+ * Steps without one count as snowing at the base, as their types nearly all say.
+ */
+function stormSnowLine(resort, from, to) {
+  let sum = 0;
+  let weight = 0;
+  for (let s = from; s <= to; s++) {
+    const step = resort.timeline[s];
+    const w = (toNum(step.summit?.p50_in) ?? 0) + 1e-3;
+    sum += w * (rainSnowLine(resort, step) ?? resort.base_ft);
+    weight += w;
+  }
+  return sum / weight;
 }
 
-function rgbToCss(rgb) {
-  return `rgb(${rgb[0]}, ${rgb[1]}, ${rgb[2]})`;
+/**
+ * Feet above the rain/snow line as a function of elevation. Without a snow
+ * level it follows the forecast precipitation type at base / mid / summit.
+ */
+function heightAboveLine(resort, step) {
+  const line = rainSnowLine(resort, step);
+  if (line !== null) return (z) => z - line;
+  const height = { snow: 2 * MIX_HALF_FT, mix: 0, rain: -2 * MIX_HALF_FT, unknown: 0 };
+  const [vb, vm, vs] = BANDS.map((band) => height[normalizePtype(step[band]?.precip_type)]);
+  const { base_ft: base, mid_ft: mid, summit_ft: summit } = resort;
+  return (z) => {
+    if (z <= mid) return vb + (vm - vb) * clamp((z - base) / (mid - base), 0, 1);
+    return vm + (vs - vm) * clamp((z - mid) / (summit - mid), 0, 1);
+  };
 }
 
-function stopRgb(stops, value) {
-  if (!Number.isFinite(value)) return stops[0][1];
-  if (value <= stops[0][0]) return stops[0][1];
-  for (let i = 1; i < stops.length; i++) {
-    if (value <= stops[i][0]) {
-      const [v0, c0] = stops[i - 1];
-      const [v1, c1] = stops[i];
-      const t = v1 === v0 ? 0 : (value - v0) / (v1 - v0);
-      return lerpRgb(c0, c1, clamp(t, 0, 1));
+/** 6 h precipitation strength: the most snow falling at any band of the resort. */
+function intensityOf(step) {
+  return Math.max(...BANDS.map((band) => toNum(step[band]?.p50_in) ?? 0));
+}
+
+/**
+ * Forecast at elevation `z` from values at base / mid / summit. Below the base
+ * it keeps half the lapse and melts out toward the valley floor; above the
+ * summit it keeps half the lapse, capped at 25% over the summit value.
+ */
+function valueAtElevation(elev, values, snowLine, z) {
+  const [base, mid, summit] = elev;
+  const [vb, vm, vs] = values;
+  if (z < base) {
+    const lapse = Math.max(0, (vm - vb) / (mid - base));
+    const meltTop = Math.min(base, snowLine);
+    const meltDepth = clamp(1500 - 0.4 * (snowLine - base), 700, 1500);
+    const t = clamp((z - meltTop) / meltDepth + 1, 0, 1);
+    return Math.max(0, vb - 0.5 * lapse * (base - z)) * t * t * (3 - 2 * t);
+  }
+  if (z <= mid) return vb + ((vm - vb) * (z - base)) / (mid - base);
+  if (z <= summit) return vm + ((vs - vm) * (z - mid)) / (summit - mid);
+  const lapse = Math.max(0, (vs - vm) / (summit - mid));
+  return Math.min(vs * 1.25, vs + 0.5 * lapse * (z - summit));
+}
+
+/** Drier snow aloft, wet snow near and below the rain/snow line. */
+const slrLift = (z, snowLine) => clamp(((z - snowLine) / 1000) * 0.3, -3, 1.5);
+
+/* -------------------------------------------------------------------------- */
+/* Terrain raster                                                             */
+/* -------------------------------------------------------------------------- */
+
+const UPSCALE = 4;
+const ELEV_BIN_FT = 25;
+const SHADES = 16;
+const DEG = Math.PI / 180;
+
+const mercatorY = (lat) => Math.asinh(Math.tan(lat * DEG));
+const inverseMercatorY = (y) => Math.atan(Math.sinh(y)) / DEG;
+
+/** Pack a CSS hex color as a little-endian RGBA word. */
+function pack(hex, shade = 1) {
+  const n = parseInt(hex.slice(1), 16);
+  const ch = (shift) => Math.min(255, Math.round(((n >> shift) & 255) * shade));
+  return ((255 << 24) | (ch(0) << 16) | (ch(8) << 8) | ch(16)) >>> 0;
+}
+
+/** Lookup from quantized value to packed color; 0 is transparent. */
+function binLookup(bins, resolution) {
+  const size = Math.ceil(bins[bins.length - 1].min / resolution) + 2;
+  const table = new Uint32Array(size);
+  for (const { min, color } of bins) {
+    table.fill(pack(color), Math.round(min / resolution));
+  }
+  return { table, scale: 1 / resolution, last: size - 1 };
+}
+
+const SNOW_LUT = binLookup(SNOW_BINS, 0.05);
+const PROB_LUT = binLookup(PROB_BINS, 0.5);
+const SLR_LUT = binLookup(SLR_BINS, 0.05);
+
+const shadeFactor = (s) => 0.86 + (0.2 * s) / (SHADES - 1);
+const shadedRamp = (hex) => Array.from({ length: SHADES }, (_, s) => pack(hex, shadeFactor(s)));
+const LEVEL_PALETTE = Uint32Array.from(LEVEL_BINS.flatMap((b) => shadedRamp(b.color)));
+/** Palette row for each 1000 ft of snow level. */
+const LEVEL_ROW = Uint8Array.from(
+  { length: LEVEL_BINS[LEVEL_BINS.length - 1].min / 1000 + 1 },
+  (_, k) => LEVEL_BINS.findLastIndex((b) => b.min <= k * 1000) * SHADES
+);
+/** Indexed [type][intensity][shade]; only the no-precip class shows relief. */
+const PTYPE_PALETTE = Uint32Array.from(
+  ['rain', 'mix', 'snow'].flatMap((type) =>
+    PTYPE_COLORS[type].flatMap((hex, i) => (i === 0 ? shadedRamp(hex) : Array(SHADES).fill(pack(hex))))
+  )
+);
+
+/** Decode the DEM and precompute everything that does not change with time. */
+function buildTerrain(dem, resorts) {
+  const { width: w, height: h, bounds } = dem;
+  const [[south, west], [north, east]] = bounds;
+  const bytes = Uint8Array.from(atob(dem.elev_ft_b64), (c) => c.charCodeAt(0));
+  const elev = new Int16Array(bytes.buffer);
+
+  const count = w * h;
+  const K = resorts.length;
+  const cosLat = Math.cos(((south + north) / 2) * DEG);
+  const latAt = (r) => north - ((north - south) * r) / (h - 1);
+  const lonAt = (c) => west + ((east - west) * c) / (w - 1);
+
+  // Inverse-distance weights with an 8 km core, so neighbors blend smoothly.
+  const weights = new Float32Array(count * K);
+  const elevBin = new Uint16Array(count);
+  let topBin = 0;
+  for (let r = 0, p = 0; r < h; r++) {
+    for (let c = 0; c < w; c++, p++) {
+      let sum = 0;
+      for (let k = 0; k < K; k++) {
+        const dy = (latAt(r) - resorts[k].lat) * 111.2;
+        const dx = (lonAt(c) - resorts[k].lon) * 111.2 * cosLat;
+        const weight = (dx * dx + dy * dy + 64) ** -1.5;
+        weights[p * K + k] = weight;
+        sum += weight;
+      }
+      for (let k = 0; k < K; k++) weights[p * K + k] /= sum;
+      elevBin[p] = Math.round(Math.max(0, elev[p]) / ELEV_BIN_FT);
+      topBin = Math.max(topBin, elevBin[p]);
     }
   }
-  return stops[stops.length - 1][1];
-}
 
-function snowRgb(value) {
-  return stopRgb(SNOW_STOPS, value);
-}
-
-function snowCss(value) {
-  return rgbToCss(snowRgb(value));
-}
-
-function slrRgb(value) {
-  return stopRgb(SLR_STOPS, value);
-}
-
-function slrCss(value) {
-  if (!Number.isFinite(value)) return '#94a3b8';
-  if (value >= 15) return '#c084fc';
-  if (value >= 10) return '#38bdf8';
-  if (value < 8) return '#f59e0b';
-  return '#94a3b8';
-}
-
-function normalizePtype(value) {
-  const s = String(value ?? '').toLowerCase();
-  if (!s) return 'unknown';
-  if (s.includes('mix') || s.includes('sleet') || s.includes('freez') || s.includes('ice')) {
-    return 'mix';
+  // Output rows are evenly spaced in Web Mercator, as the map draws them.
+  const outW = w * UPSCALE;
+  const outH = h * UPSCALE;
+  const colCell = new Uint16Array(outW);
+  const colFrac = new Float32Array(outW);
+  for (let x = 0; x < outW; x++) {
+    const u = ((x + 0.5) / outW) * (w - 1);
+    colCell[x] = Math.min(w - 2, Math.floor(u));
+    colFrac[x] = u - colCell[x];
   }
-  if (s.includes('snow')) return 'snow';
-  if (s.includes('rain')) return 'rain';
-  return 'unknown';
-}
-
-function precipCss(value) {
-  return rgbToCss(PRECIP_RGB[normalizePtype(value)] || PRECIP_RGB.unknown);
-}
-
-function formatKft(ft) {
-  const n = toNum(ft);
-  if (n === null) return '—';
-  if (n >= 1000) {
-    const k = n / 1000;
-    return `${k.toFixed(k >= 10 ? 1 : 1).replace(/\.0$/, '')}k ft`;
+  const rowCell = new Uint16Array(outH);
+  const rowFrac = new Float32Array(outH);
+  const yTop = mercatorY(north);
+  const ySpan = yTop - mercatorY(south);
+  for (let y = 0; y < outH; y++) {
+    const lat = inverseMercatorY(yTop - ((y + 0.5) / outH) * ySpan);
+    const v = ((north - lat) / (north - south)) * (h - 1);
+    rowCell[y] = Math.min(h - 2, Math.floor(v));
+    rowFrac[y] = v - rowCell[y];
   }
-  return `${Math.round(n)} ft`;
+
+  const terrain = {
+    w, h, K, bounds, elev, weights, elevBin,
+    bins: topBin + 1,
+    outW, outH, colCell, colFrac, rowCell, rowFrac,
+    fields: [new Float32Array(count), new Float32Array(count)],
+    rows: [new Float32Array(outW), new Float32Array(outW)],
+    lines: new Float32Array(w),
+  };
+
+  // Hillshade lit from the northwest, stored as a palette index per output pixel.
+  const cellX = ((east - west) / (w - 1)) * 111.2 * cosLat * 3280.84;
+  const cellY = ((north - south) / (h - 1)) * 111.2 * 3280.84;
+  const relief = terrain.fields[0];
+  for (let r = 0, p = 0; r < h; r++) {
+    for (let c = 0; c < w; c++, p++) {
+      const gx = (elev[r * w + Math.min(w - 1, c + 1)] - elev[r * w + Math.max(0, c - 1)]) / (2 * cellX);
+      const gy = (elev[Math.min(h - 1, r + 1) * w + c] - elev[Math.max(0, r - 1) * w + c]) / (2 * cellY);
+      relief[p] = 0.7 + 3 * (gx + gy);
+    }
+  }
+  const shade = new Uint8Array(outW * outH);
+  for (let y = 0; y < outH; y++) {
+    const line = upsampleRow(terrain, relief, y, terrain.rows[0]);
+    for (let x = 0; x < outW; x++) {
+      shade[y * outW + x] = Math.round(clamp(line[x], 0, 1) * (SHADES - 1));
+    }
+  }
+  terrain.shade = shade;
+  return terrain;
 }
 
-const SHORT_SUFFIX =
-  /\b(ski resort|mountain resort|ski area|mountain|resort|ski basin|basin)\b/gi;
+/** Bilinearly sample one output row of `field` into `out`. */
+function upsampleRow(terrain, field, y, out) {
+  const { w, outW, colCell, colFrac, rowCell, rowFrac, lines } = terrain;
+  const a = rowCell[y] * w;
+  const b = a + w;
+  const fy = rowFrac[y];
+  for (let c = 0; c < w; c++) lines[c] = field[a + c] + (field[b + c] - field[a + c]) * fy;
+  for (let x = 0; x < outW; x++) {
+    const c = colCell[x];
+    out[x] = lines[c] + (lines[c + 1] - lines[c]) * colFrac[x];
+  }
+  return out;
+}
+
+/**
+ * Blend resorts into `out`. `sources[k]` is a function of elevation, a constant,
+ * or null for a resort with no forecast at this time.
+ */
+function blend(terrain, sources, out) {
+  const { K, bins, weights, elevBin } = terrain;
+  const table = new Float32Array(bins * K);
+  const active = sources.map((s) => (s === null ? 0 : 1));
+  for (let k = 0; k < K; k++) {
+    const source = sources[k];
+    if (source === null) continue;
+    for (let b = 0; b < bins; b++) {
+      table[b * K + k] = typeof source === 'function' ? source(b * ELEV_BIN_FT) : source;
+    }
+  }
+  const complete = active.every(Boolean);
+  for (let p = 0, i = 0; p < out.length; p++) {
+    let t = elevBin[p] * K;
+    let sum = 0;
+    if (complete) {
+      for (let k = 0; k < K; k++) sum += weights[i++] * table[t++];
+      out[p] = sum;
+    } else {
+      let norm = 0;
+      for (let k = 0; k < K; k++, i++, t++) {
+        sum += weights[i] * table[t];
+        norm += weights[i] * active[k];
+      }
+      out[p] = sum / norm;
+    }
+  }
+  return out;
+}
+
+function paintBins(terrain, field, lut, pixels) {
+  const { outW, outH, rows } = terrain;
+  const { table, scale, last } = lut;
+  for (let y = 0, o = 0; y < outH; y++) {
+    const line = upsampleRow(terrain, field, y, rows[0]);
+    for (let x = 0; x < outW; x++, o++) {
+      const i = (line[x] * scale + 1e-3) | 0;
+      pixels[o] = table[i < last ? i : last];
+    }
+  }
+}
+
+function paintLevels(terrain, field, pixels) {
+  const { outW, outH, rows, shade } = terrain;
+  const last = LEVEL_ROW.length - 1;
+  for (let y = 0, o = 0; y < outH; y++) {
+    const line = upsampleRow(terrain, field, y, rows[0]);
+    for (let x = 0; x < outW; x++, o++) {
+      const k = (line[x] * 0.001) | 0;
+      pixels[o] = LEVEL_PALETTE[LEVEL_ROW[k < last ? k : last] + shade[o]];
+    }
+  }
+}
+
+function paintPtype(terrain, height, intensity, pixels) {
+  const { outW, outH, rows, shade } = terrain;
+  const [light, moderate, heavy] = INTENSITY;
+  const classes = PTYPE_COLORS.snow.length;
+  for (let y = 0, o = 0; y < outH; y++) {
+    const above = upsampleRow(terrain, height, y, rows[0]);
+    const rate = upsampleRow(terrain, intensity, y, rows[1]);
+    for (let x = 0; x < outW; x++, o++) {
+      const type = above[x] >= MIX_HALF_FT ? 2 : above[x] > -MIX_HALF_FT ? 1 : 0;
+      const v = rate[x];
+      const level = v < light ? 0 : v < moderate ? 1 : v < heavy ? 2 : 3;
+      pixels[o] = PTYPE_PALETTE[(type * classes + level) * SHADES + shade[o]];
+    }
+  }
+}
+
+/** Compute the raster for one view into a packed RGBA pixel buffer. */
+function renderRaster(terrain, resorts, view, pixels) {
+  const { fields } = terrain;
+  const { mode, lead } = view;
+  const steps = resorts.map((r) => r.timeline[stepIndexAt(r, lead)] ?? null);
+  const elevations = resorts.map((r) => [r.base_ft, r.mid_ft, r.summit_ft]);
+
+  if (mode === 'snowfall' || mode === 'prob6') {
+    const sources = resorts.map((r, k) => {
+      const values = mode === 'prob6' ? probProfile(r, lead) : snowProfile(r, view);
+      if (!values) return null;
+      const i = stepIndexAt(r, lead);
+      const single = mode === 'snowfall' && view.accum === 'step';
+      const line = stormSnowLine(r, single ? i : 0, i);
+      return (z) => valueAtElevation(elevations[k], values, line, z);
+    });
+    paintBins(terrain, blend(terrain, sources, fields[0]), mode === 'prob6' ? PROB_LUT : SNOW_LUT, pixels);
+    return;
+  }
+
+  if (mode === 'slr') {
+    // The published ratio is the mid-mountain value; shift it with elevation.
+    const sources = steps.map((s, k) => {
+      if (!s) return null;
+      const line = rainSnowLine(resorts[k], s) ?? resorts[k].base_ft;
+      const atMid = slrLift(resorts[k].mid_ft, line);
+      return (z) => Math.max(0, s.slr + slrLift(z, line) - atMid);
+    });
+    paintBins(terrain, blend(terrain, sources, fields[0]), SLR_LUT, pixels);
+    return;
+  }
+
+  if (mode === 'snowlevel') {
+    const levels = steps.map((s) => s && snowLevelAt(s));
+    if (levels.every((v) => v === null)) pixels.fill(0);
+    else paintLevels(terrain, blend(terrain, levels, fields[0]), pixels);
+    return;
+  }
+  const height = blend(terrain, steps.map((s, k) => s && heightAboveLine(resorts[k], s)), fields[0]);
+  const intensity = blend(terrain, steps.map((s) => s && intensityOf(s)), fields[1]);
+  paintPtype(terrain, height, intensity, pixels);
+}
+
+/** An image overlay backed by a canvas, so repainting needs no image encoding. */
+const CanvasOverlay = L?.ImageOverlay.extend({
+  _initImage() {
+    this._image = this._url;
+    this._image.classList.add('leaflet-image-layer', 'weather-raster');
+    if (this._zoomAnimated) this._image.classList.add('leaflet-zoom-animated');
+  },
+});
+
+/* -------------------------------------------------------------------------- */
+/* Point labels                                                               */
+/* -------------------------------------------------------------------------- */
 
 function shortName(name) {
-  let n = String(name ?? '')
-    .replace(/\s+/g, ' ')
-    .trim();
-  if (!n) return 'Resort';
-  const cleaned = n.replace(SHORT_SUFFIX, '').replace(/[\s,\-–—&]+$/g, '').trim();
-  if (cleaned.length >= 2) n = cleaned;
-  if (n.length > 16) {
-    const words = n.split(' ');
-    if (words.length > 2) n = words.slice(0, 2).join(' ');
-    if (n.length > 16) n = `${n.slice(0, 15).trim()}…`;
+  const trimmed = name.replace(/ (Ski Area|Mountain Resort|Resort)$/, '');
+  return trimmed === 'Powder Mountain' ? trimmed : trimmed.replace(/ Mountain$/, '');
+}
+
+function markerText(resort, view) {
+  const { mode, lead } = view;
+  if (mode === 'snowfall') {
+    const values = snowProfile(resort, view);
+    return values ? fmtSnow(values[2]) : '—';
   }
-  return n || 'Resort';
+  if (mode === 'prob6') {
+    const values = probProfile(resort, lead);
+    return values ? `${Math.round(values[2])}%` : '—';
+  }
+  const step = resort.timeline[stepIndexAt(resort, lead)];
+  if (!step) return '—';
+  if (mode === 'slr') return `${Math.round(step.slr)}:1`;
+  if (mode === 'snowlevel') {
+    const level = snowLevelAt(step);
+    return level === null ? '—' : `${(level / 1000).toFixed(1)}k`;
+  }
+  const ptype = normalizePtype(step.summit?.precip_type);
+  return ptype[0].toUpperCase() + ptype.slice(1);
 }
 
-function ptypeAt(step, level) {
-  if (!step) return 'unknown';
-  const band = step[level];
-  const raw = band && band.precip_type != null ? band.precip_type : step.precip_type;
-  return normalizePtype(raw);
+const LABEL_VALUE_W = 34;
+const LABEL_CHAR_W = 6.1;
+
+/** Boxes, relative to the point, that each label placement would cover. */
+const PLACEMENTS = {
+  stack: (nameW) => [
+    [-LABEL_VALUE_W / 2, -23, LABEL_VALUE_W / 2, -6],
+    [-nameW / 2, 6, nameW / 2, 20],
+  ],
+  right: (nameW) => [[7, -9, 12 + LABEL_VALUE_W + nameW, 9]],
+  left: (nameW) => [[-12 - LABEL_VALUE_W - nameW, -9, -7, 9]],
+  value: () => [[-LABEL_VALUE_W / 2, -23, LABEL_VALUE_W / 2, -6]],
+};
+
+const overlaps = (a, b) => a[0] < b[2] && a[2] > b[0] && a[1] < b[3] && a[3] > b[1];
+
+function stationPopup(station) {
+  const obs = station.latest_obs;
+  const row = (label, value, unit, digits = 0) => {
+    const n = toNum(value);
+    return n === null ? '' : `<div class="tip-row"><span>${label}</span><b>${n.toFixed(digits)}${unit}</b></div>`;
+  };
+  const readings = obs
+    ? row('Snow depth', obs.snow_depth_in, '"') +
+      row('Snow water', obs.swe_in, '"', 1) +
+      row('New snow', obs.new_snow_24h_in, '"', 1) +
+      row('Temperature', obs.temp_f, '°F')
+    : '';
+  const when = obs?.obs_date ? ` · ${escapeHtml(obs.obs_date)}` : '';
+  return `<div class="station-pop">
+    <strong>${escapeHtml(station.name)}</strong>
+    <p>${escapeHtml(station.network)} · ${Math.round(station.elevation_ft).toLocaleString('en-US')} ft${when}</p>
+    ${readings || '<p>No recent observation.</p>'}
+  </div>`;
 }
-
-function riskTitle(step) {
-  const parts = [];
-  if (step?.rime_risk) parts.push(`Rime: ${step.rime_risk}`);
-  if (step?.wind_hold_risk) parts.push(`Wind hold: ${step.wind_hold_risk}`);
-  return parts.join(' · ') || 'Elevated risk';
-}
-
-/* -------------------------------------------------------------------------- */
-/* Canvas IDW field layer                                                     */
-/* -------------------------------------------------------------------------- */
-
-const FieldCanvasLayer = L
-  ? L.Layer.extend({
-  onAdd(map) {
-    this._map = map;
-    this._field = this._field || null;
-    const canvas = L.DomUtil.create('canvas', 'leaflet-field-layer');
-    canvas.setAttribute('aria-hidden', 'true');
-    this._canvas = canvas;
-    map.getPanes().overlayPane.appendChild(canvas);
-    map.on('moveend zoomend resize', this._reset, this);
-    map.on('move zoom', this._syncPosition, this);
-    this._reset();
-  },
-
-  onRemove(map) {
-    map.off('moveend zoomend resize', this._reset, this);
-    map.off('move zoom', this._syncPosition, this);
-    if (this._canvas && this._canvas.parentNode) {
-      this._canvas.parentNode.removeChild(this._canvas);
-    }
-    this._canvas = null;
-  },
-
-  setField(field) {
-    this._field = field;
-    if (this._map && this._canvas) this._redraw();
-  },
-
-  _syncPosition() {
-    if (!this._canvas || !this._map) return;
-    const topLeft = this._map.containerPointToLayerPoint([0, 0]);
-    L.DomUtil.setPosition(this._canvas, topLeft);
-  },
-
-  _reset() {
-    if (!this._canvas || !this._map) return;
-    const map = this._map;
-    const size = map.getSize();
-    L.DomUtil.setPosition(this._canvas, map.containerPointToLayerPoint([0, 0]));
-    const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
-    this._dpr = dpr;
-    this._size = { x: Math.max(1, size.x), y: Math.max(1, size.y) };
-    this._canvas.width = Math.max(1, Math.round(size.x * dpr));
-    this._canvas.height = Math.max(1, Math.round(size.y * dpr));
-    this._canvas.style.width = `${size.x}px`;
-    this._canvas.style.height = `${size.y}px`;
-    this._redraw();
-  },
-
-  _redraw() {
-    const canvas = this._canvas;
-    const map = this._map;
-    const field = this._field;
-    const size = this._size;
-    if (!canvas || !map || !field || !size) return;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
-    ctx.setTransform(1, 0, 0, 1, 0, 0);
-    ctx.clearRect(0, 0, canvas.width, canvas.height);
-    const points = field.points;
-    if (!Array.isArray(points) || points.length === 0) return;
-
-    const projected = [];
-    for (const p of points) {
-      if (!Number.isFinite(p.lat) || !Number.isFinite(p.lon)) continue;
-      const cp = map.latLngToContainerPoint([p.lat, p.lon]);
-      projected.push({
-        x: cp.x,
-        y: cp.y,
-        rgb: p.rgb,
-        opacity: Number.isFinite(p.opacity) ? p.opacity : 1,
-      });
-    }
-    if (!projected.length) return;
-
-    const cell = field.cell ?? 8;
-    const gw = Math.max(1, Math.ceil(size.x / cell));
-    const gh = Math.max(1, Math.ceil(size.y / cell));
-    const off = document.createElement('canvas');
-    off.width = gw;
-    off.height = gh;
-    const octx = off.getContext('2d');
-    if (!octx) return;
-    const img = octx.createImageData(gw, gh);
-    const data = img.data;
-
-    const zoom = map.getZoom();
-    const radius = clamp(96 * Math.pow(2, (zoom - 6) * 0.6), 60, 460);
-    const maxAlpha = clamp(field.maxAlpha ?? 0.4, 0, 1);
-    const eps = 250;
-
-    for (let gy = 0; gy < gh; gy++) {
-      const cy = (gy + 0.5) * cell;
-      for (let gx = 0; gx < gw; gx++) {
-        const cx = (gx + 0.5) * cell;
-        let wsum = 0;
-        let rsum = 0;
-        let gsum = 0;
-        let bsum = 0;
-        let osum = 0;
-        let dmin = Infinity;
-        for (let i = 0; i < projected.length; i++) {
-          const p = projected[i];
-          const dx = p.x - cx;
-          const dy = p.y - cy;
-          const d2 = dx * dx + dy * dy;
-          const d = Math.sqrt(d2);
-          if (d < dmin) dmin = d;
-          const w = 1 / (d2 + eps);
-          wsum += w;
-          rsum += p.rgb[0] * w;
-          gsum += p.rgb[1] * w;
-          bsum += p.rgb[2] * w;
-          osum += p.opacity * w;
-        }
-        if (!wsum || dmin >= radius) continue;
-        const t = 1 - dmin / radius;
-        const fade = t * t * (3 - 2 * t);
-        const alpha = fade * maxAlpha * (osum / wsum);
-        if (alpha <= 0.004) continue;
-        const idx = (gy * gw + gx) * 4;
-        data[idx] = Math.round(Math.min(255, rsum / wsum));
-        data[idx + 1] = Math.round(Math.min(255, gsum / wsum));
-        data[idx + 2] = Math.round(Math.min(255, bsum / wsum));
-        data[idx + 3] = Math.round(clamp(alpha, 0, 1) * 255);
-      }
-    }
-    octx.putImageData(img, 0, 0);
-    ctx.imageSmoothingEnabled = true;
-    ctx.imageSmoothingQuality = 'high';
-    ctx.drawImage(off, 0, 0, canvas.width, canvas.height);
-  },
-})
-  : null;
 
 /* -------------------------------------------------------------------------- */
 /* Controller                                                                 */
 /* -------------------------------------------------------------------------- */
 
-export function createMapController({ container, onResortSelect }) {
-  if (!container || !L) return null;
+/** Returns null when Leaflet failed to load. */
+export function createMap({ container, resorts, stations, onResortSelect, onBackgroundClick, onTerrain, onTerrainError }) {
+  if (!L) return null;
 
   const map = L.map(container, {
     zoomControl: false,
-    attributionControl: true,
-    minZoom: 3,
-    maxZoom: 14,
-    zoomSnap: 0.25,
-    zoomDelta: 0.5,
-    worldCopyJump: true,
+    minZoom: 6,
+    maxZoom: 13,
   });
+  map.attributionControl.setPrefix(false);
 
-  L.control.zoom({ position: 'bottomleft' }).addTo(map);
-  map.setView([40.2, -104], 5);
+  const weatherPane = map.createPane('weatherPane');
+  weatherPane.style.zIndex = 350;
+  weatherPane.style.pointerEvents = 'none';
+  const labelsPane = map.createPane('labelsPane');
+  labelsPane.style.zIndex = 450;
+  labelsPane.style.pointerEvents = 'none';
 
-  const tileLayers = {};
-  for (const [key, def] of Object.entries(BASEMAPS)) {
-    tileLayers[key] = def.layers.map((layer) => L.tileLayer(layer.url, layer.options));
-  }
-  let currentBasemap = null;
-
-  const fieldLayer = new FieldCanvasLayer();
-  fieldLayer.addTo(map);
+  const tiles = (service, options) =>
+    L.tileLayer(`${ESRI}/${service}/MapServer/tile/{z}/{y}/{x}`, { maxZoom: 16, ...options }).addTo(map);
+  tiles('Canvas/World_Light_Gray_Base', {
+    attribution: 'Forecast interpolated between resorts over AWS terrain · Map &copy; Esri, HERE, Garmin, USGS',
+  });
+  tiles('Reference/World_Transportation', { pane: 'labelsPane', opacity: 0.55 });
+  tiles('Canvas/World_Light_Gray_Reference', { pane: 'labelsPane' });
 
   const markerLayer = L.layerGroup().addTo(map);
-  const stationLayer = L.layerGroup().addTo(map);
+  const stationLayer = L.layerGroup();
+  const demRequests = new Set();
+  const terrains = new Map();
 
-  const DATA = {
-    resorts: [],
-    stations: [],
-    masterTimeline: [],
-    version: 0,
-  };
+  let view = null;
+  let shown = [];
+  let points = [];
+  let overlay = null;
+  let overlayRegion = null;
+  let image = null;
+  let pixels = null;
 
-  const VIEW = {
-    region: 'wasatch',
-    mode: 'snowfall',
-    windowKey: '72h',
-    band: 'summit',
-    metric: 'p50',
-    timeIndex: 0,
-    selectedSlug: null,
-    basemap: 'dark',
-    showStations: true,
-  };
+  /* ------------------------------- raster -------------------------------- */
 
-  let lastFieldKey = '';
-  let lastMarkerKey = '';
-  let lastStationKey = '';
-
-  map.on('zoomend', () => {
-    if (!DATA.resorts.length) return;
-    lastMarkerKey = '';
-    refreshMarkers(
-      resortsForRegion(VIEW.region).filter((r) => r && typeof r === 'object')
-    );
-  });
-
-  const stageEl = container.closest('.map-stage');
-
-  /* ----------------------------- data helpers ---------------------------- */
-
-  function stepForResort(resort, timeIndex) {
-    const tl = Array.isArray(resort?.timeline) ? resort.timeline : null;
-    if (!tl || !tl.length) return null;
-    const lead = toNum(DATA.masterTimeline[timeIndex]?.lead_hours);
-    if (lead !== null) {
-      const match = tl.find((s) => toNum(s?.lead_hours) === lead);
-      if (match) return match;
-    }
-    const idx = clamp(Math.trunc(Number(timeIndex) || 0), 0, tl.length - 1);
-    return tl[idx] || null;
+  function loadTerrain(region) {
+    if (demRequests.has(region)) return;
+    fetch(`/api/dem/${region}`)
+      .then((response) => {
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        return response.json();
+      })
+      .then((dem) => {
+        const list = resorts.filter((r) => r.region === region);
+        terrains.set(region, buildTerrain(dem, list));
+        onTerrain(region, dem.source);
+        if (view.region === region) paint();
+      })
+      .catch(onTerrainError);
+    demRequests.add(region);
   }
 
-  function totalsFor(resort, band, windowKey) {
-    const t = resort?.elevations?.[band]?.totals?.[windowKey];
-    return t && typeof t === 'object' ? t : null;
+  function paint() {
+    const terrain = terrains.get(view.region);
+    if (!terrain) {
+      overlay?.remove();
+      overlay = null;
+      overlayRegion = null;
+      loadTerrain(view.region);
+      return;
+    }
+    if (overlayRegion !== view.region) {
+      overlay?.remove();
+      const canvas = document.createElement('canvas');
+      canvas.width = terrain.outW;
+      canvas.height = terrain.outH;
+      image = new ImageData(terrain.outW, terrain.outH);
+      pixels = new Uint32Array(image.data.buffer);
+      overlay = new CanvasOverlay(canvas, terrain.bounds, { pane: 'weatherPane', opacity: RASTER_OPACITY });
+      overlay.addTo(map);
+      overlayRegion = view.region;
+    }
+    renderRaster(terrain, shown, view, pixels);
+    overlay.getElement().getContext('2d').putImageData(image, 0, 0);
   }
 
-  function resortsForRegion(region) {
-    if (!region || region === 'both') return DATA.resorts;
-    return DATA.resorts.filter((r) => r && r.region === region);
-  }
+  /* ------------------------------- points -------------------------------- */
 
-  /* ----------------------------- basemap --------------------------------- */
-
-  function applyBasemap(key) {
-    const nextKey = key === 'topo' ? 'topo' : 'dark';
-    if (currentBasemap === nextKey) return;
-    if (currentBasemap && tileLayers[currentBasemap]) {
-      for (const layer of tileLayers[currentBasemap]) map.removeLayer(layer);
-    }
-    currentBasemap = nextKey;
-    for (const layer of tileLayers[nextKey]) layer.addTo(map);
-    if (stageEl) stageEl.classList.toggle('basemap-topo', nextKey === 'topo');
-  }
-
-  /* ------------------------------ field ---------------------------------- */
-
-  function buildField(resorts) {
-    const points = [];
-    const alphaScale = VIEW.basemap === 'topo' ? 0.82 : 1;
-
-    if (VIEW.mode === 'snowfall') {
-      const metricKey = METRIC_KEYS[VIEW.metric] || 'p50_in';
-      for (const r of resorts) {
-        const lat = toNum(r?.lat);
-        const lon = toNum(r?.lon);
-        if (lat === null || lon === null) continue;
-        const totals = totalsFor(r, VIEW.band, VIEW.windowKey);
-        const value = toNum(totals?.[metricKey]);
-        if (value === null) continue;
-        if (VIEW.metric === 'prob6' || VIEW.metric === 'prob12') {
-          const pct = value <= 1 ? value * 100 : value;
-          if (pct <= 1) continue;
-          const scaled = (pct / 100) * 24;
-          points.push({
-            lat,
-            lon,
-            rgb: snowRgb(scaled),
-            opacity: clamp(pct / 34, 0.25, 1),
-          });
-        } else {
-          if (value <= 0.05) continue;
-          points.push({
-            lat,
-            lon,
-            rgb: snowRgb(value),
-            opacity: clamp(value / 3.2, 0.25, 1),
-          });
-        }
-      }
-      return { points, maxAlpha: 0.36 * alphaScale, cell: 8 };
-    }
-
-    if (VIEW.mode === 'snowline') {
-      for (const r of resorts) {
-        const lat = toNum(r?.lat);
-        const lon = toNum(r?.lon);
-        if (lat === null || lon === null) continue;
-        const step = stepForResort(r, VIEW.timeIndex);
-        if (!step) continue;
-        const ptype = ptypeAt(step, VIEW.band);
-        points.push({
-          lat,
-          lon,
-          rgb: PRECIP_RGB[ptype] || PRECIP_RGB.unknown,
-          opacity: ptype === 'unknown' ? 0.5 : 1,
-        });
-      }
-      return { points, maxAlpha: 0.28 * alphaScale, cell: 8 };
-    }
-
-    // SLR & Wind
-    for (const r of resorts) {
-      const lat = toNum(r?.lat);
-      const lon = toNum(r?.lon);
-      if (lat === null || lon === null) continue;
-      const step = stepForResort(r, VIEW.timeIndex);
-      const slr = toNum(step?.slr);
-      if (slr === null) continue;
-      points.push({ lat, lon, rgb: slrRgb(slr), opacity: 1 });
-    }
-    return { points, maxAlpha: 0.3 * alphaScale, cell: 8 };
-  }
-
-  /* ------------------------------ markers -------------------------------- */
-
-  function markerHtml(resort, selected) {
-    const name = escapeHtml(shortName(resort.name));
-    const selectedClass = selected ? ' is-selected' : '';
-
-    if (VIEW.mode === 'snowfall') {
-      const totals = totalsFor(resort, VIEW.band, VIEW.windowKey);
-      const metricKey = METRIC_KEYS[VIEW.metric] || 'p50_in';
-      const raw = toNum(totals?.[metricKey]);
-      let label = '—';
-      let color = '#64748b';
-      if (raw !== null) {
-        if (VIEW.metric === 'prob6' || VIEW.metric === 'prob12') {
-          const pct = raw <= 1 ? raw * 100 : raw;
-          label = `${Math.round(pct)}%`;
-          color = snowCss((pct / 100) * 24);
-        } else {
-          label = `${raw.toFixed(1)}"`;
-          color = snowCss(raw);
-        }
-      }
-      return `<div class="m-pill m-snowfall${selectedClass}" style="--c:${color}">
-        <span class="m-name">${name}</span>
-        <span class="m-val">${escapeHtml(label)}</span>
-      </div>`;
-    }
-
-    if (VIEW.mode === 'snowline') {
-      const step = stepForResort(resort, VIEW.timeIndex);
-      const tiers = ['summit', 'mid', 'base']
-        .map((level) => {
-          const ptype = ptypeAt(step, level);
-          return `<span class="m-tier is-${ptype}"></span>`;
-        })
-        .join('');
-      const bandStep = step?.[VIEW.band] || {};
-      const p50 = toNum(bandStep.p50_in ?? step?.p50_in);
-      const pulse =
-        p50 !== null && p50 > 0.1
-          ? `<span class="pulse-dot" aria-hidden="true"></span>`
-          : '';
-      const snowLevel = formatKft(step?.snow_level_ft);
-      return `<div class="m-pill m-snowline${selectedClass}">
-        <span class="m-tiers" aria-hidden="true">${tiers}</span>
-        <span class="m-col">
-          <span class="m-name">${name}</span>
-          <span class="m-sub">SL ${escapeHtml(snowLevel)}</span>
-        </span>
-        ${pulse}
-      </div>`;
-    }
-
-    // SLR & Wind
-    const step = stepForResort(resort, VIEW.timeIndex);
-    const slr = toNum(step?.slr);
-    const gust = toNum(step?.wind_gust_mph);
-    const slrLabel = slr === null ? '—' : `${slr.toFixed(1)}:1`;
-    const slrColor = slrCss(slr);
-    const gustHtml =
-      gust === null
-        ? ''
-        : `<span class="m-gust">${Math.round(gust)} mph</span>`;
-    const highRisk =
-      step &&
-      (String(step.rime_risk).toLowerCase() === 'high' ||
-        String(step.wind_hold_risk).toLowerCase() === 'high');
-    const warnHtml = highRisk
-      ? `<span class="warn-dot" title="${escapeHtml(riskTitle(step))}">!</span>`
-      : '';
-    return `<div class="m-pill m-slr${selectedClass}" style="--c:${slrColor}">
-      <span class="m-name">${name}</span>
-      <span class="m-val">${escapeHtml(slrLabel)}</span>
-      ${gustHtml}
-      ${warnHtml}
-    </div>`;
-  }
-
-  function estimateMarkerWidth(resort) {
-    const nameLen = shortName(resort.name).length;
-    if (VIEW.mode === 'snowline') return 58 + nameLen * 6.4;
-    if (VIEW.mode === 'slr') return 122 + nameLen * 6.4;
-    return 62 + nameLen * 6.4;
-  }
-
-  function computeMarkerOffsets(resorts) {
-    const offsets = new Map();
-    const items = [];
-    for (const resort of resorts) {
-      const lat = toNum(resort?.lat);
-      const lon = toNum(resort?.lon);
-      if (lat === null || lon === null) continue;
-      const pt = map.latLngToContainerPoint([lat, lon]);
-      items.push({
-        slug: resort.resort_slug,
-        x: pt.x,
-        y: pt.y,
-        w: estimateMarkerWidth(resort),
-        h: 30,
-      });
-    }
-    items.sort((a, b) => a.y - b.y || a.x - b.x);
-
-    // Greedy cartographic label placement: keep the pill near its true
-    // location and fan outward only when pills would collide.
-    const candidates = [
-      [0, 0],
-      [0, -34], [-98, -8], [98, -8],
-      [0, 34], [-98, -46], [98, -46],
-      [0, -68], [-98, 30], [98, 30],
-      [0, 68], [-98, 64], [98, 64],
-      [-98, -84], [98, -84], [0, -102], [0, 102],
-      [-98, 98], [98, 98], [-98, -122], [98, -122],
-      [0, -136], [0, 136], [-98, 132], [98, 132],
-      [-98, -160], [98, -160], [0, -170], [0, 170],
-      [-98, 166], [98, 166],
-    ];
-    const placed = [];
-    const mapSize = map.getSize();
-    const inBounds = (rect) =>
-      rect.x1 >= 8 &&
-      rect.x2 <= mapSize.x - 8 &&
-      rect.y1 >= 8 &&
-      rect.y2 <= mapSize.y - 8;
-    const intersects = (a, b) =>
-      !(a.x2 <= b.x1 + 4 || a.x1 >= b.x2 - 4 || a.y2 <= b.y1 + 4 || a.y1 >= b.y2 - 4);
-
-    for (const item of items) {
-      let chosen = [0, 0];
-      let chosenRect = null;
-      for (const [dx, dy] of candidates) {
-        const rect = {
-          x1: item.x + dx - item.w / 2,
-          x2: item.x + dx + item.w / 2,
-          y1: item.y + dy - item.h / 2,
-          y2: item.y + dy + item.h / 2,
-        };
-        if (!inBounds(rect)) continue;
-        if (!placed.some((r) => intersects(rect, r))) {
-          chosen = [dx, dy];
-          chosenRect = rect;
-          break;
-        }
-      }
-      if (!chosenRect) {
-        chosen = [0, 0];
-        chosenRect = {
-          x1: item.x - item.w / 2,
-          x2: item.x + item.w / 2,
-          y1: item.y - item.h / 2,
-          y2: item.y + item.h / 2,
-        };
-      }
-      placed.push(chosenRect);
-      offsets.set(item.slug, { dx: chosen[0], dy: chosen[1] });
-    }
-    return offsets;
-  }
-
-  function leaderHtml(dx, dy) {
-    if (!dx && !dy) return '';
-    const length = Math.hypot(dx, dy);
-    const angle = (Math.atan2(-dy, -dx) * 180) / Math.PI;
-    return `<span class="m-leader" aria-hidden="true" style="width:${length.toFixed(1)}px;transform:rotate(${angle.toFixed(2)}deg)"></span><span class="m-anchor" aria-hidden="true" style="left:${-dx}px;top:${-dy}px"></span>`;
-  }
-
-  function refreshMarkers(resorts) {
-    const key = [
-      DATA.version,
-      VIEW.region,
-      VIEW.mode,
-      VIEW.mode === 'snowfall' ? `${VIEW.windowKey}|${VIEW.band}|${VIEW.metric}` : VIEW.timeIndex,
-      VIEW.mode === 'snowfall' ? '' : VIEW.band,
-      VIEW.selectedSlug || '',
-      resorts.length,
-      map.getZoom().toFixed(2),
-    ].join('|');
-    if (key === lastMarkerKey) return;
-    lastMarkerKey = key;
-
-    const offsets = computeMarkerOffsets(resorts);
+  function buildPoints() {
     markerLayer.clearLayers();
-    for (const resort of resorts) {
-      const lat = toNum(resort?.lat);
-      const lon = toNum(resort?.lon);
-      if (lat === null || lon === null) continue;
-      const selected = resort.resort_slug === VIEW.selectedSlug;
-      const offset = offsets.get(resort.resort_slug) || { dx: 0, dy: 0 };
-      const icon = L.divIcon({
-        className: 'resort-marker-icon',
-        html: leaderHtml(offset.dx, offset.dy) + markerHtml(resort, selected),
-        iconSize: [0, 0],
-        iconAnchor: [-offset.dx, -offset.dy],
-      });
-      const marker = L.marker([lat, lon], {
-        icon,
-        keyboard: true,
-        alt: `${resort.name || 'Resort'} — open forecast details`,
-        title: resort.name || 'Resort',
+    points = shown.map((resort) => {
+      const name = shortName(resort.name);
+      const marker = L.marker([resort.lat, resort.lon], {
+        icon: L.divIcon({
+          className: 'pt',
+          iconSize: [16, 16],
+          html: `<i></i><span class="pt-label"><b></b><em>${escapeHtml(name)}</em></span>`,
+        }),
         riseOnHover: true,
-        zIndexOffset: selected ? 1000 : 0,
       });
-      marker.on('click', () => {
-        if (typeof onResortSelect === 'function') onResortSelect(resort.resort_slug);
-      });
-      markerLayer.addLayer(marker);
-      const el = marker.getElement();
-      if (el) {
-        el.setAttribute('role', 'button');
-        el.setAttribute('aria-label', `${resort.name || 'Resort'} — open forecast details`);
-      }
-    }
-  }
-
-  /* ------------------------------ stations ------------------------------- */
-
-  function stationPopupHtml(station) {
-    const obs = station.latest_obs;
-    const fmt = (v, unit) => {
-      const n = toNum(v);
-      return n === null ? '—' : `${n.toFixed(1)}${unit}`;
-    };
-    let body = '';
-    if (obs && typeof obs === 'object') {
-      body = `<div class="sp-grid">
-        <span class="sp-k">Obs date</span><span class="sp-v">${escapeHtml(obs.obs_date ?? '—')}</span>
-        <span class="sp-k">Snow depth</span><span class="sp-v">${escapeHtml(fmt(obs.snow_depth_in, ' in'))}</span>
-        <span class="sp-k">SWE</span><span class="sp-v">${escapeHtml(fmt(obs.swe_in, ' in'))}</span>
-        <span class="sp-k">New snow 24h</span><span class="sp-v">${escapeHtml(fmt(obs.new_snow_24h_in, ' in'))}</span>
-        <span class="sp-k">Temperature</span><span class="sp-v">${escapeHtml(fmt(obs.temp_f, ' °F'))}</span>
-      </div>`;
-    } else {
-      body = `<div class="sp-empty">No recent observations</div>`;
-    }
-    const metaParts = [
-      station.network || null,
-      REGION_LABEL[station.region] || station.region || null,
-      toNum(station.elevation_ft) !== null
-        ? `${Math.round(Number(station.elevation_ft)).toLocaleString('en-US')} ft`
-        : null,
-    ].filter(Boolean);
-    return `<div class="station-popup">
-      <h3>${escapeHtml(station.name || station.station_id || 'Station')}</h3>
-      <div class="sp-meta">${escapeHtml(metaParts.join(' · ') || 'Observation station')}</div>
-      ${body}
-    </div>`;
-  }
-
-  function refreshStations() {
-    const key = [
-      DATA.version,
-      VIEW.region,
-      VIEW.showStations ? '1' : '0',
-      DATA.stations.length,
-    ].join('|');
-    if (key === lastStationKey) return;
-    lastStationKey = key;
-
-    stationLayer.clearLayers();
-    if (!VIEW.showStations) return;
-    const stations = (DATA.stations || []).filter((st) => {
-      if (VIEW.region === 'both') return true;
-      return st && st.region === VIEW.region;
+      marker.on('click', () => onResortSelect(resort.resort_slug));
+      marker.addTo(markerLayer);
+      const node = marker.getElement();
+      return { resort, name, marker, node, value: node.querySelector('b') };
     });
-    for (const station of stations) {
-      const lat = toNum(station?.lat);
-      const lon = toNum(station?.lon);
-      if (lat === null || lon === null) continue;
-      const network = String(station.network || '').toUpperCase();
-      const color =
-        network === 'SNOTEL'
-          ? '#fbbf24'
-          : network === 'GHCN'
-            ? '#93c5fd'
-            : '#e2e8f0';
-      const icon = L.divIcon({
-        className: 'station-marker-icon',
-        html: `<span class="station-btn" aria-hidden="true"><i style="--c:${color}"></i></span>`,
-        iconSize: [0, 0],
-        iconAnchor: [0, 0],
-      });
-      const marker = L.marker([lat, lon], {
-        icon,
-        keyboard: true,
-        title: station.name || station.station_id || 'Station',
-        alt: `${station.name || 'Station'} observation`,
-        zIndexOffset: -1000,
-      });
-      marker.bindPopup(stationPopupHtml(station), {
-        closeButton: true,
-        offset: [0, -4],
-        maxWidth: 260,
-        minWidth: 180,
-      });
-      stationLayer.addLayer(marker);
-      const el = marker.getElement();
-      if (el) {
-        el.setAttribute('role', 'button');
-        el.setAttribute('aria-label', `${station.name || 'Station'} — view latest observation`);
-      }
+    // Tallest mountains claim label space first, so labels never swap mid-scrub.
+    points.sort((a, b) => b.resort.summit_ft - b.resort.base_ft - (a.resort.summit_ft - a.resort.base_ft));
+  }
+
+  /** Give each point the roomiest label placement that collides with nothing. */
+  function placeLabels() {
+    const at = new Map(points.map((p) => [p, map.latLngToLayerPoint(p.marker.getLatLng())]));
+    const dotBox = (p) => [at.get(p).x - 6, at.get(p).y - 6, at.get(p).x + 6, at.get(p).y + 6];
+    const taken = [];
+    const selectedFirst = points
+      .slice()
+      .sort((a, b) => isSelected(b) - isSelected(a));
+    for (const p of selectedFirst) {
+      const { x, y } = at.get(p);
+      const others = points.filter((q) => q !== p).map(dotBox);
+      const nameW = p.name.length * LABEL_CHAR_W;
+      const fit = Object.entries(PLACEMENTS).find(([, boxes]) =>
+        boxes(nameW).every((b) => {
+          const box = [b[0] + x, b[1] + y, b[2] + x, b[3] + y];
+          return !taken.some((t) => overlaps(box, t)) && !others.some((t) => overlaps(box, t));
+        })
+      );
+      const place = fit ? fit[0] : 'dot';
+      p.node.dataset.place = place;
+      if (fit) taken.push(...fit[1](nameW).map((b) => [b[0] + x, b[1] + y, b[2] + x, b[3] + y]));
     }
   }
 
-  /* ------------------------------- update -------------------------------- */
+  const isSelected = (p) => p.resort.resort_slug === view.selectedSlug;
 
-  function update(next = {}) {
-    Object.assign(VIEW, next);
-    applyBasemap(VIEW.basemap);
-
-    const resorts = resortsForRegion(VIEW.region).filter(
-      (r) => r && typeof r === 'object'
-    );
-
-    const fieldKey = [
-      DATA.version,
-      VIEW.region,
-      VIEW.mode,
-      VIEW.windowKey,
-      VIEW.band,
-      VIEW.metric,
-      VIEW.mode === 'snowfall' ? '' : VIEW.timeIndex,
-      VIEW.basemap,
-    ].join('|');
-    if (fieldKey !== lastFieldKey) {
-      lastFieldKey = fieldKey;
-      fieldLayer.setField(buildField(resorts));
-    }
-
-    refreshMarkers(resorts);
-    refreshStations();
-  }
-
-  function setData({ resorts, stations } = {}) {
-    DATA.resorts = Array.isArray(resorts) ? resorts : [];
-    DATA.stations = Array.isArray(stations) ? stations : [];
-    let best = [];
-    for (const r of DATA.resorts) {
-      if (Array.isArray(r?.timeline) && r.timeline.length > best.length) {
-        best = r.timeline;
-      }
-    }
-    DATA.masterTimeline = best;
-    DATA.version += 1;
-    lastFieldKey = '';
-    lastMarkerKey = '';
-    lastStationKey = '';
-  }
-
-  function fitRegion(region, { animate = true } = {}) {
-    let resorts = resortsForRegion(region);
-    if (!resorts.length) resorts = DATA.resorts;
-    const valid = resorts.filter(
-      (r) => toNum(r?.lat) !== null && toNum(r?.lon) !== null
-    );
-    if (!valid.length) return;
-    const bounds = L.latLngBounds(
-      valid.map((r) => [Number(r.lat), Number(r.lon)])
-    );
-    const paddingTopLeft = [104, 56];
-    const paddingBottomRight = [120, 138];
-    const maxZoom = region === 'both' ? 5 : 9.25;
-    if (animate) {
-      map.flyToBounds(bounds, {
-        paddingTopLeft,
-        paddingBottomRight,
-        maxZoom,
-        duration: 0.9,
-      });
-    } else {
-      map.fitBounds(bounds, {
-        paddingTopLeft,
-        paddingBottomRight,
-        maxZoom,
-        animate: false,
-      });
+  function updatePoints() {
+    for (const p of points) {
+      const text = markerText(p.resort, view);
+      p.value.textContent = text;
+      p.node.setAttribute('aria-label', `${p.resort.name}: ${text}`);
+      p.node.classList.toggle('is-selected', isSelected(p));
     }
   }
 
-  function flyToResort(resort) {
-    const lat = toNum(resort?.lat);
-    const lon = toNum(resort?.lon);
-    if (lat === null || lon === null) return;
-    const zoom = Math.max(map.getZoom(), 9);
-    const size = map.getSize();
-    const point = map.project([lat, lon], zoom);
-    if (size.x >= 1100) {
-      point.x += Math.min(220, (size.x - 420) / 2);
+  function buildStations() {
+    stationLayer.clearLayers();
+    for (const s of stations) {
+      if (s.region !== view.region) continue;
+      L.marker([s.lat, s.lon], {
+        icon: L.divIcon({ className: 'station', iconSize: [14, 14], html: '<i></i>' }),
+        title: s.name,
+        zIndexOffset: -500,
+      })
+        .bindPopup(stationPopup(s), { closeButton: false, offset: [0, -2] })
+        .addTo(stationLayer);
     }
-    const target = map.unproject(point, zoom);
-    map.flyTo(target, zoom, { duration: 0.75 });
   }
 
-  function setSelected(slug) {
-    update({ selectedSlug: slug || null });
+  function fitRegion(animate) {
+    const { x: width, y: height } = map.getSize();
+    // Keep every resort clear of the floating controls. On short, wide windows
+    // the map sits beside the header instead of under it, to stay a zoom closer.
+    let topLeft = [60, 140];
+    let bottomRight = [110, 115];
+    if (width <= 720) {
+      topLeft = [110, 222];
+      bottomRight = [70, 118];
+    } else if (width > 1100 && height < 780) {
+      topLeft = [500, 80];
+    }
+    map.fitBounds(L.latLngBounds(shown.map((r) => [r.lat, r.lon])), {
+      animate,
+      paddingTopLeft: topLeft,
+      paddingBottomRight: bottomRight,
+    });
   }
 
-  fieldLayer.setField({ points: [], maxAlpha: 0.4 });
+  map.on('zoomend', placeLabels);
+  map.on('click', onBackgroundClick);
 
   return {
-    map,
-    setData,
-    update,
-    fitRegion,
-    flyToResort,
-    setSelected,
-    applyBasemap,
-    invalidateSize() {
-      map.invalidateSize({ animate: false });
+    update(next) {
+      const previous = view;
+      view = { ...next };
+      if (view.region !== previous?.region) {
+        shown = resorts.filter((r) => r.region === view.region);
+        if (!terrains.has(view.region)) demRequests.delete(view.region); // Retry a failed load.
+        fitRegion(Boolean(previous)); // Leaflet creates marker elements only once the map has a view.
+        buildPoints();
+        buildStations();
+        placeLabels();
+      } else if (view.selectedSlug !== previous.selectedSlug) {
+        placeLabels();
+      }
+      if (view.showStations) stationLayer.addTo(map);
+      else stationLayer.remove();
+      updatePoints();
+      paint();
     },
-    getView() {
-      return { ...VIEW };
+
+    /** Horizontal screen position of a resort, 0 (left) to 1 (right). */
+    screenFraction(slug) {
+      const p = points.find((q) => q.resort.resort_slug === slug);
+      return map.latLngToContainerPoint(p.marker.getLatLng()).x / map.getSize().x;
+    },
+
+    focusResort(slug) {
+      points.find((q) => q.resort.resort_slug === slug)?.node.focus({ preventScroll: true });
     },
   };
 }

@@ -2,241 +2,124 @@
 <html lang="en">
 <head>
   <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <meta name="theme-color" content="#0b111a" />
-  <meta name="description" content="Snowfall Studio — probabilistic mountain snowfall, rain/snow line and SLR forecasts for Wasatch and Green Mountains resorts." />
-  <title>Snowfall Studio — Wasatch &amp; Green Mountains</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="theme-color" content="#f4f5f7" />
+  <meta name="description" content="Snowfall, rain/snow line, snow level and snow ratio forecast maps for the Green Mountains and the Wasatch." />
+  <title>Snowfall Studio</title>
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@500;600&family=Newsreader:opsz,wght@6..72,400;6..72,500&display=swap" rel="stylesheet" />
   <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" crossorigin="" />
   <link rel="stylesheet" href="./styles.css" />
 </head>
 <body>
-  <div id="app" class="app">
-    <header class="topbar" id="topbar">
-      <div class="brand">
-        <span class="brand-mark" aria-hidden="true">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-            <path d="M2.5 19 9 8l4 6.5L15.5 10 21.5 19h-19Z" />
-            <path d="M7.2 11.3 9 12.6l1.7-1.4" />
-          </svg>
-        </span>
-        <div class="brand-text">
-          <h1>Snowfall Studio</h1>
-          <p class="brand-sub">Wasatch &amp; Green Mountains</p>
-        </div>
+  <main id="map" aria-label="Forecast map"></main>
+
+  <header class="surface header">
+    <div class="header-top">
+      <div>
+        <h1 id="layer-title">Expected Snowfall</h1>
+        <p class="header-sub"><span id="valid-window">Loading forecast…</span><span id="issued"></span></p>
       </div>
-
-      <button id="sidebar-toggle" class="icon-btn" type="button" aria-label="Toggle resort sidebar" aria-expanded="true" title="Toggle sidebar">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-          <rect x="3" y="4" width="18" height="16" rx="2.5" />
-          <path d="M9.5 4v16" />
-        </svg>
-      </button>
-
-      <div class="seg" id="region-switch" role="group" aria-label="Forecast region">
-        <button type="button" data-region="wasatch" aria-pressed="true">Wasatch (UT)</button>
-        <button type="button" data-region="green_mountains" aria-pressed="false">Green Mtns (VT)</button>
-        <button type="button" data-region="both" aria-pressed="false">Both</button>
-      </div>
-
-      <div class="topbar-meta">
-        <span class="badge mono" id="init-badge" title="Model initialization time">Init —</span>
-        <span class="badge badge-cal" id="cal-badge" title="Calibration applied"><span class="dot" aria-hidden="true"></span><span id="cal-badge-text">ML + EMOS</span></span>
-      </div>
-
-      <div class="seg seg-mode" id="mode-switch" role="group" aria-label="Map mode">
-        <button type="button" data-mode="snowfall" aria-pressed="true" aria-label="Snowfall map mode" title="Snowfall">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <path d="M12 3v18M4.2 7.5l15.6 9M19.8 7.5 4.2 16.5" />
-            <path d="M9.6 4.8 12 7.2l2.4-2.4M9.6 19.2 12 16.8l2.4 2.4" />
-          </svg>
-          <span>Snowfall</span>
-        </button>
-        <button type="button" data-mode="snowline" aria-pressed="false" aria-label="Rain / snow line map mode" title="Rain / Snow Line">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <path d="M3.5 18h17M3.5 12h17M3.5 6h17" />
-            <circle cx="15" cy="12" r="2.3" fill="currentColor" stroke="none" />
-          </svg>
-          <span>Rain / Snow Line</span>
-        </button>
-        <button type="button" data-mode="slr" aria-pressed="false" aria-label="SLR and wind map mode" title="SLR &amp; Wind">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <path d="M3 8h11a3 3 0 1 0-3-3M3 12h16a3 3 0 1 1-3 3M3 16h8a2.5 2.5 0 1 1-2.5 2.5" />
-          </svg>
-          <span>SLR &amp; Wind</span>
-        </button>
-      </div>
-
-      <div class="utility-group">
-        <div class="seg seg-compact" id="basemap-switch" role="group" aria-label="Basemap">
-          <button type="button" data-basemap="dark" aria-pressed="true">Dark</button>
-          <button type="button" data-basemap="topo" aria-pressed="false">Topo</button>
+      <div class="chips" id="snow-options">
+        <div class="pills is-small" id="percentile-switch" role="group" aria-label="Percentile">
+          <button type="button" data-value="p50" title="Middle of the ensemble">P50</button>
+          <button type="button" data-value="p10" title="Low end: 9 in 10 chance of more">P10</button>
+          <button type="button" data-value="p90" title="High end: 1 in 10 chance of more">P90</button>
         </div>
-        <button id="stations-toggle" class="btn-ghost" type="button" aria-pressed="true" title="Toggle SNOTEL / GHCN station observations">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <path d="M12 4.5 19 18.5H5L12 4.5Z" />
-          </svg>
-          <span class="btn-label">Stations</span>
-        </button>
-        <button id="scorecard-open" class="btn-ghost" type="button" title="Open verification scorecard and ablation results">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <rect x="4" y="3" width="16" height="18" rx="2.5" />
-            <path d="M8 8h8M8 12h8M8 16h5" />
-          </svg>
-          <span class="btn-label">Scorecard</span>
-        </button>
-      </div>
-    </header>
-
-    <main class="workspace" id="workspace">
-      <aside class="sidebar" id="sidebar" aria-label="Resort filters and rankings">
-        <div class="sidebar-head">
-          <div>
-            <h2>Resorts</h2>
-            <p class="mono muted" id="sidebar-count">—</p>
-          </div>
-          <button id="sidebar-collapse" class="icon-btn" type="button" aria-label="Collapse resort sidebar" title="Collapse sidebar">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <path d="M15 6l-6 6 6 6" />
-            </svg>
-          </button>
+        <div class="pills is-small" id="accum-switch" role="group" aria-label="Accumulation">
+          <button type="button" data-value="total">Cumulative</button>
+          <button type="button" data-value="step">6h Step</button>
         </div>
-
-        <div class="sidebar-filters" id="sidebar-filters">
-          <div class="filter-group" data-group="window">
-            <span class="filter-label">Window</span>
-            <div class="pills" id="window-pills" role="group" aria-label="Forecast window">
-              <button type="button" class="pill" data-window="24h" aria-pressed="false">24h</button>
-              <button type="button" class="pill" data-window="72h" aria-pressed="true">72h</button>
-              <button type="button" class="pill" data-window="7d" aria-pressed="false">7d</button>
-              <button type="button" class="pill" data-window="15d" aria-pressed="false">15d</button>
-            </div>
-          </div>
-          <div class="filter-group" data-group="band">
-            <span class="filter-label">Elevation band</span>
-            <div class="pills" id="band-pills" role="group" aria-label="Elevation band">
-              <button type="button" class="pill" data-band="summit" aria-pressed="true">Summit</button>
-              <button type="button" class="pill" data-band="mid" aria-pressed="false">Mid</button>
-              <button type="button" class="pill" data-band="base" aria-pressed="false">Base</button>
-            </div>
-          </div>
-          <div class="filter-group" data-group="metric">
-            <span class="filter-label">Metric</span>
-            <div class="pills" id="metric-pills" role="group" aria-label="Ranking metric">
-              <button type="button" class="pill" data-metric="p50" aria-pressed="true">P50</button>
-              <button type="button" class="pill" data-metric="p90" aria-pressed="false">P90</button>
-              <button type="button" class="pill" data-metric="p10" aria-pressed="false">P10</button>
-              <button type="button" class="pill" data-metric="prob6" aria-pressed="false">P≥6"</button>
-              <button type="button" class="pill" data-metric="prob12" aria-pressed="false">P≥12"</button>
-            </div>
-          </div>
-        </div>
-
-        <div class="sidebar-sortline" id="sidebar-sortline">—</div>
-        <div class="resort-list" id="resort-list"></div>
-        <div class="sidebar-foot mono" id="sidebar-foot"></div>
-      </aside>
-
-      <section class="map-stage" id="map-stage" aria-label="Forecast map workspace">
-        <div id="map" class="map" role="application" aria-label="Interactive resort forecast map"></div>
-        <div id="map-unavailable" class="map-unavailable hidden" role="status">
-          <p class="map-unavailable-title">Map tiles unavailable</p>
-          <p class="map-unavailable-sub">The Leaflet library could not be loaded. Resort rankings and deep-dive charts remain available in the sidebar.</p>
-        </div>
-
-        <div class="legend-card" id="map-legend" aria-live="polite"></div>
-
-        <div class="timebar" id="timebar" aria-label="Forecast time controls">
-          <button id="play-btn" class="play-btn" type="button" aria-label="Play forecast animation" aria-pressed="false" title="Play / pause (P)">
-            <svg class="icon-play" viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5v14l11-7z" fill="currentColor" /></svg>
-            <svg class="icon-pause" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 5h4v14H7zM13 5h4v14h-4z" fill="currentColor" /></svg>
-          </button>
-          <div class="timebar-main">
-            <div class="timebar-row">
-              <div class="time-readout">
-                <span class="lead-badge mono" id="lead-badge">+0h</span>
-                <span class="time-text mono" id="time-text">Loading timeline…</span>
-              </div>
-              <div class="quick-jumps" id="quick-jumps" role="group" aria-label="Jump to lead time">
-                <button type="button" data-jump="24" title="Jump to +24 hours">+24h</button>
-                <button type="button" data-jump="48" title="Jump to +48 hours">+48h</button>
-                <button type="button" data-jump="72" title="Jump to +72 hours">+72h</button>
-                <button type="button" data-jump="120" title="Jump to +5 days">+5d</button>
-              </div>
-            </div>
-            <div class="slider-wrap">
-              <input type="range" id="time-slider" min="0" max="0" step="1" value="0" aria-label="Forecast lead time" disabled />
-              <div class="slider-ticks mono"><span id="slider-start">+6h</span><span id="slider-end">+360h</span></div>
-            </div>
-          </div>
-        </div>
-
-        <div class="drawer-scrim" id="drawer-scrim" hidden></div>
-
-        <aside class="drawer" id="drawer" aria-label="Resort deep dive" aria-hidden="true">
-          <div class="drawer-head">
-            <span class="eyebrow">Resort deep dive</span>
-            <button id="drawer-close" class="icon-btn" type="button" aria-label="Close resort details" title="Close">
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
-                <path d="M6 6l12 12M18 6 6 18" />
-              </svg>
-            </button>
-          </div>
-          <div class="drawer-scroll" id="drawer-scroll">
-            <div id="drawer-header"></div>
-            <div id="drawer-summary"></div>
-            <div id="drawer-cross"></div>
-            <div id="drawer-plume"></div>
-            <div id="drawer-conditions"></div>
-            <div id="drawer-meta"></div>
-          </div>
-        </aside>
-      </section>
-    </main>
-
-    <div class="modal-backdrop" id="scorecard-modal" role="dialog" aria-modal="true" aria-labelledby="scorecard-title" hidden>
-      <div class="modal" role="document">
-        <div class="modal-head">
-          <div>
-            <p class="eyebrow">Verification</p>
-            <h2 id="scorecard-title">Scorecard &amp; Ablation</h2>
-            <p class="modal-sub mono" id="scorecard-sub"></p>
-          </div>
-          <button id="scorecard-close" class="icon-btn" type="button" aria-label="Close verification scorecard" title="Close">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
-              <path d="M6 6l12 12M18 6 6 18" />
-            </svg>
-          </button>
-        </div>
-        <div class="modal-body" id="scorecard-body"></div>
       </div>
     </div>
-
-    <div class="load-state" id="loading-overlay" role="status" aria-live="polite">
-      <div class="loader">
-        <div class="loader-ring" aria-hidden="true"></div>
-        <p class="loader-title">Assembling forecast bundle</p>
-        <p class="loader-sub mono">GET /api/bundle</p>
+    <nav class="header-nav" aria-label="Map controls">
+      <div class="pills" id="mode-switch" role="group" aria-label="Map layer">
+        <button type="button" data-value="snowfall">Snowfall</button>
+        <button type="button" data-value="precip">Rain / Snow</button>
+        <button type="button" data-value="snowlevel">Snow Level</button>
+        <button type="button" data-value="slr">SLR</button>
+        <button type="button" data-value="prob6">P ≥ 6"</button>
       </div>
-    </div>
-
-    <div class="error-state hidden" id="error-overlay" role="alert">
-      <div class="error-card">
-        <div class="error-icon" aria-hidden="true">!</div>
-        <h2>Forecast bundle unavailable</h2>
-        <p id="error-message">The UI could not load /api/bundle.</p>
-        <button id="retry-btn" class="btn-primary" type="button">Retry request</button>
+      <span class="rule" aria-hidden="true"></span>
+      <div class="pills" id="region-switch" role="group" aria-label="Region">
+        <button type="button" data-value="green_mountains">Green Mtns</button>
+        <button type="button" data-value="wasatch">Wasatch</button>
       </div>
-    </div>
+    </nav>
+  </header>
 
-    <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+  <div class="surface utility">
+    <button type="button" class="text-pill" id="scorecard-open">Scorecard</button>
+    <button type="button" class="text-pill" id="stations-toggle" aria-pressed="false">Stations</button>
+    <span class="calibration" id="calibration"></span>
   </div>
 
-  <noscript>
-    <div class="noscript">Snowfall Studio requires JavaScript to render the forecast workbench.</div>
-  </noscript>
+  <aside class="surface colorbar" id="colorbar" aria-label="Color scale"></aside>
+
+  <section class="surface card" id="card" aria-labelledby="card-name" tabindex="-1" hidden>
+    <div class="card-head">
+      <div>
+        <h2 id="card-name"></h2>
+        <p id="card-sub"></p>
+      </div>
+      <button type="button" class="close" id="card-close" aria-label="Close resort details">×</button>
+    </div>
+    <div class="bands" id="card-bands" role="group" aria-label="Elevation band for the snowfall plume"></div>
+    <dl class="facts" id="card-facts"></dl>
+    <div class="chart-head">
+      <h3>Rain / snow line</h3>
+      <div class="pills is-small" id="zoom-switch" role="group" aria-label="Chart range">
+        <button type="button" data-value="72h">72h</button>
+        <button type="button" data-value="15d">15d</button>
+      </div>
+    </div>
+    <div id="card-cross"></div>
+    <div class="chart-head">
+      <h3 id="plume-title"></h3>
+      <span class="chart-key"><i class="key-fan"></i>P10–P90<i class="key-line"></i>P50</span>
+    </div>
+    <div id="card-plume"></div>
+  </section>
+
+  <div class="surface timebar">
+    <button type="button" class="play" id="play" aria-label="Play forecast" aria-pressed="false" disabled>
+      <svg viewBox="0 0 24 24" aria-hidden="true">
+        <path class="icon-play" d="M9 6.5v11l9-5.5z" />
+        <path class="icon-pause" d="M8 6.5h3v11H8zM13 6.5h3v11h-3z" />
+      </svg>
+    </button>
+    <div class="time-main">
+      <div class="time-row">
+        <output id="time-label" for="time-slider">—</output>
+        <div class="pills is-small" id="jump-switch" role="group" aria-label="Jump to lead time">
+          <button type="button" data-value="24">24h</button>
+          <button type="button" data-value="72">72h</button>
+          <button type="button" data-value="168">7d</button>
+          <button type="button" data-value="360">15d</button>
+        </div>
+      </div>
+      <input type="range" id="time-slider" min="0" max="0" step="1" value="0" aria-label="Forecast time" disabled />
+    </div>
+  </div>
+
+  <dialog class="scorecard" id="scorecard" aria-labelledby="scorecard-title">
+    <div class="card-head">
+      <div>
+        <h2 id="scorecard-title">Scorecard</h2>
+        <p id="scorecard-sub"></p>
+      </div>
+      <button type="button" class="close" id="scorecard-close" aria-label="Close scorecard">×</button>
+    </div>
+    <div id="scorecard-body"></div>
+  </dialog>
+
+  <div class="surface notice" id="notice" role="status" hidden>
+    <span id="notice-text"></span>
+    <button type="button" class="text-pill is-solid" id="notice-retry" hidden>Retry</button>
+  </div>
+
+  <noscript>Snowfall Studio needs JavaScript to draw the forecast map.</noscript>
 
   <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" crossorigin=""></script>
   <script type="module" src="./app.js"></script>

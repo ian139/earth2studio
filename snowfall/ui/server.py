@@ -1,12 +1,13 @@
 """Zero-build local web UI server for the snowfall forecast visualization.
 
-Serves static assets from ``snowfall/ui/static`` and exposes two JSON endpoints:
+Serves static assets from ``snowfall/ui/static`` and exposes these JSON endpoints:
 
 * ``GET /api/health`` -- lightweight readiness probe.
 * ``GET /api/bundle`` -- full UI bundle assembled from the latest payloads plus
   optional terrain, daily observations, and ablation artifacts.
+* ``GET /api/dem/<region>`` -- regional elevation grid for the topographic maps.
 
-Everything here uses only the Python standard library (with pandas lazily used
+The server itself uses only the Python standard library (with pandas lazily used
 for optional Parquet enrichment).
 """
 
@@ -24,6 +25,7 @@ from typing import Any
 from urllib.parse import unquote, urlsplit
 
 from snowfall.catalog import load_pilot_catalog
+from snowfall.ui.dem_grid import REGION_DEM_BOUNDS, load_region_dem
 
 # Explicit content types for the UI assets so serving works even on systems
 # with a sparse /etc/mime.types.
@@ -436,19 +438,33 @@ class _UIRequestHandler(BaseHTTPRequestHandler):
         content_type: str,
         *,
         head_only: bool = False,
+        cache_control: str = "no-store",
     ) -> None:
         self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
+        self.send_header("Cache-Control", cache_control)
         self.send_header("X-Content-Type-Options", "nosniff")
         self.end_headers()
         if not head_only:
             self.wfile.write(body)
 
-    def _send_json(self, status: int, payload: Any, *, head_only: bool = False) -> None:
+    def _send_json(
+        self,
+        status: int,
+        payload: Any,
+        *,
+        head_only: bool = False,
+        cache_control: str = "no-store",
+    ) -> None:
         body = json.dumps(payload, allow_nan=False, separators=(",", ":")).encode("utf-8")
-        self._send_bytes(status, body, "application/json; charset=utf-8", head_only=head_only)
+        self._send_bytes(
+            status,
+            body,
+            "application/json; charset=utf-8",
+            head_only=head_only,
+            cache_control=cache_control,
+        )
 
     def _route_path(self) -> str:
         raw = urlsplit(self.path).path
@@ -477,6 +493,15 @@ class _UIRequestHandler(BaseHTTPRequestHandler):
                     self.server.payloads_dir, self.server.store_dir
                 )
             self._send_json(HTTPStatus.OK, bundle, head_only=head_only)
+            return True
+        prefix, _, region = route.rpartition("/")
+        if prefix == "/api/dem" and region in REGION_DEM_BOUNDS:
+            self._send_json(
+                HTTPStatus.OK,
+                load_region_dem(region, store_dir=self.server.store_dir),
+                head_only=head_only,
+                cache_control="public, max-age=3600",
+            )
             return True
         if route.startswith("/api/"):
             self._send_json(
