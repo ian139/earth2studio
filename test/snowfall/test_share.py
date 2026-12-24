@@ -42,6 +42,14 @@ RESORT = {
     "lon": -111.6377,
 }
 
+RESORT_WINDOWS = {
+    label: {
+        "mid": {"p10_in": p50 / 2, "p50_in": p50, "p90_in": p50 * 2},
+        "summit": {"p10_in": 90.0, "p50_in": 91.0, "p90_in": 92.0},
+    }
+    for label, p50 in (("24h", 0.4), ("72h", 8.0), ("7d", 14.0), ("11d", 38.0))
+}
+
 
 def _make_data_dir(root: Path) -> Path:
     cycle_dir = root / "conus" / "cycles" / CYCLE_ID
@@ -60,6 +68,10 @@ def _make_data_dir(root: Path) -> Path:
     }
     (cycle_dir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
     (cycle_dir / "summary.json").write_text(json.dumps([RESORT]), encoding="utf-8")
+    (cycle_dir / "resorts").mkdir()
+    (cycle_dir / "resorts" / "alta-ski-area.json").write_text(
+        json.dumps({"windows": RESORT_WINDOWS}), encoding="utf-8"
+    )
     rng = np.random.default_rng(7)
     for grid_id, meta in GRIDS.items():
         rgba = rng.integers(
@@ -179,6 +191,11 @@ def test_site_carries_previews_and_search_files(tmp_path: Path) -> None:
     )
     # Names are stored as they are; the Worker's HTMLRewriter does the escaping.
     assert resort["title"].startswith('Alta "<Ski>" & Co, UT snow forecast | ')
+    # Resorts use the ski site's mid-mountain totals, not the map grid.
+    assert (
+        "0.4″ (0.2″–0.8″) in 1 day, 8″ (4″–16″) in 3 days, 14″ (7″–28″) in 7 days"
+        in resort["description"]
+    )
     assert resort["url"] == "https://snow.immemorized.com/?r=alta-ski-area"
     assert resort["canonical"] == "https://ski.immemorized.com/resort/alta-ski-area"
     assert (

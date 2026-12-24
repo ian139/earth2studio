@@ -281,7 +281,7 @@ def build_conus_resort_outputs(
             window_totals[label][band] = _clamp_snow_triplets(w10, w50, w90)
 
     # Running mid-mountain median at every lead hour, for the ski site's time slider.
-    mid_p50_cum = np.round(np.cumsum(band_snow["mid"][1], axis=0, dtype=np.float64), 1)
+    mid_p50_cum = np.round(np.cumsum(band_snow["mid"][1], axis=0, dtype=np.float64), 2)
 
     summary_rows: list[dict[str, Any]] = []
     resort_files_bytes = 0
@@ -289,14 +289,9 @@ def build_conus_resort_outputs(
     for i, resort in enumerate(resorts):
         totals_compact = {
             label: {
-                "p10": round(float(window_totals[label]["mid"][0][i]), 1),
-                "p50": round(float(window_totals[label]["mid"][1][i]), 1),
-                "p90": round(float(window_totals[label]["mid"][2][i]), 1),
-                "prob_6in": _prob_6in(
-                    float(window_totals[label]["mid"][0][i]),
-                    float(window_totals[label]["mid"][1][i]),
-                    float(window_totals[label]["mid"][2][i]),
-                ),
+                "p10": round(float(window_totals[label]["mid"][0][i]), 2),
+                "p50": round(float(window_totals[label]["mid"][1][i]), 2),
+                "p90": round(float(window_totals[label]["mid"][2][i]), 2),
             }
             for label, _ in SUMMARY_WINDOWS_H
         }

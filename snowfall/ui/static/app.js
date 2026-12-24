@@ -22,7 +22,7 @@ import {
 import { SCALES_LEGEND, normCdf } from './conus_layer.js';
 import { createMap } from './map.js';
 import { US_PLACES } from './places.js';
-import { loadResorts } from './resorts.js';
+import { loadResortForecast, loadResorts } from './resorts.js';
 import { createSearch } from './search.js';
 import { getUnits, setUnits } from './units.js';
 
@@ -398,7 +398,9 @@ function covered(lat, lon) {
 function renderSubtitle() {
   const { lat, lon, place, elevFt, frames } = S.selected;
   const height = elevFt > 0 && `${fmtFt(elevFt)}${place?.kind === 'resort' ? ' at mid-mountain' : ''}`;
-  if (frames) {
+  if (S.selected.problem) {
+    el.cardSub.textContent = S.selected.problem;
+  } else if (frames) {
     el.cardSub.textContent = [place?.state, height, place?.kind === 'pass' && 'Mountain pass']
       .filter(Boolean)
       .join(' · ');
@@ -407,17 +409,40 @@ function renderSubtitle() {
   }
 }
 
-/** Read the forecast for the open point; a no-op until a grid has loaded. */
+/** Read the forecast for the open point; a no-op until a grid, or a resort's own forecast, has loaded. */
 function fillCard() {
-  const sample = map.samplePoint(S.selected.lat, S.selected.lon);
-  S.selected.frames = sample?.frames ?? null;
-  S.selected.phaseReady = sample?.phaseReady ?? false;
+  if (S.selected.place?.kind !== 'resort') {
+    const sample = map.samplePoint(S.selected.lat, S.selected.lon);
+    S.selected.frames = sample?.frames ?? null;
+    S.selected.phaseReady = sample?.phaseReady ?? false;
+  }
   el.cardBody.hidden = !S.selected.frames;
   renderSubtitle();
   if (!S.selected.frames) return;
   renderTotals();
   renderFacts();
   renderCharts();
+}
+
+async function loadResort(selected) {
+  let forecast = null;
+  try {
+    forecast = await loadResortForecast(selected.place.id);
+  } catch (error) {
+    console.warn('Resort forecast failed to load:', error);
+  }
+  if (S.selected !== selected) return;
+  if (!forecast) {
+    selected.problem = 'The forecast could not be loaded. Close this and try again.';
+  } else if (forecast.initTime !== Date.parse(manifest.init_time_utc)) {
+    // The page was opened before this run came out; its time bar no longer fits.
+    selected.problem = 'A newer forecast is out. Reload the page to see it.';
+  } else {
+    selected.frames = forecast.frames;
+    selected.phaseReady = true;
+  }
+  fillCard();
+  render();
 }
 
 /** Open the card for a point; `move` brings the map to it, otherwise it only slides clear of the card. */
@@ -443,6 +468,7 @@ function openPoint({ lat, lon, place = null }, { move = false, focus = true } = 
   else map.reveal(lat, lon, el.card.getBoundingClientRect());
   render();
 
+  if (place?.kind === 'resort') loadResort(selected);
   if (selected.elevFt <= 0) {
     elevationFt(lat, lon)
       .then((elevFt) => {

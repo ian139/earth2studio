@@ -5,9 +5,9 @@ For every place in ``places.js`` and every ski resort this writes a preview card
 on ``/?p=<id>`` and ``/?r=<slug>`` (``share/p/<id>.json``, ``share/r/<slug>.json``).
 ``cards/home.png`` shows the snowiest places.
 
-Card numbers are what the site shows for the same point: the same packed grid,
-the same bilinear sample and the same rounding as ``conus_layer.js`` and
-``charts.js``.
+Card numbers are what the site shows for the same point, rounded as in
+``charts.js``: for a place the same packed grid and bilinear sample as
+``conus_layer.js``, for a resort its published mid-mountain totals.
 """
 
 from __future__ import annotations
@@ -42,6 +42,7 @@ _ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 
 # Lead hours of the 1, 3 and 7 day totals on the site's point card.
 CARD_LEADS = (24, 72, 168)
+_RESORT_WINDOWS = ("24h", "72h", "7d")
 _DAY_LABELS = ("1 day", "3 days", "7 days")
 
 CARD_W, CARD_H = 1200, 630
@@ -398,15 +399,28 @@ def _share_tags(
     return tags
 
 
+def _resort_totals(cycle_dir: Path, slug: str) -> np.ndarray:
+    """A resort's mid-mountain totals, shape ``(CARD_LEADS, p10 p50 p90)``."""
+    path = cycle_dir / "resorts" / f"{slug}.json"
+    windows = json.loads(path.read_text(encoding="utf-8"))["windows"]
+    return np.array(
+        [
+            [windows[label]["mid"][key] for key in ("p10_in", "p50_in", "p90_in")]
+            for label in _RESORT_WINDOWS
+        ]
+    )
+
+
 def _spots(
     cycle_dir: Path, manifest: dict[str, Any], places: Sequence[dict[str, Any]]
 ) -> list[_Spot]:
     resorts = json.loads((cycle_dir / "summary.json").read_text(encoding="utf-8"))
     rows = [("p", p["id"], p, _KINDS.get(p["kind"])) for p in places]
     rows += [("r", r["slug"], r, _KINDS["resort"]) for r in resorts]
-    totals = sample_points(
-        cycle_dir, manifest, [(row["lat"], row["lon"]) for _, _, row, _ in rows]
-    )
+    totals = [
+        *sample_points(cycle_dir, manifest, [(p["lat"], p["lon"]) for p in places]),
+        *(_resort_totals(cycle_dir, r["slug"]) for r in resorts),
+    ]
     spots = []
     for (kind, spot_id, row, label), sampled in zip(rows, totals):
         if not _ID_RE.fullmatch(spot_id):

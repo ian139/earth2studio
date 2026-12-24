@@ -241,7 +241,7 @@ def test_build_conus_resort_outputs_300_resorts(tmp_path: Path) -> None:
         assert len(row["mid_p50_cum"]) == t_len
         for win, end in (("24h", 24), ("72h", 72), ("7d", 168), ("11d", 264)):
             frame = max(i for i, lead in enumerate(lead_hours) if lead <= end)
-            assert row["mid_p50_cum"][frame] == pytest.approx(row["totals"][win]["p50"], abs=0.11)
+            assert row["mid_p50_cum"][frame] == pytest.approx(row["totals"][win]["p50"], abs=0.011)
 
     resorts_dir = out_dir / "resorts"
     assert len(list(resorts_dir.glob("*.json"))) == n_resorts
@@ -261,11 +261,6 @@ def test_build_conus_resort_outputs_300_resorts(tmp_path: Path) -> None:
             b = step[band]
             assert 0.0 <= b["p10_in"] <= b["p50_in"] <= b["p90_in"]
 
-    for row in summary:
-        for win in ("24h", "72h", "7d", "11d"):
-            t = row["totals"][win]
-            assert "prob_6in" in t
-            assert 0.0 <= t["prob_6in"] <= 1.0
     for win in ("24h", "72h", "7d", "11d"):
         for band in ("base", "mid", "summit"):
             w = sample_detail["windows"][win][band]
