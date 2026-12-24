@@ -391,7 +391,7 @@ function renderCardValues() {
     const ptype = normalizePtype(step?.mid?.precip_type);
     const facts = step
       ? [
-          ['Snowfall', `${S.percentile.toUpperCase()} ${span} · ${frame ? fmtSnow(frame[snowKey]) : '—'}`],
+          ['Snowfall', frame ? fmtSnow(frame[snowKey]) : '—'],
           ['Snow level', fmtFt(snowLevelAt(step))],
           ['SLR', fmtSlr(step.slr)],
           ['Gusts', `${Math.round(step.wind_gust_mph)} mph`],

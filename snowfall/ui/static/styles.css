@@ -590,18 +590,24 @@ button:disabled {
 }
 
 .facts {
-  display: flex;
-  justify-content: space-between;
-  gap: 8px;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(74px, 1fr));
+  gap: 10px 8px;
   margin-top: 14px;
   padding: 11px 0;
   border-block: 1px solid var(--line);
+}
+
+.facts > div {
+  min-width: 0;
 }
 
 .facts dt {
   color: var(--faint);
   font-size: 10.5px;
   white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .facts dd {
@@ -610,6 +616,8 @@ button:disabled {
   font-weight: 500;
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .chart-head {
