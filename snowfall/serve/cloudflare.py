@@ -34,10 +34,22 @@ _CF_HEADERS = """/vendor/*
   Cache-Control: public, max-age=31536000, immutable
 
 /cycles/*
-  Cache-Control: public, max-age=86400, immutable
+  Cache-Control: public, max-age=31536000, immutable
 
 /api/latest.json
   Cache-Control: public, max-age=60, stale-while-revalidate=300
+
+/*.js
+  Cache-Control: public, max-age=300, stale-while-revalidate=3600
+
+/*.css
+  Cache-Control: public, max-age=300, stale-while-revalidate=3600
+
+/*.png
+  Cache-Control: public, max-age=86400, stale-while-revalidate=604800
+
+/*.ico
+  Cache-Control: public, max-age=86400, stale-while-revalidate=604800
 """
 
 

@@ -32,9 +32,12 @@ from snowfall.conus.nbm_ingest import (
     select_nbm_messages,
 )
 from snowfall.conus.pack import (
+    PACKING_V3,
     decode_phase_env_rgba8,
+    decode_planar_td_sd,
     decode_snow_qpf_rgba8,
     encode_phase_env_rgba8,
+    encode_planar_td_sd,
     encode_snow_qpf_rgba8,
     write_conus_cycle_bundle,
     write_latest_cycle,
@@ -332,6 +335,15 @@ def test_encode_decode_snow_qpf_and_phase_env() -> None:
     assert dgust[0, 0, 4] == 127.0
 
 
+def test_planar_td_sd_roundtrip_exact() -> None:
+    rng = np.random.default_rng(123)
+    arr = rng.integers(0, 256, size=(5, 17, 23, 4), dtype=np.uint8)
+    packed = encode_planar_td_sd(arr)
+    assert len(packed) == arr.size
+    unpacked = decode_planar_td_sd(packed, 5, 17, 23)
+    np.testing.assert_array_equal(unpacked, arr)
+
+
 def test_derive_slr_and_ptype() -> None:
     snow = np.array([0.0, 0.005, 1.0, 2.0], dtype=np.float32)
     qpf = np.array([0.0, 0.5, 0.5, 0.2], dtype=np.float32)
@@ -393,6 +405,7 @@ def test_write_conus_cycle_bundle(tmp_path: Path) -> None:
     assert manifest["cycle_id"] == "20261224T00Z"
     assert manifest["init_time_utc"] == "2026-12-24T00:00:00Z"
     assert manifest["snow_max_in"] == 96.0
+    assert manifest["packing"] == PACKING_V3
     assert manifest["lead_hours"] == [6, 12]
     assert manifest["grids"]["conus"] == {
         "width": 512,
@@ -409,7 +422,7 @@ def test_write_conus_cycle_bundle(tmp_path: Path) -> None:
     assert len(pe_bytes) == expected_bytes
 
     # Verify channel A stores per-step qpf_in (0.5 in), not cum_qpf_in (1.0 in on frame 1).
-    sq_rgba = np.frombuffer(sq_bytes, dtype=np.uint8).reshape((frames, h, w, 4))
+    sq_rgba = decode_planar_td_sd(sq_bytes, frames, h, w)
     _, _, _, dqpf = decode_snow_qpf_rgba8(sq_rgba, snow_max_in=float(manifest["snow_max_in"]))
     np.testing.assert_allclose(dqpf[0], qpf[0], atol=0.05)
     np.testing.assert_allclose(dqpf[1], qpf[1], atol=0.05)

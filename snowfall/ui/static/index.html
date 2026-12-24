@@ -13,7 +13,16 @@
   <!-- Runs before any stylesheet so the data request is never blocked on CSS. -->
   <script>
     window.__manifest = fetch('/api/conus/manifest').then((r) => (r.ok ? r.json() : null)).catch(() => null);
+    window.__conusSnowQpf = window.__manifest
+      .then((m) => {
+        if (!m) return null;
+        const v = encodeURIComponent(m.generated_at_utc || m.cycle_id || '');
+        return fetch(`/api/conus/grid/conus/snow_qpf.bin${v ? '?v=' + v : ''}`)
+          .then((r) => (r.ok ? r.arrayBuffer() : null));
+      })
+      .catch(() => null);
   </script>
+  <link rel="preload" href="./vendor/maplibre-gl.js?v=4.7.1" as="script" />
   <link rel="preconnect" href="https://tiles.openfreemap.org" crossorigin />
   <link rel="preconnect" href="https://s3.amazonaws.com" crossorigin />
   <link rel="preconnect" href="https://fonts.googleapis.com" />

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import concurrent.futures
 import gzip
 import json
 import math
@@ -15,6 +16,7 @@ import numpy as np
 from snowfall.conus.nbm_ingest import ConusCycleData
 from snowfall.conus.regions import DEFAULT_LAYERS
 
+PACKING_V3 = "planar_td_sd_v3"
 SNOW_MAX_IN = 96.0
 QPF_MAX_IN = 16.0
 SNOW_LEVEL_STEP_FT = 60.0
@@ -148,6 +150,37 @@ def compute_cycle_snow_max_in(cycle_data: ConusCycleData) -> float:
     return float(max(SNOW_MAX_IN, math.ceil(max_cum_p90 / 32.0) * 32.0))
 
 
+def encode_planar_td_sd(rgba_thw4: np.ndarray) -> bytes:
+    """Losslessly pack ``(T, H, W, 4)`` uint8 via planar transpose + temporal/spatial delta."""
+    arr = np.asarray(rgba_thw4, dtype=np.uint8)
+    if arr.ndim != 4 or arr.shape[3] != 4:
+        raise ValueError(f"Expected (T, H, W, 4) uint8 array, got shape {arr.shape}")
+    planar = np.ascontiguousarray(arr.transpose(3, 0, 1, 2))
+    td = planar.copy()
+    if planar.shape[1] > 1:
+        td[:, 1:] = np.subtract(planar[:, 1:], planar[:, :-1], dtype=np.uint8)
+    sd = td.copy()
+    if planar.shape[3] > 1:
+        sd[:, :, :, 1:] = np.subtract(td[:, :, :, 1:], td[:, :, :, :-1], dtype=np.uint8)
+    return sd.tobytes(order="C")
+
+
+def decode_planar_td_sd(
+    raw: bytes,
+    frames: int,
+    height: int,
+    width: int,
+) -> np.ndarray:
+    """Inverse of ``encode_planar_td_sd`` returning ``(T, H, W, 4)`` uint8."""
+    expected = frames * height * width * 4
+    if len(raw) != expected:
+        raise ValueError(f"Expected {expected} bytes for ({frames}, {height}, {width}, 4), got {len(raw)}")
+    sd = np.frombuffer(raw, dtype=np.uint8).reshape((4, frames, height, width))
+    td = np.cumsum(sd, axis=3, dtype=np.uint64).astype(np.uint8)
+    planar = np.cumsum(td, axis=1, dtype=np.uint64).astype(np.uint8)
+    return np.ascontiguousarray(planar.transpose(1, 2, 3, 0))
+
+
 def build_manifest(
     cycle_data: ConusCycleData,
     snow_max_in: float | None = None,
@@ -162,6 +195,7 @@ def build_manifest(
         "init_time_utc": _iso_utc(cycle_data.init_time_utc),
         "generated_at_utc": _iso_utc(cycle_data.generated_at_utc),
         "snow_max_in": resolved_snow_max,
+        "packing": PACKING_V3,
         "lead_hours": [int(h) for h in cycle_data.lead_hours],
         "valid_times_utc": [_iso_utc(dt) for dt in cycle_data.valid_times_utc],
         "grids": {
@@ -202,7 +236,8 @@ def write_conus_cycle_bundle(
 
     snow_max_in = compute_cycle_snow_max_in(cycle_data)
 
-    for gid, gdata in cycle_data.grids.items():
+    def _pack_grid(item: tuple[str, object]) -> None:
+        gid, gdata = item
         grid_dir = cycle_dir / gid
         snow_qpf = encode_snow_qpf_rgba8(
             gdata.cum_snow_p50_in,
@@ -217,8 +252,16 @@ def write_conus_cycle_bundle(
             gdata.ptype,
             gdata.gust_mph,
         )
-        _write_bytes_gzip(grid_dir / "snow_qpf.bin.gz", snow_qpf.tobytes(order="C"))
-        _write_bytes_gzip(grid_dir / "phase_env.bin.gz", phase_env.tobytes(order="C"))
+        _write_bytes_gzip(grid_dir / "snow_qpf.bin.gz", encode_planar_td_sd(snow_qpf))
+        _write_bytes_gzip(grid_dir / "phase_env.bin.gz", encode_planar_td_sd(phase_env))
+
+    items = list(cycle_data.grids.items())
+    if len(items) > 1:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(items))) as pool:
+            list(pool.map(_pack_grid, items))
+    else:
+        for item in items:
+            _pack_grid(item)
 
     manifest = build_manifest(cycle_data, snow_max_in=snow_max_in)
     _write_json_atomic(cycle_dir / "manifest.json", manifest)

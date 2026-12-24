@@ -5,7 +5,6 @@ from __future__ import annotations
 import concurrent.futures
 import re
 import urllib.error
-import urllib.request
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -13,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
+import urllib3
 
 from snowfall.conus.lut import ReprojectionLUT, build_lut_from_grib_message
 from snowfall.conus.regions import CONUS_GRIDS, CORRIDOR_IDS, GridSpec
@@ -376,6 +376,14 @@ def select_nbm_messages(
     return sorted(chosen.values(), key=lambda m: (m.lead_hour, m.field_name))
 
 
+_HTTP_POOL = urllib3.PoolManager(
+    num_pools=4,
+    maxsize=32,
+    headers={"User-Agent": _USER_AGENT},
+    retries=urllib3.Retry(total=2, backoff_factor=0.2, status_forcelist=(500, 502, 503, 504)),
+)
+
+
 def _validate_https_url(url: str) -> None:
     if not url.startswith("https://"):
         raise ValueError(f"Only https:// URLs are permitted, got {url!r}")
@@ -383,15 +391,10 @@ def _validate_https_url(url: str) -> None:
 
 def _head_exists(url: str, timeout: float = 10.0) -> bool:
     _validate_https_url(url)
-    req = urllib.request.Request(  # noqa: S310
-        url,
-        method="HEAD",
-        headers={"User-Agent": _USER_AGENT},
-    )
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:  # noqa: S310
-            return 200 <= int(resp.status) < 300
-    except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError):
+        resp = _HTTP_POOL.request("HEAD", url, timeout=timeout)
+        return 200 <= int(resp.status) < 300
+    except (urllib3.exceptions.HTTPError, TimeoutError, OSError):
         return False
 
 
@@ -429,9 +432,10 @@ def find_latest_nbm_cycle(
 
 def _fetch_text(url: str, timeout: float = 30.0) -> str:
     _validate_https_url(url)
-    req = urllib.request.Request(url, headers={"User-Agent": _USER_AGENT})  # noqa: S310
-    with urllib.request.urlopen(req, timeout=timeout) as resp:  # noqa: S310
-        return resp.read().decode("utf-8", errors="replace")
+    resp = _HTTP_POOL.request("GET", url, timeout=timeout)
+    if resp.status >= 400:
+        raise urllib.error.HTTPError(url, resp.status, str(resp.reason), resp.headers, None)
+    return resp.data.decode("utf-8", errors="replace")
 
 
 def _fetch_byte_range(
@@ -442,12 +446,10 @@ def _fetch_byte_range(
 ) -> bytes:
     _validate_https_url(url)
     range_val = f"bytes={start_byte}-{end_byte}" if end_byte is not None else f"bytes={start_byte}-"
-    req = urllib.request.Request(  # noqa: S310
-        url,
-        headers={"Range": range_val, "User-Agent": _USER_AGENT},
-    )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:  # noqa: S310
-        return resp.read()
+    resp = _HTTP_POOL.request("GET", url, headers={"Range": range_val}, timeout=timeout)
+    if resp.status >= 400:
+        raise urllib.error.HTTPError(url, resp.status, str(resp.reason), resp.headers, None)
+    return resp.data
 
 
 def derive_slr(snow_in: np.ndarray, qpf_in: np.ndarray) -> np.ndarray:
@@ -531,7 +533,7 @@ def fetch_nbm_conus_cycle(
     lead_hours: Sequence[int] = DEFAULT_LEAD_HOURS,
     corridors: Sequence[str] | None = None,
     lut_cache_dir: str | Path | None = None,
-    max_workers: int = 12,
+    max_workers: int = 24,
     cycle: tuple[str, datetime] | None = None,
     timeout: float = 60.0,
 ) -> ConusCycleData:

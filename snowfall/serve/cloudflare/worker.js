@@ -17,9 +17,10 @@ const JSON_ROUTES = new Map([
 ]);
 
 const CONUS_LATEST_CACHE = "public, max-age=60, stale-while-revalidate=300";
-const CONUS_IMMUTABLE_CACHE = "public, max-age=86400, immutable";
+const CONUS_IMMUTABLE_CACHE = "public, max-age=31536000, immutable";
 const SLUG_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 const ID_RE = /^[A-Za-z0-9_]+$/;
+let cachedCycle = { path: null, exp: 0 };
 
 function jsonError(error, status, extraHeaders = {}) {
   return new Response(JSON.stringify({ error }), {
@@ -73,6 +74,8 @@ async function fetchConusObject(key, request, url, env) {
 }
 
 async function resolveActiveCyclePath(request, url, env) {
+  const now = Date.now();
+  if (cachedCycle.path && now < cachedCycle.exp) return cachedCycle.path;
   const resp = await fetchConusObject("latest.json", new Request(url.origin, { method: "GET" }), url, env);
   if (!resp) return null;
   let latest;
@@ -83,6 +86,7 @@ async function resolveActiveCyclePath(request, url, env) {
   }
   const cyclePath = latest?.path || (latest?.cycle_id ? `cycles/${latest.cycle_id}` : null);
   if (!isSafeRelPath(cyclePath)) return null;
+  cachedCycle = { path: cyclePath, exp: now + 30_000 };
   return cyclePath;
 }
 
