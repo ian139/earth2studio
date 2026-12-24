@@ -27,6 +27,7 @@ from snowfall.serve.payload import (
 )
 from snowfall.serve.shadow import archive_payload_snapshot, run_shadow_verification
 from snowfall.store import GroundTruthStore
+from snowfall.ui.server import serve_ui
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -137,6 +138,24 @@ def build_parser() -> argparse.ArgumentParser:
         default=Path("snowfall/data/payloads"),
     )
     p_dep.add_argument("--bucket", default="ski-tracker-data")
+
+    p_ui = sub.add_parser(
+        "serve-ui",
+        help="Serve the local interactive forecast visualization UI.",
+    )
+    p_ui.add_argument("--host", default="127.0.0.1", help="Bind host (default 127.0.0.1).")
+    p_ui.add_argument("--port", type=int, default=8765, help="Bind port (default 8765).")
+    p_ui.add_argument(
+        "--payloads-dir",
+        type=Path,
+        default=Path("snowfall/data/payloads"),
+        help="Directory holding generated forecast payloads.",
+    )
+    p_ui.add_argument(
+        "--open",
+        action="store_true",
+        help="Open the UI in the default web browser after starting.",
+    )
 
     return parser
 
@@ -251,6 +270,16 @@ def main(argv: list[str] | None = None) -> int:
         )
         modes = refreshed["eval_mode"].value_counts().to_dict() if "eval_mode" in refreshed.columns else {}
         print(f"Refreshed scorecard ({len(refreshed)} rows, modes={modes}) -> {sc_json}")
+        return 0
+
+    if args.cmd == "serve-ui":
+        serve_ui(
+            payloads_dir=args.payloads_dir,
+            store_dir=args.store,
+            host=args.host,
+            port=args.port,
+            open_browser=args.open,
+        )
         return 0
 
     if args.cmd == "deploy-check":
