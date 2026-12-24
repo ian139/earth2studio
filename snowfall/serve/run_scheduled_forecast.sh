@@ -14,6 +14,11 @@ SKI_TRACKER_DIR="${SKI_TRACKER_DIR:-/Users/ian/Projects/ski-tracker}"
 UPLOAD_KV="${SNOWFALL_UPLOAD_KV:-0}"
 WRANGLER_CONFIG="${WRANGLER_CONFIG:-/Users/ian/Projects/ski-tracker/wrangler.jsonc}"
 STORE_DIR="${SNOWFALL_STORE_DIR:-}"
+PILOT_ONLY="${SNOWFALL_PILOT_ONLY:-0}"
+
+if [[ "${1:-}" == "--pilot-only" ]]; then
+    PILOT_ONLY=1
+fi
 
 export PYTHONPATH="${REPO_DIR}${PYTHONPATH:+:${PYTHONPATH}}"
 
@@ -45,11 +50,16 @@ cleanup() {
 }
 trap cleanup EXIT
 
-log "Starting snowfall run-forecast into staging dir ${STAGE_DIR}"
-"${PYTHON_CMD[@]}" -m snowfall.cli run-forecast --out-dir "${STAGE_DIR}"
+if [[ "${PILOT_ONLY}" == "1" ]]; then
+    log "Starting pilot snowfall run-forecast into staging dir ${STAGE_DIR}"
+    "${PYTHON_CMD[@]}" -m snowfall.cli run-forecast --out-dir "${STAGE_DIR}"
+else
+    log "Starting NA grid_fetch forecast into staging dir ${STAGE_DIR}"
+    "${PYTHON_CMD[@]}" -m snowfall.ensemble.grid_fetch --out-dir "${STAGE_DIR}"
+fi
 
 if [[ ! -f "${STAGE_DIR}/manifest.json" || ! -d "${STAGE_DIR}/resorts" ]]; then
-    log "ERROR: run-forecast did not produce manifest.json and resorts/; keeping previous payloads"
+    log "ERROR: forecast command did not produce manifest.json and resorts/; keeping previous payloads"
     exit 1
 fi
 
@@ -73,6 +83,6 @@ if [[ "${UPLOAD_KV}" == "1" ]]; then
     PUBLISH_ARGS+=(--upload-kv)
 fi
 
-log "Publishing compact bundle and DEMs to ${SKI_TRACKER_DIR} (upload_kv=${UPLOAD_KV})"
+log "Publishing split index, region bundles, and DEMs to ${SKI_TRACKER_DIR} (upload_kv=${UPLOAD_KV})"
 "${PYTHON_CMD[@]}" -m snowfall.serve.publish_ski_tracker "${PUBLISH_ARGS[@]}"
 log "Scheduled snowfall forecast and publish completed successfully"
