@@ -87,6 +87,7 @@ const overlaps = (a, b) => a[0] < b[2] && a[2] > b[0] && a[1] < b[3] && a[3] > b
 export function createMap({
   container,
   manifest,
+  style,
   ageElement,
   header,
   timebar,
@@ -111,7 +112,7 @@ export function createMap({
   try {
     map = new maplibregl.Map({
       container,
-      style: BASEMAP_STYLE,
+      style: style || BASEMAP_STYLE,
       bounds: narrow.matches ? PHONE_BOUNDS : HOME_BOUNDS,
       fitBoundsOptions: { padding: { top, bottom, left: side, right: side } },
       minZoom: 2,

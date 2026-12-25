@@ -39,6 +39,34 @@
     window.__maplibreReady = new Promise((resolve) => {
       window.__resolveMaplibre = resolve;
     });
+    const _ofmStyle = fetch('https://tiles.openfreemap.org/styles/positron')
+      .then((r) => (r.ok ? r.json() : null))
+      .catch(() => null);
+    const _ofmTiles = fetch('https://tiles.openfreemap.org/planet')
+      .then((r) => (r.ok ? r.json() : null))
+      .catch(() => null);
+    window.__basemapStylePromise = Promise.all([_ofmStyle, _ofmTiles])
+      .then(([style, tj]) => {
+        if (!style) return null;
+        const src = style.sources?.openmaptiles;
+        if (src && tj?.tiles) {
+          src.tiles = tj.tiles;
+          for (const k of ['minzoom', 'maxzoom', 'bounds', 'attribution']) {
+            if (tj[k] !== undefined && src[k] === undefined) src[k] = tj[k];
+          }
+          delete src.url;
+        }
+        if (Array.isArray(style.layers)) {
+          for (const layer of style.layers) {
+            const tf = layer.layout?.['text-field'];
+            if (tf && JSON.stringify(tf).includes('name:nonlatin')) {
+              layer.layout['text-field'] = ['coalesce', ['get', 'name_en'], ['get', 'name:latin'], ['get', 'name']];
+            }
+          }
+        }
+        return style;
+      })
+      .catch(() => null);
   </script>
   <link rel="preload" href="./vendor/maplibre-gl.js?v=4.7.1" as="script" />
   <link rel="preconnect" href="https://tiles.openfreemap.org" crossorigin />

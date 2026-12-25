@@ -787,10 +787,14 @@ async function load() {
   // The time bar takes its full size first: the map frames its opening view around it.
   el.timebar.hidden = false;
   renderLayer();
-  if (!window.maplibregl && window.__maplibreReady) await window.__maplibreReady;
+  const [, basemapStyle] = await Promise.all([
+    !window.maplibregl && window.__maplibreReady ? window.__maplibreReady : Promise.resolve(),
+    window.__basemapStylePromise || Promise.resolve(null),
+  ]);
   map = createMap({
     container: el.map,
     manifest,
+    style: basemapStyle || undefined,
     ageElement: age,
     header: el.header,
     timebar: el.timebar,
