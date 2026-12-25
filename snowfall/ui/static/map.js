@@ -180,8 +180,21 @@ export function createMap({
   let hiddenNames = '';
   let labelFilters = null;
   let pin = null;
+  let panelRects = null;
   /** The place the map is currently travelling to. */
   let showing = null;
+
+  function getPanelRects() {
+    if (panelRects) return panelRects;
+    const rects = [];
+    for (const element of [header, timebar, card, map.getContainer().querySelector('.maplibregl-ctrl-bottom-right')]) {
+      if (!element) continue;
+      const r = element.getBoundingClientRect();
+      if (r.width && r.height) rects.push([r.left, r.top, r.right, r.bottom]);
+    }
+    panelRects = rects;
+    return rects;
+  }
 
   function fetchResorts() {
     if (resorts.length || resortsLoading || map.getZoom() < RESORT_ZOOM) return;
@@ -240,11 +253,7 @@ export function createMap({
   function layout() {
     if (!view) return;
     const { clientWidth: width, clientHeight: height } = container;
-    const taken = [];
-    for (const element of [header, timebar, card, map.getContainer().querySelector('.maplibregl-ctrl-bottom-right')]) {
-      const r = element.getBoundingClientRect();
-      if (r.width && r.height) taken.push([r.left, r.top, r.right, r.bottom]);
-    }
+    const taken = getPanelRects().slice();
     const free = (box) =>
       box[0] >= 0 && box[1] >= 0 && box[2] <= width && box[3] <= height && !taken.some((t) => overlaps(box, t));
     const shown = new Map();
@@ -453,7 +462,10 @@ export function createMap({
 
   map.once('style.load', addLayers);
   map.on('move', layout);
-  map.on('resize', layout);
+  map.on('resize', () => {
+    panelRects = null;
+    layout();
+  });
   map.on('moveend', () => {
     showing = null;
     fetchResorts();
@@ -461,6 +473,7 @@ export function createMap({
   // Pill widths depend on the web fonts.
   document.fonts.addEventListener('loadingdone', () => {
     widths.clear();
+    panelRects = null;
     layout();
   });
   map.on('click', (event) => {
@@ -546,6 +559,7 @@ export function createMap({
       view = next;
       units = getUnits();
       swapped = false;
+      panelRects = null;
       weather.setState(next);
       if (changed) refresh();
       // The panels may have resized even when the forecast did not.
@@ -565,6 +579,7 @@ export function createMap({
         node.className = 'map-pin';
         pin = new maplibregl.Marker({ element: node }).setLngLat([at.lon, at.lat]).addTo(map);
       }
+      panelRects = null;
       layout();
     },
 

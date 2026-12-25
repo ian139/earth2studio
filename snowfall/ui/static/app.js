@@ -27,7 +27,6 @@ import {
   loadExperimentalManifest,
   loadExperimentalTotals,
   loadResortForecast,
-  loadResorts,
   setExperimentalOn,
 } from './resorts.js';
 import { createSearch } from './search.js';
@@ -284,16 +283,32 @@ function restore() {
     openPlace(place, { focus: false });
   } else if (slug) {
     pendingResort = slug;
-    loadResorts()
-      .then((resorts) => {
+    loadResortForecast(slug)
+      .then(({ resort: r }) => {
         if (pendingResort !== slug) return;
         pendingResort = null;
-        const resort = resorts.find((r) => r.id === slug);
-        if (resort) openPlace(resort, { focus: false });
-        else syncUrl();
+        if (!r?.slug || !Number.isFinite(r.lat) || !Number.isFinite(r.lon)) {
+          syncUrl();
+          return;
+        }
+        openPlace(
+          {
+            id: r.slug,
+            name: r.name,
+            state: r.state,
+            lat: r.lat,
+            lon: r.lon,
+            elev_ft: r.mid_ft ?? r.base_ft,
+            score_region: r.score_region,
+            kind: 'resort',
+          },
+          { focus: false }
+        );
       })
       .catch((error) => {
-        console.warn('Resort list failed to load:', error);
+        console.warn('Resort forecast failed to load:', error);
+        if (pendingResort === slug) pendingResort = null;
+        syncUrl();
       });
   } else if (at && Math.abs(at[1]) <= 90 && Math.abs(at[2]) <= 180) {
     openPoint({ lat: Number(at[1]), lon: Number(at[2]) }, { move: true, focus: false });

@@ -39,6 +39,15 @@
     window.__maplibreReady = new Promise((resolve) => {
       window.__resolveMaplibre = resolve;
     });
+    const _rSlug = new URLSearchParams(location.search).get('r');
+    if (_rSlug && /^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(_rSlug)) {
+      window.__initialResort = {
+        slug: _rSlug,
+        promise: fetch(`/api/conus/resort/${encodeURIComponent(_rSlug)}`)
+          .then((r) => (r.ok ? r.json() : null))
+          .catch(() => null),
+      };
+    }
     const _ofmStyle = fetch('https://tiles.openfreemap.org/styles/positron')
       .then((r) => (r.ok ? r.json() : null))
       .catch(() => null);

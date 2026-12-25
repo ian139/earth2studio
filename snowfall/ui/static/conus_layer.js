@@ -28,7 +28,7 @@ export const CORRIDOR_IDS = [
 
 export const CORRIDOR_MIN_ZOOM = 6;
 /** A corridor is worth downloading once it covers this share of the view, or its middle. */
-const CORRIDOR_VIEW_SHARE = 0.12;
+const CORRIDOR_VIEW_SHARE = 0.30;
 
 const DEG = Math.PI / 180;
 const WEATHER_OPACITY = 0.78;
@@ -1245,17 +1245,28 @@ export class ConusTextureArrayLayer {
   _loadForView() {
     const needsPhase = this._needsPhase();
     const needsExtra = this._needsSnowExtra();
+    const zoomed = Boolean(this.map && this.map.getZoom() >= CORRIDOR_MIN_ZOOM);
+    if (zoomed) {
+      const viewBounds = this.map.getBounds();
+      const center = viewBounds.getCenter();
+      const matching = CORRIDOR_IDS.filter((id) => {
+        const entry = this.grids.get(id);
+        return entry && fillsView(entry.meta.bounds, viewBounds);
+      });
+      // Prioritize corridors containing the viewport center ahead of peripheral ones and conus.
+      matching.sort((a, b) => {
+        const ca = pointInBounds(this.grids.get(a).meta.bounds, center.lat, center.lng) ? 0 : 1;
+        const cb = pointInBounds(this.grids.get(b).meta.bounds, center.lat, center.lng) ? 0 : 1;
+        return ca - cb;
+      });
+      for (const id of matching) {
+        this.preloadGrid(id);
+        if (needsExtra) this.ensureSnowExtraLoaded(id);
+        if (needsPhase) this.ensurePhaseLoaded(id);
+      }
+    }
     if (needsExtra) this.ensureSnowExtraLoaded('conus');
     if (needsPhase) this.ensurePhaseLoaded('conus');
-    if (!this.map || this.map.getZoom() < CORRIDOR_MIN_ZOOM) return;
-    const viewBounds = this.map.getBounds();
-    for (const id of CORRIDOR_IDS) {
-      const entry = this.grids.get(id);
-      if (!entry || !fillsView(entry.meta.bounds, viewBounds)) continue;
-      this.preloadGrid(id);
-      if (needsExtra) this.ensureSnowExtraLoaded(id);
-      if (needsPhase) this.ensurePhaseLoaded(id);
-    }
   }
 
   setState(next) {

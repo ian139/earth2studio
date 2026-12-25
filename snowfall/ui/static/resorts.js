@@ -118,15 +118,26 @@ function toFrames({ steps, windows }) {
   });
 }
 
-/** Resolves to `{ initTime, frames }` for a resort. */
+/** Resolves to `{ initTime, frames, resort }` for a resort. */
 export function loadResortForecast(slug) {
   if (!forecasts.has(slug)) {
-    const forecast = fetch(`/api/conus/resort/${encodeURIComponent(slug)}`)
-      .then((response) => {
-        if (!response.ok) throw new Error(`HTTP ${response.status}`);
-        return response.json();
-      })
-      .then((data) => ({ initTime: Date.parse(data.init_time_utc), frames: toFrames(data) }));
+    const prefetched =
+      window.__initialResort?.slug === slug ? window.__initialResort.promise : null;
+    if (prefetched) window.__initialResort = null;
+    const source = prefetched
+      ? prefetched.then((data) => {
+          if (data) return data;
+          throw new Error('Prefetched resort missing');
+        })
+      : fetch(`/api/conus/resort/${encodeURIComponent(slug)}`).then((response) => {
+          if (!response.ok) throw new Error(`HTTP ${response.status}`);
+          return response.json();
+        });
+    const forecast = source.then((data) => ({
+      initTime: Date.parse(data.init_time_utc),
+      frames: toFrames(data),
+      resort: data.resort,
+    }));
     forecast.catch(() => forecasts.delete(slug));
     forecasts.set(slug, forecast);
   }
