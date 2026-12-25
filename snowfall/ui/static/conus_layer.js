@@ -194,6 +194,35 @@ function boundsIntersect(gridBounds, viewBounds) {
 }
 
 const UNPACK_WORKER_SRC = `
+function undoTdSd(bytes, offset, frames, hw, width) {
+  for (let t = 0; t < frames; t++) {
+    const tBase = offset + t * hw;
+    for (let y = 0; y < hw; y += width) {
+      const row = tBase + y;
+      let acc = 0;
+      for (let x = 0; x < width; x++) {
+        acc = (acc + bytes[row + x]) & 255;
+        bytes[row + x] = acc;
+      }
+    }
+    if (t > 0) {
+      const prevBase = tBase - hw;
+      for (let i = 0; i < hw; i++) {
+        bytes[tBase + i] = (bytes[tBase + i] + bytes[prevBase + i]) & 255;
+      }
+    }
+  }
+}
+function undoSd(bytes, offset, frames, hw, width) {
+  const end = offset + frames * hw;
+  for (let row = offset; row < end; row += width) {
+    let acc = 0;
+    for (let x = 0; x < width; x++) {
+      acc = (acc + bytes[row + x]) & 255;
+      bytes[row + x] = acc;
+    }
+  }
+}
 self.onmessage = async (ev) => {
   const { id, buffer, packing, frames, height, width } = ev.data;
   try {
@@ -203,40 +232,47 @@ self.onmessage = async (ev) => {
       const stream = new Blob([bytes]).stream().pipeThrough(ds);
       bytes = new Uint8Array(await new Response(stream).arrayBuffer());
     }
-    if (packing === 'planar_td_sd_v3') {
-      const hw = height * width;
-      const plane = frames * hw;
-      for (let c = 0; c < 4; c++) {
-        const cBase = c * plane;
-        for (let t = 0; t < frames; t++) {
-          const tBase = cBase + t * hw;
-          for (let y = 0; y < height; y++) {
-            const row = tBase + y * width;
-            let acc = 0;
-            for (let x = 0; x < width; x++) {
-              acc = (acc + bytes[row + x]) & 255;
-              bytes[row + x] = acc;
-            }
-          }
-          if (t > 0) {
-            const prevBase = tBase - hw;
-            for (let i = 0; i < hw; i++) {
-              bytes[tBase + i] = (bytes[tBase + i] + bytes[prevBase + i]) & 255;
-            }
-          }
-        }
+    const hw = height * width;
+    const plane = frames * hw;
+    if (packing === 'planar_td_sd_1ch') {
+      undoTdSd(bytes, 0, frames, hw, width);
+      self.postMessage({ id, buffer: bytes.buffer }, [bytes.buffer]);
+      return;
+    }
+    if (packing === 'gust_v1') {
+      undoSd(bytes, 0, frames, hw, width);
+      self.postMessage({ id, buffer: bytes.buffer }, [bytes.buffer]);
+      return;
+    }
+    if (packing === 'snow_extra_v1' || packing === 'phase_map_v1') {
+      if (packing === 'snow_extra_v1') {
+        undoTdSd(bytes, 0, frames, hw, width);
+        undoTdSd(bytes, plane, frames, hw, width);
+        undoSd(bytes, plane * 2, frames, hw, width);
+      } else {
+        undoSd(bytes, 0, frames, hw, width);
+        undoSd(bytes, plane, frames, hw, width);
+        // channel 2 (ptype) is stored raw.
       }
       const out = new Uint8Array(plane * 4);
-      for (let t = 0; t < frames; t++) {
-        const tOff = t * hw;
-        for (let i = 0; i < hw; i++) {
-          const src = tOff + i;
-          const dst = src * 4;
-          out[dst] = bytes[src];
-          out[dst + 1] = bytes[plane + src];
-          out[dst + 2] = bytes[plane * 2 + src];
-          out[dst + 3] = bytes[plane * 3 + src];
-        }
+      for (let i = 0; i < plane; i++) {
+        const dst = i * 4;
+        out[dst] = bytes[i];
+        out[dst + 1] = bytes[plane + i];
+        out[dst + 2] = bytes[plane * 2 + i];
+      }
+      self.postMessage({ id, buffer: out.buffer }, [out.buffer]);
+      return;
+    }
+    if (packing === 'planar_td_sd_v3') {
+      for (let c = 0; c < 4; c++) undoTdSd(bytes, c * plane, frames, hw, width);
+      const out = new Uint8Array(plane * 4);
+      for (let i = 0; i < plane; i++) {
+        const dst = i * 4;
+        out[dst] = bytes[i];
+        out[dst + 1] = bytes[plane + i];
+        out[dst + 2] = bytes[plane * 2 + i];
+        out[dst + 3] = bytes[plane * 3 + i];
       }
       self.postMessage({ id, buffer: out.buffer }, [out.buffer]);
       return;
@@ -282,40 +318,48 @@ function getUnpackWorker() {
   return _unpackWorker;
 }
 
-function decodePlanarTdSdMain(bytes, frames, height, width) {
-  const hw = height * width;
-  const plane = frames * hw;
-  for (let c = 0; c < 4; c++) {
-    const cBase = c * plane;
-    for (let t = 0; t < frames; t++) {
-      const tBase = cBase + t * hw;
-      for (let y = 0; y < height; y++) {
-        const row = tBase + y * width;
-        let acc = 0;
-        for (let x = 0; x < width; x++) {
-          acc = (acc + bytes[row + x]) & 255;
-          bytes[row + x] = acc;
-        }
+function undoTdSdMain(bytes, offset, frames, hw, width) {
+  for (let t = 0; t < frames; t++) {
+    const tBase = offset + t * hw;
+    for (let y = 0; y < hw; y += width) {
+      const row = tBase + y;
+      let acc = 0;
+      for (let x = 0; x < width; x++) {
+        acc = (acc + bytes[row + x]) & 255;
+        bytes[row + x] = acc;
       }
-      if (t > 0) {
-        const prevBase = tBase - hw;
-        for (let i = 0; i < hw; i++) {
-          bytes[tBase + i] = (bytes[tBase + i] + bytes[prevBase + i]) & 255;
-        }
+    }
+    if (t > 0) {
+      const prevBase = tBase - hw;
+      for (let i = 0; i < hw; i++) {
+        bytes[tBase + i] = (bytes[tBase + i] + bytes[prevBase + i]) & 255;
       }
     }
   }
-  const out = new Uint8Array(plane * 4);
-  for (let t = 0; t < frames; t++) {
-    const tOff = t * hw;
-    for (let i = 0; i < hw; i++) {
-      const src = tOff + i;
-      const dst = src * 4;
-      out[dst] = bytes[src];
-      out[dst + 1] = bytes[plane + src];
-      out[dst + 2] = bytes[plane * 2 + src];
-      out[dst + 3] = bytes[plane * 3 + src];
+}
+
+function undoSdMain(bytes, offset, frames, hw, width) {
+  const end = offset + frames * hw;
+  for (let row = offset; row < end; row += width) {
+    let acc = 0;
+    for (let x = 0; x < width; x++) {
+      acc = (acc + bytes[row + x]) & 255;
+      bytes[row + x] = acc;
     }
+  }
+}
+
+function decodePlanarTdSdMain(bytes, frames, height, width) {
+  const hw = height * width;
+  const plane = frames * hw;
+  for (let c = 0; c < 4; c++) undoTdSdMain(bytes, c * plane, frames, hw, width);
+  const out = new Uint8Array(plane * 4);
+  for (let i = 0; i < plane; i++) {
+    const dst = i * 4;
+    out[dst] = bytes[i];
+    out[dst + 1] = bytes[plane + i];
+    out[dst + 2] = bytes[plane * 2 + i];
+    out[dst + 3] = bytes[plane * 3 + i];
   }
   return out;
 }
@@ -335,9 +379,44 @@ async function unpackBuffer(buffer, packing, frames, height, width) {
     const stream = new Blob([bytes]).stream().pipeThrough(ds);
     bytes = new Uint8Array(await new Response(stream).arrayBuffer());
   }
+  const hw = height * width;
+  const plane = frames * hw;
+  if (packing === 'planar_td_sd_1ch') {
+    undoTdSdMain(bytes, 0, frames, hw, width);
+    return bytes;
+  }
+  if (packing === 'gust_v1') {
+    undoSdMain(bytes, 0, frames, hw, width);
+    return bytes;
+  }
+  if (packing === 'snow_extra_v1' || packing === 'phase_map_v1') {
+    if (packing === 'snow_extra_v1') {
+      undoTdSdMain(bytes, 0, frames, hw, width);
+      undoTdSdMain(bytes, plane, frames, hw, width);
+      undoSdMain(bytes, plane * 2, frames, hw, width);
+    } else {
+      undoSdMain(bytes, 0, frames, hw, width);
+      undoSdMain(bytes, plane, frames, hw, width);
+    }
+    const out = new Uint8Array(plane * 4);
+    for (let i = 0; i < plane; i++) {
+      const dst = i * 4;
+      out[dst] = bytes[i];
+      out[dst + 1] = bytes[plane + i];
+      out[dst + 2] = bytes[plane * 2 + i];
+    }
+    return out;
+  }
   if (packing === 'planar_td_sd_v3') return decodePlanarTdSdMain(bytes, frames, height, width);
   return bytes;
 }
+
+const LAYER_PACKING = {
+  snow_p50: 'planar_td_sd_1ch',
+  snow_extra: 'snow_extra_v1',
+  phase_map: 'phase_map_v1',
+  gust: 'gust_v1',
+};
 
 /** A grid file of the forecast `manifest` describes, unpacked. `grid_url` names a forecast served elsewhere. */
 async function fetchLayerBlob(manifest, gridId, layerName) {
@@ -346,15 +425,15 @@ async function fetchLayerBlob(manifest, gridId, layerName) {
   const url = `${manifest.grid_url ?? '/api/conus/grid'}/${encodeURIComponent(gridId)}/${encodeURIComponent(layerName)}.bin${qs}`;
   // The page asks for the normal forecast's overview grid before this module runs.
   const prefetched =
-    !manifest.grid_url && gridId === 'conus' && layerName === 'snow_qpf' && window.__conusSnowQpf
+    !manifest.grid_url && gridId === 'conus' && (layerName === 'snow_qpf' || layerName === 'snow_p50') && window.__conusSnowQpf
       ? window.__conusSnowQpf
       : null;
-  if (prefetched) window.__conusSnowQpf = null;
   let buffer = null;
   if (prefetched) {
+    window.__conusSnowQpf = null;
     const resolved = await prefetched;
     if (resolved && resolved.layer === layerName) buffer = resolved.buf;
-    else if (resolved instanceof ArrayBuffer) buffer = resolved;
+    else if (resolved instanceof ArrayBuffer && layerName === 'snow_qpf') buffer = resolved;
   }
   if (!buffer) {
     const response = await fetch(url);
@@ -362,7 +441,8 @@ async function fetchLayerBlob(manifest, gridId, layerName) {
     buffer = await response.arrayBuffer();
   }
   const { frames, height, width } = manifest.grids[gridId];
-  return unpackBuffer(buffer, manifest.packing || '', frames, height, width);
+  const packing = LAYER_PACKING[layerName] ?? (manifest.packing || '');
+  return unpackBuffer(buffer, packing, frames, height, width);
 }
 
 /* -------------------------------------------------------------------------- */
@@ -399,7 +479,7 @@ vec4 decodeSnowQpf(vec4 s) {
 vec4 decodePhaseEnv(vec4 p) {
   return vec4(
     p.r * 255.0 * 60.0,
-    p.g * 30.0,
+    p.g * u_slrMax,
     p.b,
     p.a * 255.0 * 0.5
   );
@@ -469,10 +549,14 @@ precision highp sampler2DArray;
 out vec4 fragColor;
 
 uniform sampler2DArray u_snowTex;
+uniform sampler2DArray u_snowP50Tex;
 uniform sampler2DArray u_phaseTex;
 uniform float u_frame;
 uniform float u_maxFrame;
 uniform float u_snowMax;
+uniform float u_slrMax;
+uniform int u_hasFastSnow;
+uniform int u_hasSnowExtra;
 uniform vec2 u_gridSize;
 uniform float u_yNorth;
 uniform float u_mercSpan;
@@ -491,16 +575,28 @@ varying vec2 v_uv;
 
 ${SHARED_COLOR_FUNCTIONS}
 
+vec4 fetchSnowTexel(ivec3 coord) {
+  if (u_hasFastSnow == 1) {
+    float r = texelFetch(u_snowP50Tex, coord, 0).r;
+    if (u_hasSnowExtra == 1) {
+      vec3 e = texelFetch(u_snowTex, coord, 0).rgb;
+      return decodeSnowQpf(vec4(r, e.r, e.g, e.b));
+    }
+    return vec4(u_snowMax * r * r, 0.0, 0.0, 0.0);
+  }
+  return decodeSnowQpf(texelFetch(u_snowTex, coord, 0));
+}
+
 vec4 sampleSnowSlice(vec2 uv, int slice) {
   vec2 maxIdx = max(vec2(0.0), u_gridSize - 1.0);
   vec2 pos = clamp(uv * maxIdx, vec2(0.0), maxIdx);
   ivec2 p0 = ivec2(floor(pos));
   ivec2 p1 = min(p0 + ivec2(1), ivec2(maxIdx));
   vec2 t = pos - vec2(p0);
-  vec4 c00 = decodeSnowQpf(texelFetch(u_snowTex, ivec3(p0.x, p0.y, slice), 0));
-  vec4 c10 = decodeSnowQpf(texelFetch(u_snowTex, ivec3(p1.x, p0.y, slice), 0));
-  vec4 c01 = decodeSnowQpf(texelFetch(u_snowTex, ivec3(p0.x, p1.y, slice), 0));
-  vec4 c11 = decodeSnowQpf(texelFetch(u_snowTex, ivec3(p1.x, p1.y, slice), 0));
+  vec4 c00 = fetchSnowTexel(ivec3(p0.x, p0.y, slice));
+  vec4 c10 = fetchSnowTexel(ivec3(p1.x, p0.y, slice));
+  vec4 c01 = fetchSnowTexel(ivec3(p0.x, p1.y, slice));
+  vec4 c11 = fetchSnowTexel(ivec3(p1.x, p1.y, slice));
   return mix(mix(c00, c10, t.x), mix(c01, c11, t.x), t.y);
 }
 
@@ -596,6 +692,7 @@ uniform sampler2D u_phase1;
 uniform float u_frame;
 uniform float u_frameFrac;
 uniform float u_snowMax;
+uniform float u_slrMax;
 uniform vec2 u_gridSize;
 uniform float u_yNorth;
 uniform float u_mercSpan;
@@ -767,7 +864,14 @@ function sampleGridFrame(entry, frameIdx, x0, y0, x1, y1, tx, ty, nx, ny, snowMa
   const w11 = tx * ty;
 
   const sb = entry.snowBuf;
+  const sp = entry.snowP50Buf;
+  const se = entry.snowExtraBuf;
   const pb = entry.phaseBuf;
+  const gb = entry.gustBuf;
+  const pixelIdx = frameIdx * (width * height) + y0 * width + x0;
+  const p10i = frameIdx * (width * height) + y0 * width + x1;
+  const p01i = frameIdx * (width * height) + y1 * width + x0;
+  const p11i = frameIdx * (width * height) + y1 * width + x1;
 
   // Decode snow_qpf before interpolating so squared curves stay accurate.
   const sq = (byte, max) => {
@@ -775,26 +879,59 @@ function sampleGridFrame(entry, frameIdx, x0, y0, x1, y1, tx, ty, nx, ny, snowMa
     return max * n * n;
   };
 
-  const p50 =
-    w00 * sq(sb[i00], snowMax) +
-    w10 * sq(sb[i10], snowMax) +
-    w01 * sq(sb[i01], snowMax) +
-    w11 * sq(sb[i11], snowMax);
-  const p90 =
-    w00 * sq(sb[i00 + 1], snowMax) +
-    w10 * sq(sb[i10 + 1], snowMax) +
-    w01 * sq(sb[i01 + 1], snowMax) +
-    w11 * sq(sb[i11 + 1], snowMax);
-  const p10 =
-    w00 * sq(sb[i00 + 2], snowMax) +
-    w10 * sq(sb[i10 + 2], snowMax) +
-    w01 * sq(sb[i01 + 2], snowMax) +
-    w11 * sq(sb[i11 + 2], snowMax);
-  const qpf =
-    w00 * sq(sb[i00 + 3], 16) +
-    w10 * sq(sb[i10 + 3], 16) +
-    w01 * sq(sb[i01 + 3], 16) +
-    w11 * sq(sb[i11 + 3], 16);
+  let p50 = 0;
+  let p90 = 0;
+  let p10 = 0;
+  let qpf = 0;
+  if (sb) {
+    p50 =
+      w00 * sq(sb[i00], snowMax) +
+      w10 * sq(sb[i10], snowMax) +
+      w01 * sq(sb[i01], snowMax) +
+      w11 * sq(sb[i11], snowMax);
+    p90 =
+      w00 * sq(sb[i00 + 1], snowMax) +
+      w10 * sq(sb[i10 + 1], snowMax) +
+      w01 * sq(sb[i01 + 1], snowMax) +
+      w11 * sq(sb[i11 + 1], snowMax);
+    p10 =
+      w00 * sq(sb[i00 + 2], snowMax) +
+      w10 * sq(sb[i10 + 2], snowMax) +
+      w01 * sq(sb[i01 + 2], snowMax) +
+      w11 * sq(sb[i11 + 2], snowMax);
+    qpf =
+      w00 * sq(sb[i00 + 3], 16) +
+      w10 * sq(sb[i10 + 3], 16) +
+      w01 * sq(sb[i01 + 3], 16) +
+      w11 * sq(sb[i11 + 3], 16);
+  } else {
+    if (sp) {
+      p50 =
+        w00 * sq(sp[pixelIdx], snowMax) +
+        w10 * sq(sp[p10i], snowMax) +
+        w01 * sq(sp[p01i], snowMax) +
+        w11 * sq(sp[p11i], snowMax);
+      p90 = p50;
+      p10 = p50;
+    }
+    if (se) {
+      p90 =
+        w00 * sq(se[i00], snowMax) +
+        w10 * sq(se[i10], snowMax) +
+        w01 * sq(se[i01], snowMax) +
+        w11 * sq(se[i11], snowMax);
+      p10 =
+        w00 * sq(se[i00 + 1], snowMax) +
+        w10 * sq(se[i10 + 1], snowMax) +
+        w01 * sq(se[i01 + 1], snowMax) +
+        w11 * sq(se[i11 + 1], snowMax);
+      qpf =
+        w00 * sq(se[i00 + 2], 16) +
+        w10 * sq(se[i10 + 2], 16) +
+        w01 * sq(se[i01 + 2], 16) +
+        w11 * sq(se[i11 + 2], 16);
+    }
+  }
 
   if (!pb) {
     return { p10, p50, p90, qpf, snowLevel: NaN, slr: 0, ptype: 'none', gust: 0 };
@@ -808,16 +945,20 @@ function sampleGridFrame(entry, frameIdx, x0, y0, x1, y1, tx, ty, nx, ny, snowMa
     slW += w;
   }
   const snowLevel = slW > 0 ? (slSum / slW) * 60 : NaN;
+  const slrScale = entry.isPhaseMap ? 1.0 : 30 * INV_255;
   const slr =
-    (w00 * pb[i00 + 1] + w10 * pb[i10 + 1] + w01 * pb[i01 + 1] + w11 * pb[i11 + 1]) * (30 * INV_255);
-  const gust =
-    (w00 * pb[i00 + 3] + w10 * pb[i10 + 3] + w01 * pb[i01 + 3] + w11 * pb[i11 + 3]) * 0.5;
+    (w00 * pb[i00 + 1] + w10 * pb[i10 + 1] + w01 * pb[i01 + 1] + w11 * pb[i11 + 1]) * slrScale;
+  const gust = entry.isPhaseMap
+    ? gb
+      ? w00 * gb[pixelIdx] + w10 * gb[p10i] + w01 * gb[p01i] + w11 * gb[p11i]
+      : 0
+    : (w00 * pb[i00 + 3] + w10 * pb[i10 + 3] + w01 * pb[i01 + 3] + w11 * pb[i11 + 3]) * 0.5;
   const ptype = decodePtypeByte(pb[base + ny * rowStride + nx * 4 + 2]);
 
   return { p10, p50, p90, qpf, snowLevel, slr, ptype, gust };
 }
 
-const TEXTURE_KEYS = ['snowTex', 'phaseTex', 'snowTex0', 'snowTex1', 'snowPrevTex0', 'snowPrevTex1', 'phaseTex0', 'phaseTex1'];
+const TEXTURE_KEYS = ['snowTex', 'snowP50Tex', 'phaseTex', 'snowTex0', 'snowTex1', 'snowPrevTex0', 'snowPrevTex1', 'phaseTex0', 'phaseTex1'];
 
 /* -------------------------------------------------------------------------- */
 /* Layer                                                                      */
@@ -849,6 +990,11 @@ export class ConusTextureArrayLayer {
       frame: 0,
     };
 
+    const fastLayers = Array.isArray(manifest?.fast_layers) ? manifest.fast_layers : [];
+    this.hasFastSnow = fastLayers.includes('snow_p50') && fastLayers.includes('snow_extra');
+    this.hasPhaseMap = fastLayers.includes('phase_map');
+    this.hasGustLayer = fastLayers.includes('gust');
+
     /** Map<gridId, entry> */
     this.grids = new Map();
     for (const [gridId, meta] of Object.entries(manifest?.grids ?? {})) {
@@ -857,19 +1003,27 @@ export class ConusTextureArrayLayer {
         meta,
         quad: buildQuad(meta.bounds),
         isCorridor: gridId !== 'conus',
+        isPhaseMap: false,
         status: 'idle', // idle | loading | ready | error
+        extraStatus: 'idle', // idle | loading | ready | error
         phaseStatus: 'idle', // idle | loading | ready | error
+        gustStatus: 'idle', // idle | loading | ready | error
         phaseFailures: 0,
         phaseFailedAt: 0,
         phaseRetry: null,
         snowBuf: null,
+        snowP50Buf: null,
+        snowExtraBuf: null,
         phaseBuf: null,
+        gustBuf: null,
         uploaded: false,
+        extraUploaded: false,
         phaseUploaded: false,
-        /** Settles to whether snow_qpf arrived. */
+        /** Settles to whether snow_qpf or snow_p50 arrived. */
         request: null,
         // WebGL2 TEXTURE_2D_ARRAY handles
         snowTex: null,
+        snowP50Tex: null,
         phaseTex: null,
         // WebGL1 fallback 2D slice handles
         snowTex0: null,
@@ -945,6 +1099,7 @@ export class ConusTextureArrayLayer {
   _forgetTextures(entry) {
     for (const key of TEXTURE_KEYS) entry[key] = null;
     entry.uploaded = false;
+    entry.extraUploaded = false;
     entry.phaseUploaded = false;
     entry.uploadedSlice0 = -1;
     entry.uploadedSlice1 = -1;
@@ -956,20 +1111,32 @@ export class ConusTextureArrayLayer {
     return mode === 'precip' || mode === 'snowlevel' || mode === 'slr';
   }
 
+  _needsSnowExtra(mode = this.state.mode, percentile = this.state.percentile) {
+    return mode === 'prob6' || mode === 'precip' || (mode === 'snowfall' && percentile !== 'p50');
+  }
+
+  _useFastSnow() {
+    return this.hasFastSnow && this.webgl2 && !this.manifest?.grid_url;
+  }
+
   /** Fetch a grid's snow once; resolves to whether it can be drawn. */
   preloadGrid(gridId) {
     const entry = this.grids.get(gridId);
     if (!entry) return Promise.resolve(false);
     if (entry.status !== 'idle') return entry.request;
     entry.status = 'loading';
+    const useFast = this._useFastSnow();
+    const layerName = useFast ? 'snow_p50' : 'snow_qpf';
 
-    entry.request = fetchLayerBlob(this.manifest, gridId, 'snow_qpf')
+    entry.request = fetchLayerBlob(this.manifest, gridId, layerName)
       .then((data) => {
-        entry.snowBuf = data;
+        if (useFast) entry.snowP50Buf = data;
+        else entry.snowBuf = data;
         entry.status = 'ready';
         entry.uploaded = false;
         this.onGridLoaded();
         this.map?.triggerRepaint();
+        if (useFast && this._needsSnowExtra()) this.ensureSnowExtraLoaded(gridId);
         if (this._needsPhase()) this.ensurePhaseLoaded(gridId);
         return true;
       })
@@ -982,6 +1149,40 @@ export class ConusTextureArrayLayer {
     return entry.request;
   }
 
+  ensureSnowExtraLoaded(gridId) {
+    const entry = this.grids.get(gridId);
+    if (!entry || !this._useFastSnow() || entry.extraStatus === 'loading' || entry.extraStatus === 'ready') return;
+    entry.extraStatus = 'loading';
+    fetchLayerBlob(this.manifest, gridId, 'snow_extra')
+      .then((data) => {
+        entry.snowExtraBuf = data;
+        entry.extraStatus = 'ready';
+        entry.extraUploaded = false;
+        this.onGridLoaded();
+        this.map?.triggerRepaint();
+      })
+      .catch((error) => {
+        console.warn(`CONUS snow_extra "${gridId}" failed to load:`, error);
+        entry.extraStatus = 'error';
+      });
+  }
+
+  ensureGustLoaded(gridId) {
+    const entry = this.grids.get(gridId);
+    if (!entry || !this.hasGustLayer || entry.gustStatus === 'loading' || entry.gustStatus === 'ready') return;
+    entry.gustStatus = 'loading';
+    fetchLayerBlob(this.manifest, gridId, 'gust')
+      .then((data) => {
+        entry.gustBuf = data;
+        entry.gustStatus = 'ready';
+        this.onGridLoaded();
+      })
+      .catch((error) => {
+        console.warn(`CONUS gust "${gridId}" failed to load:`, error);
+        entry.gustStatus = 'error';
+      });
+  }
+
   ensurePhaseLoaded(gridId) {
     const entry = this.grids.get(gridId);
     if (!entry || entry.phaseStatus === 'loading' || entry.phaseStatus === 'ready') return;
@@ -992,9 +1193,12 @@ export class ConusTextureArrayLayer {
     clearTimeout(entry.phaseRetry);
     entry.phaseStatus = 'loading';
     this._reportPhaseState();
-    fetchLayerBlob(this.manifest, gridId, 'phase_env')
+    const usePhaseMap = this.hasPhaseMap && !this.manifest?.grid_url;
+    const layerName = usePhaseMap ? 'phase_map' : 'phase_env';
+    fetchLayerBlob(this.manifest, gridId, layerName)
       .then((data) => {
         entry.phaseBuf = data;
+        entry.isPhaseMap = usePhaseMap;
         entry.phaseStatus = 'ready';
         entry.phaseUploaded = false;
         entry.uploadedSlice0 = -1;
@@ -1004,7 +1208,7 @@ export class ConusTextureArrayLayer {
         this.map?.triggerRepaint();
       })
       .catch((error) => {
-        console.warn(`CONUS phase_env "${gridId}" failed to load:`, error);
+        console.warn(`CONUS ${layerName} "${gridId}" failed to load:`, error);
         entry.phaseStatus = 'error';
         entry.phaseFailedAt = Date.now();
         const delay = Math.min(30_000, 2000 * 2 ** entry.phaseFailures++);
@@ -1040,6 +1244,8 @@ export class ConusTextureArrayLayer {
   /** Fetch what the current view and layer need beyond the CONUS snow grid. */
   _loadForView() {
     const needsPhase = this._needsPhase();
+    const needsExtra = this._needsSnowExtra();
+    if (needsExtra) this.ensureSnowExtraLoaded('conus');
     if (needsPhase) this.ensurePhaseLoaded('conus');
     if (!this.map || this.map.getZoom() < CORRIDOR_MIN_ZOOM) return;
     const viewBounds = this.map.getBounds();
@@ -1047,16 +1253,22 @@ export class ConusTextureArrayLayer {
       const entry = this.grids.get(id);
       if (!entry || !fillsView(entry.meta.bounds, viewBounds)) continue;
       this.preloadGrid(id);
+      if (needsExtra) this.ensureSnowExtraLoaded(id);
       if (needsPhase) this.ensurePhaseLoaded(id);
     }
   }
 
   setState(next) {
+    let load = false;
     if (next.mode !== undefined && next.mode !== this.state.mode) {
       this.state.mode = next.mode;
-      this._loadForView();
+      load = true;
     }
-    if (next.percentile !== undefined) this.state.percentile = next.percentile;
+    if (next.percentile !== undefined && next.percentile !== this.state.percentile) {
+      this.state.percentile = next.percentile;
+      load = true;
+    }
+    if (load) this._loadForView();
     if (next.frame !== undefined) this.state.frame = Math.max(0, next.frame);
     this.map?.triggerRepaint();
   }
@@ -1066,7 +1278,7 @@ export class ConusTextureArrayLayer {
     let best = null;
     let bestScore = -1;
     for (const entry of this.grids.values()) {
-      if (entry.status !== 'ready' || !entry.snowBuf) continue;
+      if (entry.status !== 'ready' || (!entry.snowBuf && !entry.snowP50Buf)) continue;
       if (requirePhase && !entry.phaseBuf) continue;
       if (!pointInBounds(entry.meta.bounds, lat, lon)) continue;
       const [[south, west], [north, east]] = entry.meta.bounds;
@@ -1111,8 +1323,10 @@ export class ConusTextureArrayLayer {
   samplePoint(lat, lon) {
     const entry = this._pickGrid(lat, lon, false);
     if (!entry) return null;
+    if (!entry.snowBuf && !entry.snowExtraBuf) this.ensureSnowExtraLoaded(entry.id);
     const phaseReady = entry.phaseBuf !== null;
     if (!phaseReady) this.ensurePhaseLoaded(entry.id);
+    else if (entry.isPhaseMap && !entry.gustBuf) this.ensureGustLoaded(entry.id);
     const { frames } = entry.meta;
     const leads = this.manifest?.lead_hours ?? [];
     const validTimes = this.manifest?.valid_times_utc ?? [];
@@ -1178,20 +1392,21 @@ export class ConusTextureArrayLayer {
   _uploadWebGL2(gl, entry) {
     const { width, height, frames } = entry.meta;
     const expected = width * height * frames * 4;
+    const expected1 = width * height * frames;
 
-    const makeArrayTex = (data, filter, texW = width, texH = height, texF = frames) => {
+    const makeArrayTex = (data, filter, texW = width, texH = height, texF = frames, isRed = false) => {
       const tex = gl.createTexture();
       gl.bindTexture(gl.TEXTURE_2D_ARRAY, tex);
       gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
       gl.texImage3D(
         gl.TEXTURE_2D_ARRAY,
         0,
-        gl.RGBA8,
+        isRed ? gl.R8 : gl.RGBA8,
         texW,
         texH,
         texF,
         0,
-        gl.RGBA,
+        isRed ? gl.RED : gl.RGBA,
         gl.UNSIGNED_BYTE,
         data
       );
@@ -1205,7 +1420,14 @@ export class ConusTextureArrayLayer {
       return tex;
     };
 
-    if (!entry.uploaded && entry.snowBuf) {
+    if (!entry.uploaded && entry.snowP50Buf) {
+      if (entry.snowP50Buf.byteLength < expected1) {
+        throw new Error(`Grid "${entry.id}" snow_p50 truncated: expected ${expected1} bytes`);
+      }
+      if (entry.snowP50Tex) gl.deleteTexture(entry.snowP50Tex);
+      entry.snowP50Tex = makeArrayTex(entry.snowP50Buf, gl.NEAREST, width, height, frames, true);
+      entry.uploaded = true;
+    } else if (!entry.uploaded && entry.snowBuf) {
       if (entry.snowBuf.byteLength < expected) {
         throw new Error(`Grid "${entry.id}" snow_qpf truncated: expected ${expected} bytes`);
       }
@@ -1213,12 +1435,26 @@ export class ConusTextureArrayLayer {
       entry.snowTex = makeArrayTex(entry.snowBuf, gl.NEAREST);
       entry.uploaded = true;
     }
+    if (!entry.snowP50Tex) {
+      entry.snowP50Tex = makeArrayTex(new Uint8Array([0]), gl.NEAREST, 1, 1, 1, true);
+    }
+    if (!entry.extraUploaded && entry.snowExtraBuf) {
+      if (entry.snowExtraBuf.byteLength < expected) {
+        throw new Error(`Grid "${entry.id}" snow_extra truncated: expected ${expected} bytes`);
+      }
+      if (entry.snowTex) gl.deleteTexture(entry.snowTex);
+      entry.snowTex = makeArrayTex(entry.snowExtraBuf, gl.NEAREST);
+      entry.extraUploaded = true;
+    }
+    if (!entry.snowTex) {
+      entry.snowTex = makeArrayTex(new Uint8Array([0, 0, 0, 0]), gl.NEAREST, 1, 1, 1);
+    }
     if (!entry.phaseTex) {
       entry.phaseTex = makeArrayTex(new Uint8Array([255, 0, 0, 0]), gl.LINEAR, 1, 1, 1);
     }
     if (!entry.phaseUploaded && entry.phaseBuf) {
       if (entry.phaseBuf.byteLength < expected) {
-        throw new Error(`Grid "${entry.id}" phase_env truncated: expected ${expected} bytes`);
+        throw new Error(`Grid "${entry.id}" phase truncated: expected ${expected} bytes`);
       }
       if (entry.phaseTex) gl.deleteTexture(entry.phaseTex);
       entry.phaseTex = makeArrayTex(entry.phaseBuf, gl.LINEAR);
@@ -1292,13 +1528,26 @@ export class ConusTextureArrayLayer {
     const frame = Math.min(maxFrame, Math.max(0, this.state.frame));
 
     if (this.webgl2) {
-      if (!entry.uploaded || (!entry.phaseUploaded && entry.phaseBuf)) this._uploadWebGL2(gl, entry);
+      if (
+        !entry.uploaded ||
+        (!entry.extraUploaded && entry.snowExtraBuf) ||
+        (!entry.phaseUploaded && entry.phaseBuf)
+      ) {
+        this._uploadWebGL2(gl, entry);
+      }
       gl.activeTexture(gl.TEXTURE0);
       gl.bindTexture(gl.TEXTURE_2D_ARRAY, entry.snowTex);
       gl.uniform1i(u.u_snowTex, 0);
       gl.activeTexture(gl.TEXTURE1);
       gl.bindTexture(gl.TEXTURE_2D_ARRAY, entry.phaseTex);
       gl.uniform1i(u.u_phaseTex, 1);
+      if (u.u_snowP50Tex != null) {
+        gl.activeTexture(gl.TEXTURE2);
+        gl.bindTexture(gl.TEXTURE_2D_ARRAY, entry.snowP50Tex);
+        gl.uniform1i(u.u_snowP50Tex, 2);
+      }
+      if (u.u_hasFastSnow != null) gl.uniform1i(u.u_hasFastSnow, entry.snowP50Buf ? 1 : 0);
+      if (u.u_hasSnowExtra != null) gl.uniform1i(u.u_hasSnowExtra, entry.snowExtraBuf ? 1 : 0);
       gl.uniform1f(u.u_frame, frame);
       gl.uniform1f(u.u_maxFrame, maxFrame);
     } else {
@@ -1331,6 +1580,7 @@ export class ConusTextureArrayLayer {
     }
 
     gl.uniform1f(u.u_snowMax, this.manifest?.snow_max_in ?? 96.0);
+    if (u.u_slrMax != null) gl.uniform1f(u.u_slrMax, entry.isPhaseMap ? 255.0 : 30.0);
     gl.uniform2f(u.u_gridSize, entry.meta.width, entry.meta.height);
 
     const q = entry.quad;
@@ -1380,9 +1630,13 @@ export class ConusTextureArrayLayer {
     gl.enable(gl.BLEND);
     gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
 
-    // A layer drawn from phase_env shows only the grids that have it: anything else would be wrong colors.
+    // A layer drawn from phase_env/phase_map or snow_extra shows only the grids that have it.
     const needsPhase = this._needsPhase();
-    const drawable = (entry) => entry?.status === 'ready' && (!needsPhase || entry.phaseBuf !== null);
+    const needsExtra = this._needsSnowExtra();
+    const drawable = (entry) =>
+      entry?.status === 'ready' &&
+      (!needsPhase || entry.phaseBuf !== null) &&
+      (!needsExtra || entry.snowBuf !== null || entry.snowExtraBuf !== null);
     const activeCorridors = [];
     if (this.map && this.map.getZoom() >= CORRIDOR_MIN_ZOOM) {
       const viewBounds = this.map.getBounds();

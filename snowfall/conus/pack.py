@@ -17,6 +17,7 @@ from snowfall.conus.nbm_ingest import ConusCycleData
 from snowfall.conus.regions import DEFAULT_LAYERS
 
 PACKING_V3 = "planar_td_sd_v3"
+FAST_LAYERS: tuple[str, ...] = ("snow_p50", "snow_extra", "phase_map", "gust")
 SNOW_MAX_IN = 96.0
 QPF_MAX_IN = 16.0
 SNOW_LEVEL_STEP_FT = 60.0
@@ -181,6 +182,126 @@ def decode_planar_td_sd(
     return np.ascontiguousarray(planar.transpose(1, 2, 3, 0))
 
 
+def _delta_spatial_x(arr: np.ndarray) -> np.ndarray:
+    out = arr.copy()
+    if out.shape[-1] > 1:
+        out[..., 1:] = np.subtract(arr[..., 1:], arr[..., :-1], dtype=np.uint8)
+    return out
+
+
+def _delta_temporal_then_spatial(arr: np.ndarray) -> np.ndarray:
+    td = arr.copy()
+    if arr.shape[0] > 1:
+        td[1:] = np.subtract(arr[1:], arr[:-1], dtype=np.uint8)
+    return _delta_spatial_x(td)
+
+
+def encode_snow_p50(snow_qpf_rgba: np.ndarray) -> bytes:
+    """Pack channel 0 (``snow_p50``) as ``(T, H, W)`` uint8 with temporal+spatial delta."""
+    arr = np.asarray(snow_qpf_rgba, dtype=np.uint8)
+    if arr.ndim != 4 or arr.shape[3] != 4:
+        raise ValueError(f"Expected (T, H, W, 4) uint8 array, got shape {arr.shape}")
+    return _delta_temporal_then_spatial(np.ascontiguousarray(arr[..., 0])).tobytes(order="C")
+
+
+def decode_snow_p50(raw: bytes, frames: int, height: int, width: int) -> np.ndarray:
+    """Inverse of ``encode_snow_p50`` returning ``(T, H, W)`` uint8."""
+    expected = frames * height * width
+    if len(raw) != expected:
+        raise ValueError(f"Expected {expected} bytes for ({frames}, {height}, {width}), got {len(raw)}")
+    sd = np.frombuffer(raw, dtype=np.uint8).reshape((frames, height, width))
+    td = np.cumsum(sd, axis=2, dtype=np.uint64).astype(np.uint8)
+    return np.ascontiguousarray(np.cumsum(td, axis=0, dtype=np.uint64).astype(np.uint8))
+
+
+def encode_snow_extra(snow_qpf_rgba: np.ndarray) -> bytes:
+    """Pack ``(p90, p10, qpf)`` as ``(3, T, H, W)`` uint8 (td+sd on p90/p10, sd-only on qpf)."""
+    arr = np.asarray(snow_qpf_rgba, dtype=np.uint8)
+    if arr.ndim != 4 or arr.shape[3] != 4:
+        raise ValueError(f"Expected (T, H, W, 4) uint8 array, got shape {arr.shape}")
+    p90 = _delta_temporal_then_spatial(np.ascontiguousarray(arr[..., 1]))
+    p10 = _delta_temporal_then_spatial(np.ascontiguousarray(arr[..., 2]))
+    qpf = _delta_spatial_x(np.ascontiguousarray(arr[..., 3]))
+    return np.stack((p90, p10, qpf), axis=0).tobytes(order="C")
+
+
+def decode_snow_extra(raw: bytes, frames: int, height: int, width: int) -> np.ndarray:
+    """Inverse of ``encode_snow_extra`` returning ``(T, H, W, 3)`` uint8 ``(p90, p10, qpf)``."""
+    expected = frames * height * width * 3
+    if len(raw) != expected:
+        raise ValueError(f"Expected {expected} bytes for (3, {frames}, {height}, {width}), got {len(raw)}")
+    packed = np.frombuffer(raw, dtype=np.uint8).reshape((3, frames, height, width))
+    p90 = np.cumsum(np.cumsum(packed[0], axis=2, dtype=np.uint64).astype(np.uint8), axis=0, dtype=np.uint64).astype(np.uint8)
+    p10 = np.cumsum(np.cumsum(packed[1], axis=2, dtype=np.uint64).astype(np.uint8), axis=0, dtype=np.uint64).astype(np.uint8)
+    qpf = np.cumsum(packed[2], axis=2, dtype=np.uint64).astype(np.uint8)
+    return np.ascontiguousarray(np.stack((p90, p10, qpf), axis=-1))
+
+
+def encode_phase_map(phase_env_rgba: np.ndarray) -> bytes:
+    """Pack ``(snow_level_ft, slr_int, ptype)`` as ``(3, T, H, W)`` uint8 for map layers.
+
+    Uses spatial-only delta on ``snow_level`` (lossless 60 ft step, 255 = missing),
+    spatial-only delta on integer ``slr`` zeroed where ``ptype == 0`` (exact 1:1 steps,
+    scaled by 255 in shader), and raw bytes for ``ptype``.
+    """
+    arr = np.asarray(phase_env_rgba, dtype=np.uint8)
+    if arr.ndim != 4 or arr.shape[3] != 4:
+        raise ValueError(f"Expected (T, H, W, 4) uint8 array, got shape {arr.shape}")
+    snow_level = _delta_spatial_x(np.ascontiguousarray(arr[..., 0]))
+    ptype = np.ascontiguousarray(arr[..., 2])
+    slr_int = np.where(
+        ptype == 0,
+        np.uint8(0),
+        np.clip(np.rint(arr[..., 1].astype(np.float32) * np.float32(SLR_MAX / 255.0)), 0.0, SLR_MAX).astype(np.uint8),
+    )
+    slr = _delta_spatial_x(np.ascontiguousarray(slr_int))
+    return np.stack((snow_level, slr, ptype), axis=0).tobytes(order="C")
+
+
+def decode_phase_map(raw: bytes, frames: int, height: int, width: int) -> np.ndarray:
+    """Inverse of ``encode_phase_map`` returning ``(T, H, W, 3)`` uint8 ``(snow_level, slr_int, ptype)``."""
+    expected = frames * height * width * 3
+    if len(raw) != expected:
+        raise ValueError(f"Expected {expected} bytes for (3, {frames}, {height}, {width}), got {len(raw)}")
+    packed = np.frombuffer(raw, dtype=np.uint8).reshape((3, frames, height, width))
+    snow_level = np.cumsum(packed[0], axis=2, dtype=np.uint64).astype(np.uint8)
+    slr_int = np.cumsum(packed[1], axis=2, dtype=np.uint64).astype(np.uint8)
+    ptype = packed[2]
+    return np.ascontiguousarray(np.stack((snow_level, slr_int, ptype), axis=-1))
+
+
+def encode_gust(phase_env_rgba: np.ndarray) -> bytes:
+    """Pack wind gusts rounded to 1 mph as ``(T, H, W)`` uint8 with spatial-only delta."""
+    arr = np.asarray(phase_env_rgba, dtype=np.uint8)
+    if arr.ndim != 4 or arr.shape[3] != 4:
+        raise ValueError(f"Expected (T, H, W, 4) uint8 array, got shape {arr.shape}")
+    # phase_env stores 0.5 mph steps in channel 3.
+    gust_1mph = np.clip(np.rint(arr[..., 3].astype(np.float32) * np.float32(0.5)), 0.0, 255.0).astype(np.uint8)
+    return _delta_spatial_x(np.ascontiguousarray(gust_1mph)).tobytes(order="C")
+
+
+def decode_gust(raw: bytes, frames: int, height: int, width: int) -> np.ndarray:
+    """Inverse of ``encode_gust`` returning ``(T, H, W)`` uint8 in 1 mph steps."""
+    expected = frames * height * width
+    if len(raw) != expected:
+        raise ValueError(f"Expected {expected} bytes for ({frames}, {height}, {width}), got {len(raw)}")
+    packed = np.frombuffer(raw, dtype=np.uint8).reshape((frames, height, width))
+    return np.ascontiguousarray(np.cumsum(packed, axis=2, dtype=np.uint64).astype(np.uint8))
+
+
+def write_fast_grid_companions(
+    grid_dir: Path,
+    snow_qpf: np.ndarray,
+    phase_env: np.ndarray,
+    compresslevel: int = 6,
+) -> None:
+    """Write fast-path single-purpose grid layers alongside legacy RGBA8 blobs."""
+    _write_bytes_gzip(grid_dir / "snow_p50.bin.gz", encode_snow_p50(snow_qpf), compresslevel=compresslevel)
+    _write_bytes_gzip(grid_dir / "snow_extra.bin.gz", encode_snow_extra(snow_qpf), compresslevel=compresslevel)
+    _write_bytes_gzip(grid_dir / "phase_map.bin.gz", encode_phase_map(phase_env), compresslevel=compresslevel)
+    _write_bytes_gzip(grid_dir / "gust.bin.gz", encode_gust(phase_env), compresslevel=compresslevel)
+
+
 def build_manifest(
     cycle_data: ConusCycleData,
     snow_max_in: float | None = None,
@@ -196,6 +317,7 @@ def build_manifest(
         "generated_at_utc": _iso_utc(cycle_data.generated_at_utc),
         "snow_max_in": resolved_snow_max,
         "packing": PACKING_V3,
+        "fast_layers": list(FAST_LAYERS),
         "lead_hours": [int(h) for h in cycle_data.lead_hours],
         "valid_times_utc": [_iso_utc(dt) for dt in cycle_data.valid_times_utc],
         "grids": {
@@ -254,6 +376,7 @@ def write_conus_cycle_bundle(
         )
         _write_bytes_gzip(grid_dir / "snow_qpf.bin.gz", encode_planar_td_sd(snow_qpf))
         _write_bytes_gzip(grid_dir / "phase_env.bin.gz", encode_planar_td_sd(phase_env))
+        write_fast_grid_companions(grid_dir, snow_qpf, phase_env)
 
     items = list(cycle_data.grids.items())
     if len(items) > 1:

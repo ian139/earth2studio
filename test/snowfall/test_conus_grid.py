@@ -32,12 +32,21 @@ from snowfall.conus.nbm_ingest import (
     select_nbm_messages,
 )
 from snowfall.conus.pack import (
+    FAST_LAYERS,
     PACKING_V3,
+    decode_gust,
     decode_phase_env_rgba8,
+    decode_phase_map,
     decode_planar_td_sd,
+    decode_snow_extra,
+    decode_snow_p50,
     decode_snow_qpf_rgba8,
+    encode_gust,
     encode_phase_env_rgba8,
+    encode_phase_map,
     encode_planar_td_sd,
+    encode_snow_extra,
+    encode_snow_p50,
     encode_snow_qpf_rgba8,
     write_conus_cycle_bundle,
     write_latest_cycle,
@@ -341,6 +350,34 @@ def test_planar_td_sd_roundtrip_exact() -> None:
     assert len(packed) == arr.size
     unpacked = decode_planar_td_sd(packed, 5, 17, 23)
     np.testing.assert_array_equal(unpacked, arr)
+
+
+def test_fast_layer_codecs_roundtrip() -> None:
+    rng = np.random.default_rng(42)
+    snow_qpf = rng.integers(0, 256, size=(4, 11, 15, 4), dtype=np.uint8)
+    np.testing.assert_array_equal(
+        decode_snow_p50(encode_snow_p50(snow_qpf), 4, 11, 15),
+        snow_qpf[..., 0],
+    )
+    np.testing.assert_array_equal(
+        decode_snow_extra(encode_snow_extra(snow_qpf), 4, 11, 15),
+        snow_qpf[..., 1:],
+    )
+    phase_env = rng.integers(0, 256, size=(4, 11, 15, 4), dtype=np.uint8)
+    phase_env[..., 2] = rng.choice([0, 85, 170, 255], size=(4, 11, 15)).astype(np.uint8)
+    pm = decode_phase_map(encode_phase_map(phase_env), 4, 11, 15)
+    np.testing.assert_array_equal(pm[..., 0], phase_env[..., 0])
+    np.testing.assert_array_equal(pm[..., 2], phase_env[..., 2])
+    expected_slr = np.where(
+        phase_env[..., 2] == 0,
+        0,
+        np.clip(np.rint(phase_env[..., 1].astype(np.float32) * (30.0 / 255.0)), 0, 30).astype(np.uint8),
+    )
+    np.testing.assert_array_equal(pm[..., 1], expected_slr)
+    gust = decode_gust(encode_gust(phase_env), 4, 11, 15)
+    expected_gust = np.clip(np.rint(phase_env[..., 3].astype(np.float32) * 0.5), 0, 255).astype(np.uint8)
+    np.testing.assert_array_equal(gust, expected_gust)
+    assert FAST_LAYERS == ("snow_p50", "snow_extra", "phase_map", "gust")
 
 
 def test_derive_slr_and_ptype() -> None:

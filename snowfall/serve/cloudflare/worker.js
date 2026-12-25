@@ -92,37 +92,52 @@ async function serveConusBinary(key, request, url, env, ctx) {
   const cacheControl = isVersioned ? CONUS_IMMUTABLE_CACHE : CONUS_LATEST_CACHE;
   const gzipOk = acceptsGzip(request);
   const canCache = request.method === "GET" && typeof caches !== "undefined" && caches.default;
-  const cacheKey = canCache
-    ? new Request(`${url.origin}${url.pathname}${url.search}${url.search ? "&" : "?"}__enc=${gzipOk ? "gz" : "raw"}`)
-    : null;
+  // Store raw .bin.gz bytes without Content-Encoding so caches.default never re-gzips on put/match.
+  const cacheKey = canCache ? new Request(`${url.origin}${url.pathname}${url.search}`) : null;
+  let body = null;
   if (cacheKey) {
     const hit = await caches.default.match(cacheKey);
-    if (hit) return new Response(hit.body, { status: hit.status, headers: hit.headers, encodeBody: "manual" });
+    if (hit) body = hit.body;
   }
-  const resp = await fetchConusObject(key, request, url, env);
-  if (!resp) return jsonError("Artifact unavailable", 404);
+  if (!body) {
+    const resp = await fetchConusObject(key, request, url, env);
+    if (!resp) return jsonError("Artifact unavailable", 404);
+    if (request.method === "HEAD") {
+      const headers = new Headers();
+      headers.set("content-type", "application/octet-stream");
+      headers.set("cache-control", cacheControl);
+      headers.set("vary", "Accept-Encoding");
+      headers.set("content-encoding", "gzip");
+      return new Response(null, { status: 200, headers, encodeBody: "manual" });
+    }
+    if (cacheKey && ctx && resp.body) {
+      const [toCache, toSend] = resp.body.tee();
+      const cacheResp = new Response(toCache, {
+        status: 200,
+        headers: {
+          "content-type": "application/octet-stream",
+          "cache-control": cacheControl,
+        },
+      });
+      ctx.waitUntil(caches.default.put(cacheKey, cacheResp));
+      body = toSend;
+    } else {
+      body = resp.body;
+    }
+  }
   const headers = new Headers();
   headers.set("content-type", "application/octet-stream");
   headers.set("cache-control", cacheControl);
   headers.set("vary", "Accept-Encoding");
-  if (request.method === "HEAD" || gzipOk) {
+  if (gzipOk) {
     headers.set("content-encoding", "gzip");
-    const response = new Response(request.method === "HEAD" ? null : resp.body, {
-      status: 200,
-      headers,
-      encodeBody: "manual",
-    });
-    if (cacheKey && ctx) ctx.waitUntil(caches.default.put(cacheKey, response.clone()));
-    return response;
+    return new Response(body, { status: 200, headers, encodeBody: "manual" });
   }
-  if (typeof DecompressionStream === "function" && resp.body) {
-    const stream = resp.body.pipeThrough(new DecompressionStream("gzip"));
-    const response = new Response(stream, { status: 200, headers });
-    if (cacheKey && ctx) ctx.waitUntil(caches.default.put(cacheKey, response.clone()));
-    return response;
+  if (typeof DecompressionStream === "function" && body) {
+    return new Response(body.pipeThrough(new DecompressionStream("gzip")), { status: 200, headers });
   }
   headers.set("content-encoding", "gzip");
-  return new Response(resp.body, { status: 200, headers, encodeBody: "manual" });
+  return new Response(body, { status: 200, headers, encodeBody: "manual" });
 }
 
 async function handleConusRoute(request, url, env, ctx) {
