@@ -9,6 +9,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from http.client import HTTPException
 from pathlib import Path
 
+import numpy as np
 from PIL import Image
 
 TERRARIUM_URL = (
@@ -17,6 +18,21 @@ TERRARIUM_URL = (
 NA_BOUNDS = (-145.0, -45.0, 18.0, 64.0)  # (lon_min, lon_max, lat_min, lat_max)
 DEFAULT_ZOOMS = (2, 3, 4, 5)
 _TIMEOUT_S = 20
+# Low-zoom tiles feed hillshade only: clamp underwater ocean bathymetry (< -100m,
+# hidden under the water layer; Death Valley is -86m) and quantize to 16m steps.
+_OCEAN_FLOOR_M = -100
+_HILLSHADE_STEP_M = 16
+
+
+def _quantize_hillshade_rgb(img: Image.Image) -> Image.Image:
+    arr = np.asarray(img.convert("RGB"), dtype=np.int32)
+    elev = arr[..., 0] * 256 + arr[..., 1] - 32768
+    elev = np.where(elev < _OCEAN_FLOOR_M, 0, elev)
+    q = np.rint(elev / _HILLSHADE_STEP_M).astype(np.int32) * _HILLSHADE_STEP_M + 32768
+    out = np.zeros_like(arr, dtype=np.uint8)
+    out[..., 0] = np.clip(q >> 8, 0, 255).astype(np.uint8)
+    out[..., 1] = (q & 0xFF).astype(np.uint8)
+    return Image.fromarray(out)
 
 
 def tile_range(
@@ -71,7 +87,7 @@ def _fetch_one(z: int, x: int, y: int, dest: Path) -> bool:
         with urllib.request.urlopen(req, timeout=_TIMEOUT_S) as resp:  # noqa: S310
             png_bytes = resp.read()
         with Image.open(io.BytesIO(png_bytes)) as img:
-            rgb = img.convert("RGB")
+            rgb = _quantize_hillshade_rgb(img)
             dest.parent.mkdir(parents=True, exist_ok=True)
             tmp = dest.with_suffix(".webp.tmp")
             rgb.save(tmp, format="WEBP", lossless=True, method=4)
