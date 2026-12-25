@@ -48,6 +48,10 @@ _USER_AGENT = "earth2studio-snowfall-backtest/1.0"
 _HTTP_TIMEOUT = 25
 _RETRIES = 3
 
+# Files and fields that could not be read. Several fetchers add up 6-hour steps and would
+# count a failed one as no snow, so a caller that needs complete data must check this.
+DOWNLOAD_FAILURES: list[str] = []
+
 # 12Z init dates every 3 days across Nov 1 - Apr 30 for WY2024, WY2025, WY2026.
 WINTER_WINDOWS: tuple[tuple[str, str], ...] = (
     ("2023-10-31", "2024-04-30"),
@@ -98,6 +102,7 @@ def _http_get(url: str, *, byte_range: str | None = None, timeout: int = _HTTP_T
 def _parse_noaa_idx(url: str) -> list[tuple[int, int, int | None, str, str, str, str]] | None:
     raw = _http_get(url, timeout=15)
     if not raw:
+        DOWNLOAD_FAILURES.append(url)
         return None
     entries: list[tuple[int, int, str, str, str, str]] = []
     for line in raw.decode("utf-8", errors="ignore").splitlines():
@@ -268,6 +273,7 @@ def _decode_ranges(
                 os.unlink(tmp_path)
             except OSError:
                 pass
+    DOWNLOAD_FAILURES.extend(f"{grib_url} {key}" for key, _, _ in ranges if key not in out)
     return out
 
 
