@@ -2,7 +2,7 @@
 
 Uses **only 12Z NBM** (ready around `13:10 UTC`, the same time as the live site's forecast). Zero machine learning, zero extra models, zero added latency.
 
-All 8 range variants were compared strictly on `dev_oof` (`WY2024–WY2026`, leave-one-water-year-out CV, 60 region×window slices). The single winner (`eb_rel_k60`) was then opened **once** on the sealed test set (`WY2023` + 49 unused stations, 1,000 7-day storm-block bootstrap resamples). Monotonicity (`1d <= 3d <= 7d <= 11d` and `0 <= P10 <= P50 <= P90`) was enforced and verified at 0 violations.
+All 8 range variants were compared strictly on `dev_oof` (`WY2024–WY2026`, leave-one-water-year-out CV, 60 region×window slices). The single winner (`eb_rel_k60`) was then evaluated on `sealed_test` (`WY2023` + 49 unused stations, 1,000 7-day storm-block bootstrap resamples). Note: `sealed_test` was evaluated **twice** in Stage 3 (re-scored after fixing the `CAN*` ECCC `+1d` reporting-day bug), so this is not a strict single-opening test; Stage 5 reports the unseen winter (`WY2023`) separately from new stations (`WY2024–WY2026`). Monotonicity (`1d <= 3d <= 7d <= 11d` and `0 <= P10 <= P50 <= P90`) was enforced and verified at 0 violations.
 
 ## Input-Alignment Correction Applied Before Re-Scoring
 
@@ -23,7 +23,7 @@ After auditing `dev` residuals across all 15 regions, we caught that ECCC `CAN*`
 
 Scaling error width by storm magnitude (`eb_rel_k60`) beat both global pooling and pure additive tables on every single slice (60/60 positive vs `site_current` on `dev_oof`).
 
-## One-Shot Sealed Test Verdicts (15 Regions vs `site_current`)
+## Stage 3 Sealed-Test Verdicts (15 Regions vs `site_current`, combined WY2023 + 49 new stations)
 
 Result: **14 `better`, 1 `no clear difference` (`wasatch`), 0 `worse`, 0 `not enough data`.** Zero regions required full borrowing fallback (`is_borrowed=False` for all 15).
 
