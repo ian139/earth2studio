@@ -737,6 +737,7 @@ def fetch_static_elevations(
     *,
     force: bool = False,
     out_path: Path | None = None,
+    sampler: type[_GridSampler] = _GridSampler,
 ) -> pd.DataFrame:
     """Fetch model surface elevation (HGT:surface) once per source at target stations."""
     target = out_path if out_path is not None else STATIC_ELEV_PARQUET
@@ -754,7 +755,7 @@ def fetch_static_elevations(
     if idx:
         h = _pick_first(idx, lambda r: r[3] == "HGT" and r[4] == "surface")
         if h:
-            d = _decode_ranges(hrrr_base, [("hgt", h[0], h[1])], _GridSampler(lats, lons))
+            d = _decode_ranges(hrrr_base, [("hgt", h[0], h[1])], sampler(lats, lons))
             if "hgt" in d:
                 out["hrrr_elev_ft"] = np.round(d["hgt"] * M_TO_FT, 1)
 
@@ -764,7 +765,7 @@ def fetch_static_elevations(
     if idx:
         h = _pick_first(idx, lambda r: r[3] == "HGT" and r[4] == "surface")
         if h:
-            d = _decode_ranges(gfs_base, [("hgt", h[0], h[1])], _GridSampler(lats, lons))
+            d = _decode_ranges(gfs_base, [("hgt", h[0], h[1])], sampler(lats, lons))
             if "hgt" in d:
                 out["gfs_elev_ft"] = np.round(d["hgt"] * M_TO_FT, 1)
 
@@ -775,7 +776,7 @@ def fetch_static_elevations(
         for r in iidx:
             if r.get("levtype") == "sfc" and r.get("param") == "z":
                 off, length = int(r["_offset"]), int(r["_length"])
-                d = _decode_ranges(ifs_base + ".grib2", [("z", off, off + length - 1)], _GridSampler(lats, lons))
+                d = _decode_ranges(ifs_base + ".grib2", [("z", off, off + length - 1)], sampler(lats, lons))
                 if "z" in d:
                     out["ifs_elev_ft"] = np.round((d["z"] / G0) * M_TO_FT, 1)
                 break

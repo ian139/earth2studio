@@ -16,8 +16,8 @@ CYCLE = ("20261224T06Z", datetime(2026, 12, 24, 6, tzinfo=UTC))
 def calls(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     seen: list[str] = []
 
-    def build(cycle_id: str, data_dir: Path, ski_tracker: Path) -> Path:
-        seen.append(f"build {cycle_id}")
+    def build(cycle: str, resorts: list, data_dir: Path) -> Path:
+        seen.append(f"build {cycle}")
         return data_dir
 
     def deploy(data_dir: Path, out_dir: Path, *, dry_run: bool) -> dict[str, float]:
@@ -25,6 +25,7 @@ def calls(monkeypatch: pytest.MonkeyPatch) -> list[str]:
         return {"n_files": 1, "total_bytes": 1, "resorts": 391}
 
     monkeypatch.setattr(job, "find_latest_nbm_cycle", lambda: CYCLE)
+    monkeypatch.setattr(job, "load_cycle", lambda cycle_id, *_: (cycle_id, []))
     monkeypatch.setattr(job, "build_cycle", build)
     monkeypatch.setattr(job, "score", lambda argv: seen.append("score"))
     monkeypatch.setattr(job, "deploy_cloudflare_site", deploy)

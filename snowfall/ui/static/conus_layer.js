@@ -339,11 +339,14 @@ async function unpackBuffer(buffer, packing, frames, height, width) {
   return bytes;
 }
 
-async function fetchLayerBlob(gridId, layerName, version = '', meta = null, packing = '') {
+/** A grid file of the forecast `manifest` describes, unpacked. `grid_url` names a forecast served elsewhere. */
+async function fetchLayerBlob(manifest, gridId, layerName) {
+  const version = manifest.generated_at_utc || manifest.cycle_id || '';
   const qs = version ? `?v=${encodeURIComponent(version)}` : '';
-  const url = `/api/conus/grid/${encodeURIComponent(gridId)}/${encodeURIComponent(layerName)}.bin${qs}`;
+  const url = `${manifest.grid_url ?? '/api/conus/grid'}/${encodeURIComponent(gridId)}/${encodeURIComponent(layerName)}.bin${qs}`;
+  // The page asks for the normal forecast's overview grid before this module runs.
   const prefetched =
-    gridId === 'conus' && layerName === 'snow_qpf' && typeof window !== 'undefined' && window.__conusSnowQpf
+    !manifest.grid_url && gridId === 'conus' && layerName === 'snow_qpf' && window.__conusSnowQpf
       ? window.__conusSnowQpf
       : null;
   if (prefetched) window.__conusSnowQpf = null;
@@ -353,7 +356,8 @@ async function fetchLayerBlob(gridId, layerName, version = '', meta = null, pack
     if (!response.ok) throw new Error(`HTTP ${response.status} for ${url}`);
     buffer = await response.arrayBuffer();
   }
-  return unpackBuffer(buffer, packing, meta?.frames ?? 0, meta?.height ?? 0, meta?.width ?? 0);
+  const { frames, height, width } = manifest.grids[gridId];
+  return unpackBuffer(buffer, manifest.packing || '', frames, height, width);
 }
 
 /* -------------------------------------------------------------------------- */
@@ -808,6 +812,8 @@ function sampleGridFrame(entry, frameIdx, x0, y0, x1, y1, tx, ty, nx, ny, snowMa
   return { p10, p50, p90, qpf, snowLevel, slr, ptype, gust };
 }
 
+const TEXTURE_KEYS = ['snowTex', 'phaseTex', 'snowTex0', 'snowTex1', 'snowPrevTex0', 'snowPrevTex1', 'phaseTex0', 'phaseTex1'];
+
 /* -------------------------------------------------------------------------- */
 /* Layer                                                                      */
 /* -------------------------------------------------------------------------- */
@@ -855,6 +861,8 @@ export class ConusTextureArrayLayer {
         phaseBuf: null,
         uploaded: false,
         phaseUploaded: false,
+        /** Settles to whether snow_qpf arrived. */
+        request: null,
         // WebGL2 TEXTURE_2D_ARRAY handles
         snowTex: null,
         phaseTex: null,
@@ -876,22 +884,8 @@ export class ConusTextureArrayLayer {
     this._onContextRestored = () => {
       if (!this.gl) return;
       this._initGL(this.gl);
-      for (const entry of this.grids.values()) {
-        entry.uploaded = false;
-        entry.phaseUploaded = false;
-        entry.snowTex = null;
-        entry.phaseTex = null;
-        entry.snowTex0 = null;
-        entry.snowTex1 = null;
-        entry.snowPrevTex0 = null;
-        entry.snowPrevTex1 = null;
-        entry.phaseTex0 = null;
-        entry.phaseTex1 = null;
-        entry.uploadedSlice0 = -1;
-        entry.uploadedSlice1 = -1;
-        entry.uploadedPrevSlice0 = -1;
-        entry.uploadedPrevSlice1 = -1;
-      }
+      // The old context took the textures with it.
+      for (const entry of this.grids.values()) this._forgetTextures(entry);
       this.map?.triggerRepaint();
     };
   }
@@ -936,28 +930,35 @@ export class ConusTextureArrayLayer {
   }
 
   _deleteEntryTextures(gl, entry) {
-    for (const key of ['snowTex', 'phaseTex', 'snowTex0', 'snowTex1', 'snowPrevTex0', 'snowPrevTex1', 'phaseTex0', 'phaseTex1']) {
-      if (entry[key]) {
-        gl.deleteTexture(entry[key]);
-        entry[key] = null;
-      }
+    for (const key of TEXTURE_KEYS) {
+      if (entry[key]) gl.deleteTexture(entry[key]);
     }
+    this._forgetTextures(entry);
+  }
+
+  /** The next draw uploads the grid again. */
+  _forgetTextures(entry) {
+    for (const key of TEXTURE_KEYS) entry[key] = null;
     entry.uploaded = false;
     entry.phaseUploaded = false;
+    entry.uploadedSlice0 = -1;
+    entry.uploadedSlice1 = -1;
+    entry.uploadedPrevSlice0 = -1;
+    entry.uploadedPrevSlice1 = -1;
   }
 
   _needsPhase(mode = this.state.mode) {
     return mode === 'precip' || mode === 'snowlevel' || mode === 'slr';
   }
 
+  /** Fetch a grid's snow once; resolves to whether it can be drawn. */
   preloadGrid(gridId) {
     const entry = this.grids.get(gridId);
-    if (!entry || entry.status !== 'idle') return;
+    if (!entry) return Promise.resolve(false);
+    if (entry.status !== 'idle') return entry.request;
     entry.status = 'loading';
 
-    const version = this.manifest?.generated_at_utc || this.manifest?.cycle_id || '';
-    const packing = this.manifest?.packing || '';
-    fetchLayerBlob(gridId, 'snow_qpf', version, entry.meta, packing)
+    entry.request = fetchLayerBlob(this.manifest, gridId, 'snow_qpf')
       .then((data) => {
         entry.snowBuf = data;
         entry.status = 'ready';
@@ -965,25 +966,28 @@ export class ConusTextureArrayLayer {
         this.onGridLoaded();
         this.map?.triggerRepaint();
         if (this._needsPhase()) this.ensurePhaseLoaded(gridId);
+        return true;
       })
       .catch((error) => {
         console.warn(`CONUS grid "${gridId}" failed to load:`, error);
         entry.status = 'error';
         this.onGridError(gridId);
+        return false;
       });
+    return entry.request;
   }
 
   ensurePhaseLoaded(gridId) {
     const entry = this.grids.get(gridId);
     if (!entry || entry.phaseStatus === 'loading' || entry.phaseStatus === 'ready') return;
+    // The experimental forecast has snow only.
+    if (!entry.meta.layers.includes('phase_env')) return;
     // A pan or a tap right after a failure waits for the scheduled retry.
     if (entry.phaseStatus === 'error' && Date.now() - entry.phaseFailedAt < 1000) return;
     clearTimeout(entry.phaseRetry);
     entry.phaseStatus = 'loading';
     this._reportPhaseState();
-    const version = this.manifest?.generated_at_utc || this.manifest?.cycle_id || '';
-    const packing = this.manifest?.packing || '';
-    fetchLayerBlob(gridId, 'phase_env', version, entry.meta, packing)
+    fetchLayerBlob(this.manifest, gridId, 'phase_env')
       .then((data) => {
         entry.phaseBuf = data;
         entry.phaseStatus = 'ready';

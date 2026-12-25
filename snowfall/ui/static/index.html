@@ -62,6 +62,7 @@
       <div>
         <h1 id="layer-title">Expected snowfall</h1>
         <p class="header-sub"><span class="brand-name">Snow Forecast</span> <span id="valid-window">Loading forecast…</span></p>
+        <p class="header-tag" id="experimental-tag" hidden>Experimental model</p>
       </div>
     </div>
     <div class="header-actions" id="header-actions">
@@ -84,6 +85,10 @@
         <button type="button" role="radio" data-value="p90">High</button>
       </div>
       <p id="amount-note"></p>
+    </div>
+    <div class="menu-experimental" id="menu-exp" hidden>
+      <button type="button" class="switch" id="menu-exp-switch" aria-pressed="false">Experimental model <span aria-hidden="true"></span></button>
+      <p id="menu-exp-note" hidden>Not for this layer. It shows the normal forecast.</p>
     </div>
     <div class="units">
       <span aria-hidden="true">Units</span>
@@ -120,12 +125,21 @@
       <h3>Expected snow</h3>
       <dl class="totals" id="card-totals"></dl>
       <p class="hint"><span id="card-since"></span> Small numbers and shading show the low to high range.</p>
+      <div class="experimental" id="card-exp" hidden>
+        <button type="button" class="switch" id="exp-switch" aria-pressed="false">Experimental model <span aria-hidden="true"></span></button>
+        <div id="exp-block" hidden>
+          <dl class="totals" id="exp-totals" aria-label="Experimental model snow"></dl>
+          <p class="hint" id="exp-note"></p>
+        </div>
+      </div>
       <div id="card-snow"></div>
       <details id="card-details">
         <summary>Details</summary>
         <dl class="facts" id="card-facts"></dl>
-        <h3>Where rain turns to snow</h3>
-        <div id="card-cross"></div>
+        <div id="card-cross-section">
+          <h3>Where rain turns to snow</h3>
+          <div id="card-cross"></div>
+        </div>
       </details>
     </div>
   </section>

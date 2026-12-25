@@ -22,7 +22,14 @@ import {
 import { SCALES_LEGEND, prob6 } from './conus_layer.js';
 import { createMap } from './map.js';
 import { US_PLACES } from './places.js';
-import { loadResortForecast, loadResorts } from './resorts.js';
+import {
+  getExperimentalOn,
+  loadExperimentalManifest,
+  loadExperimentalTotals,
+  loadResortForecast,
+  loadResorts,
+  setExperimentalOn,
+} from './resorts.js';
 import { createSearch } from './search.js';
 import { getUnits, setUnits } from './units.js';
 
@@ -35,6 +42,8 @@ const TITLES = {
 };
 /** Layers drawn from the second data file. */
 const PHASE_LAYERS = new Set(['precip', 'snowlevel', 'slr']);
+/** Layers the experimental forecast has too. */
+const SNOW_LAYERS = new Set(['snowfall', 'prob6']);
 /** Safari rejects more than 100 history writes in half a minute. */
 const URL_WRITE_MS = 500;
 const SHARE_NOTE_MS = 2500;
@@ -52,9 +61,11 @@ const el = Object.fromEntries(
   [
     'map', 'map-placeholder', 'header', 'header-actions', 'layer-title', 'valid-window', 'layer-button',
     'menu', 'layer-options', 'amount', 'amount-options', 'amount-note', 'unit-options', 'announce',
+    'experimental-tag', 'menu-exp', 'menu-exp-switch', 'menu-exp-note',
     'card', 'card-name', 'card-sub', 'card-share', 'share-note', 'card-close', 'card-resort',
     'card-body', 'card-since', 'card-totals', 'card-snow',
-    'card-details', 'card-facts', 'card-cross',
+    'card-exp', 'exp-switch', 'exp-block', 'exp-totals', 'exp-note',
+    'card-details', 'card-facts', 'card-cross', 'card-cross-section',
     'timebar', 'scale', 'play', 'time-label', 'jumps', 'time-slider',
     'notice', 'notice-text', 'notice-retry',
   ].map((id) => [id.replace(/-(\w)/g, (_, c) => c.toUpperCase()), document.getElementById(id)])
@@ -67,11 +78,18 @@ const S = {
   mode: 'snowfall',
   percentile: 'p50',
   timeIndex: 0,
-  /** `{ lat, lon, place, elevFt, frames, phaseReady }` for the open point card. */
+  /**
+   * `{ lat, lon, place, elevFt, frames, phaseReady, experimental }` for the open point card.
+   * `experimental` is a resort's second-forecast totals: undefined until asked for, null without them.
+   */
   selected: null,
 };
 
+/** The forecast the map and time bar are showing: the normal one, or the experimental one. */
 let manifest = null;
+let normalManifest = null;
+/** The experimental forecast's manifest; null until checked, or when there is none to offer. */
+let experimentalManifest = null;
 let map = null;
 let search = null;
 let charts = [];
@@ -88,13 +106,19 @@ let phaseState = 'loading';
 const leads = () => manifest.lead_hours;
 const validDate = (index) => new Date(manifest.valid_times_utc[index]);
 
-function indexNearLead(target) {
+/** Index of the item whose `value` is closest to `target`. */
+function nearest(items, target, value) {
   let best = 0;
-  leads().forEach((lead, i) => {
-    if (Math.abs(lead - target) < Math.abs(leads()[best] - target)) best = i;
-  });
+  for (let i = 1; i < items.length; i++) {
+    if (Math.abs(value(items[i]) - target) < Math.abs(value(items[best]) - target)) best = i;
+  }
   return best;
 }
+
+const indexNearLead = (target) => nearest(leads(), target, (lead) => lead);
+/** The time bar's step, and a card's frame, closest to a moment. A resort's frames may not share the bar's times. */
+const stepNearTime = (time) => nearest(manifest.valid_times_utc, time, Date.parse);
+const frameNearTime = (frames, time) => nearest(frames, time, (f) => Date.parse(f.valid_time_utc));
 
 /* -------------------------------------------------------------------------- */
 /* Header, menu, time bar                                                     */
@@ -117,6 +141,7 @@ function renderLayer() {
   check(el.layerOptions, S.mode);
   check(el.amountOptions, S.percentile);
   check(el.unitOptions, getUnits());
+  renderMenuSwitch();
   el.amount.hidden = S.mode !== 'snowfall';
   el.amountNote.textContent = AMOUNT_NOTES[S.percentile];
 
@@ -132,6 +157,14 @@ function renderLayer() {
         `<li${b.gap ? ' class="has-gap"' : ''}><i style="background:${b.color}"></i><span>${escapeHtml(b.label ?? '')}</span></li>`
     )
     .join('');
+}
+
+function renderMenuSwitch() {
+  el.menuExp.hidden = !experimentalManifest;
+  el.menuExpSwitch.setAttribute('aria-pressed', String(getExperimentalOn()));
+  const covered = SNOW_LAYERS.has(S.mode);
+  el.menuExpSwitch.disabled = !covered;
+  el.menuExpNote.hidden = covered;
 }
 
 function renderTime() {
@@ -155,14 +188,24 @@ function renderTime() {
   }
 }
 
+/** "Fri 4 AM", with "today" when it is. */
+function runTime(init) {
+  return `${fmtWhen(init, 'clock')}${init.toDateString() === new Date().toDateString() ? ' today' : ''}`;
+}
+
 function renderAge() {
   const init = new Date(manifest.init_time_utc);
-  const stale = Date.now() - init > STALE_MS;
-  const time = fmtWhen(init, 'clock');
-  age.textContent = `Forecast from ${time}${stale ? ' · may be out of date' : ''}`;
+  // The experimental forecast is daily, and not offered at all once it is old.
+  const stale = manifest === normalManifest && Date.now() - init > STALE_MS;
+  age.textContent = `Forecast from ${fmtWhen(init, 'clock')}${stale ? ' · may be out of date' : ''}`;
   age.classList.toggle('is-stale', stale);
-  // Totals on the card add up from the start of the forecast, not from the moment of reading.
-  el.cardSince.textContent = `Counted from ${time}${init.toDateString() === new Date().toDateString() ? ' today' : ''}.`;
+}
+
+/** Totals on the card add up from the start of its forecast, not from the moment of reading. */
+function renderSince() {
+  // A resort's main totals are always the normal forecast's.
+  const source = S.selected.place?.kind === 'resort' ? normalManifest : manifest;
+  el.cardSince.textContent = `Counted from ${runTime(new Date(source.init_time_utc))}.`;
 }
 
 /** Redraw everything that depends on state, at most once per frame. */
@@ -179,7 +222,7 @@ function render() {
     });
     if (S.selected?.frames) {
       renderFacts();
-      for (const chart of charts) chart.updateStep(S.timeIndex);
+      for (const { chart, frames } of charts) chart.updateStep(frameNearTime(frames, validDate(S.timeIndex)));
     }
     syncUrl();
   });
@@ -306,6 +349,7 @@ function setPlaying(on) {
 const isNarrow = () => matchMedia('(max-width: 820px)').matches;
 
 function openMenu() {
+  checkExperimental();
   search.close();
   if (isNarrow()) closeCard();
   const top = el.header.getBoundingClientRect().bottom + 8;
@@ -320,16 +364,50 @@ function openMenu() {
 /* Point card                                                                 */
 /* -------------------------------------------------------------------------- */
 
+/** One column of a totals row: the expected amount over its low to high range, in inches. */
+function totalColumn(label, low, expected, high) {
+  const range = fmtSnow(high) === fmtSnow(0) ? '' : `<small>${fmtSnowRange(low, high)}</small>`;
+  // "213 cm" is too wide for a column at full size, so the unit is set small.
+  const total = fmtSnow(expected).replace(' cm', '<span> cm</span>');
+  return `<div><dt>${label}</dt><dd><b>${total}</b>${range}</dd></div>`;
+}
+
 function renderTotals() {
   const { frames } = S.selected;
   el.cardTotals.innerHTML = TOTALS.map(({ lead, label }) => {
     const f = frameAt(frames, lead);
-    const range =
-      fmtSnow(f.cum_p90_in) === fmtSnow(0) ? '' : `<small>${fmtSnowRange(f.cum_p10_in, f.cum_p90_in)}</small>`;
-    // "213 cm" is too wide for a column at full size, so the unit is set small.
-    const total = fmtSnow(f.cum_p50_in).replace(' cm', '<span> cm</span>');
-    return `<div><dt>${label}</dt><dd><b>${total}</b>${range}</dd></div>`;
+    return totalColumn(label, f.cum_p10_in, f.cum_p50_in, f.cum_p90_in);
   }).join('');
+}
+
+/** The switch in a resort's card and, when it is on, our own model's totals. Only some resorts have them. */
+function renderExperimental() {
+  const selected = S.selected;
+  const { place, experimental } = selected;
+  const on = getExperimentalOn();
+  // Until the totals have been asked for, the manifest's regions say which resorts have them.
+  const offered =
+    place?.kind === 'resort' &&
+    experimentalManifest !== null &&
+    (experimental === undefined ? experimentalManifest.regions.includes(place.score_region) : experimental !== null);
+  el.cardExp.hidden = !offered;
+  if (!offered) return;
+  el.expSwitch.setAttribute('aria-pressed', String(on));
+  el.expBlock.hidden = !on || !experimental;
+  if (!on) return;
+  if (experimental === undefined) {
+    loadExperimentalTotals(place.id).then((totals) => {
+      selected.experimental = totals;
+      if (S.selected === selected) renderExperimental();
+    });
+    return;
+  }
+  el.expTotals.innerHTML = TOTALS.map(({ lead, label }) => {
+    const { p10, p50, p90 } = experimental[lead];
+    return totalColumn(label, p10, p50, p90);
+  }).join('');
+  const init = fmtWhen(new Date(experimentalManifest.init_time_utc));
+  el.expNote.textContent = `Our own model, still being tested. It tends to run low in big storms. Mid-mountain, counted from ${init}, updated once a day.`;
 }
 
 /** "7:1, heavy and wet": inches of snow from each inch of water, in plain words. */
@@ -342,17 +420,22 @@ function describeRatio(value) {
 /** Facts for the time chosen on the time bar. */
 function renderFacts() {
   const { frames, phaseReady, elevFt, lat, lon } = S.selected;
-  const f = frames[S.timeIndex];
+  const f = frames[frameNearTime(frames, validDate(S.timeIndex))];
   const ptype = normalizePtype(f.ptype);
   const gust = toNum(f.gust_mph);
-  const when = fmtWhen(validDate(S.timeIndex));
+  const when = fmtWhen(new Date(f.valid_time_utc));
   const later = (value) => (phaseReady ? value : phaseState === 'error' ? 'Retrying…' : 'Loading…');
+  const phase = f.noPhase
+    ? []
+    : [
+        ['Falling then', later(ptype === 'unknown' ? 'Nothing' : ptype[0].toUpperCase() + ptype.slice(1))],
+        ['Snow level then', later(fmtFt(f.snow_level_ft))],
+        ['Snow ratio then', later(describeRatio(f.slr))],
+        ['Wind gusts then', later(gust === null ? '—' : fmtSpeed(gust))],
+      ];
   const facts = [
     [`Chance of ${sixInches()}+ by ${when}`, `${Math.round(prob6(f.cum_p10_in, f.cum_p50_in, f.cum_p90_in))}%`],
-    ['Falling then', later(ptype === 'unknown' ? 'Nothing' : ptype[0].toUpperCase() + ptype.slice(1))],
-    ['Snow level then', later(fmtFt(f.snow_level_ft))],
-    ['Snow ratio then', later(describeRatio(f.slr))],
-    ['Wind gusts then', later(gust === null ? '—' : fmtSpeed(gust))],
+    ...phase,
     ['Water by then', fmtWater(f.cum_qpf_in)],
     ['Elevation here', elevFt > 0 ? fmtFt(elevFt) : '—'],
     ['Location', `${Math.abs(lat).toFixed(2)}°${lat >= 0 ? 'N' : 'S'}, ${Math.abs(lon).toFixed(2)}°${lon >= 0 ? 'E' : 'W'}`],
@@ -363,20 +446,27 @@ function renderFacts() {
 }
 
 function renderCharts() {
-  for (const chart of charts) chart.destroy();
+  for (const { chart } of charts) chart.destroy();
   const { frames, phaseReady, elevFt, place } = S.selected;
-  const options = {
-    frames,
-    elevFt,
-    name: place?.name ?? 'this point',
-    activeStep: S.timeIndex,
-    onSelectStep: (index) => {
-      setPlaying(false);
-      setTime(index);
-    },
-  };
-  charts = [renderSnowChart(el.cardSnow, options)];
-  if (phaseReady) charts.push(renderRainSnowChart(el.cardCross, options));
+  const time = validDate(S.timeIndex);
+  const draw = (render, container, shown) => ({
+    frames: shown,
+    chart: render(container, {
+      frames: shown,
+      elevFt,
+      name: place?.name ?? 'this point',
+      activeStep: frameNearTime(shown, time),
+      onSelectStep: (index) => {
+        setPlaying(false);
+        setTime(stepNearTime(Date.parse(shown[index].valid_time_utc)));
+      },
+    }),
+  });
+  charts = [draw(renderSnowChart, el.cardSnow, frames)];
+  const phased = frames.filter((f) => !f.noPhase);
+  el.cardCrossSection.hidden = !phased.length;
+  if (!phased.length) return;
+  if (phaseReady) charts.push(draw(renderRainSnowChart, el.cardCross, phased));
   else renderCrossWaiting();
 }
 
@@ -414,7 +504,9 @@ function fillCard() {
   el.cardBody.hidden = !S.selected.frames;
   renderSubtitle();
   if (!S.selected.frames) return;
+  renderSince();
   renderTotals();
+  renderExperimental();
   renderFacts();
   renderCharts();
 }
@@ -429,7 +521,7 @@ async function loadResort(selected) {
   if (S.selected !== selected) return;
   if (!forecast) {
     selected.problem = 'The forecast could not be loaded. Close this and try again.';
-  } else if (forecast.initTime !== Date.parse(manifest.init_time_utc)) {
+  } else if (forecast.initTime !== Date.parse(normalManifest.init_time_utc)) {
     // The page was opened before this run came out; its time bar no longer fits.
     selected.problem = 'A newer forecast is out. Reload the page to see it.';
   } else {
@@ -442,7 +534,15 @@ async function loadResort(selected) {
 
 /** Open the card for a point; `move` brings the map to it, otherwise it only slides clear of the card. */
 function openPoint({ lat, lon, place = null }, { move = false, focus = true } = {}) {
-  const selected = { lat, lon, place, elevFt: toNum(place?.elev_ft) ?? 0, frames: null, phaseReady: false };
+  const selected = {
+    lat,
+    lon,
+    place,
+    elevFt: toNum(place?.elev_ft) ?? 0,
+    frames: null,
+    phaseReady: false,
+    experimental: undefined,
+  };
   S.selected = selected;
   pendingResort = null;
   map.setPin({ lat, lon });
@@ -463,7 +563,10 @@ function openPoint({ lat, lon, place = null }, { move = false, focus = true } = 
   else map.reveal(lat, lon, el.card.getBoundingClientRect());
   render();
 
-  if (place?.kind === 'resort') loadResort(selected);
+  if (place?.kind === 'resort') {
+    loadResort(selected);
+    checkExperimental();
+  }
   if (selected.elevFt <= 0) {
     elevationFt(lat, lon)
       .then((elevFt) => {
@@ -476,6 +579,62 @@ function openPoint({ lat, lon, place = null }, { move = false, focus = true } = 
       })
       .catch(() => {});
   }
+}
+
+/* -------------------------------------------------------------------------- */
+/* Experimental forecast                                                      */
+/* -------------------------------------------------------------------------- */
+
+/** Show the normal forecast on the time bar and map, or the experimental one, keeping the nearest time. */
+function showForecast(next, keepLead) {
+  if (next === manifest) return;
+  const time = validDate(S.timeIndex);
+  const lead = leads()[S.timeIndex];
+  manifest = next;
+  S.timeIndex = keepLead ? indexNearLead(lead) : stepNearTime(time);
+  el.timeSlider.max = String(leads().length - 1);
+  el.experimentalTag.hidden = manifest === normalManifest;
+  map.show(manifest);
+  renderAge();
+  if (S.selected) fillCard();
+  render();
+}
+
+const wantedForecast = () =>
+  experimentalManifest && getExperimentalOn() && SNOW_LAYERS.has(S.mode) ? experimentalManifest : normalManifest;
+
+/** Bring the map in line with the switch and the layer. */
+async function syncForecast(keepLead = false) {
+  const wanted = wantedForecast();
+  if (wanted !== normalManifest && !(await map.prepare(wanted))) {
+    // Its grid will not load: carry on as though there were no experimental forecast.
+    experimentalManifest = null;
+    renderMenuSwitch();
+    if (S.selected) renderExperimental();
+  }
+  // The switch or the layer may have changed while the grid was on its way.
+  else if (wanted === wantedForecast()) showForecast(wanted, keepLead);
+}
+
+let experimentalCheck = null;
+
+/** Find out, once, whether there is an experimental forecast to offer. */
+function checkExperimental() {
+  experimentalCheck ??= loadExperimentalManifest().then((found) => {
+    if (!found) return;
+    experimentalManifest = found;
+    renderMenuSwitch();
+    if (S.selected) renderExperimental();
+    // Still opening the page: the address's time is a lead hour, so keep that.
+    return syncForecast(true);
+  });
+}
+
+function toggleExperimental() {
+  setExperimentalOn(!getExperimentalOn());
+  renderMenuSwitch();
+  if (S.selected) renderExperimental();
+  syncForecast();
 }
 
 const openPlace = (place, options) =>
@@ -559,6 +718,7 @@ function bindEvents() {
   radioGroup(el.layerOptions, (value, clicked) => {
     S.mode = value;
     renderLayer();
+    syncForecast();
     render();
     if (clicked) el.menu.close();
   });
@@ -587,6 +747,8 @@ function bindEvents() {
   el.play.addEventListener('click', () => setPlaying(playTimer === null));
   el.cardClose.addEventListener('click', closeCard);
   el.cardShare.addEventListener('click', share);
+  el.expSwitch.addEventListener('click', toggleExperimental);
+  el.menuExpSwitch.addEventListener('click', toggleExperimental);
 
   // Capture: search and the menu are still open here when their own Escape is about to close them.
   document.addEventListener(
@@ -617,7 +779,7 @@ async function load() {
   });
   search.button.disabled = true;
   el.headerActions.prepend(search.button);
-  manifest = await window.__manifest;
+  manifest = normalManifest = await window.__manifest;
   if (!manifest?.grids?.conus) {
     fail('The forecast could not be loaded.');
     return;
@@ -660,6 +822,7 @@ async function load() {
   restore();
   renderLayer();
   render();
+  if (getExperimentalOn()) checkExperimental();
 }
 
 load();

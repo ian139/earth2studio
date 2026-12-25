@@ -107,7 +107,9 @@ def live_forecast(nbm: pd.DataFrame, stations: pd.DataFrame) -> pd.DataFrame:
     )
 
 
-def fetch_cycle(day: str, stations: pd.DataFrame) -> dict[str, pd.DataFrame]:
+def fetch_cycle(
+    day: str, stations: pd.DataFrame, sampler: type[backfill._GridSampler] = backfill._GridSampler
+) -> dict[str, pd.DataFrame]:
     """Download one 12 UTC run of every source, or fail if any part of it could not be read."""
     fetchers = {
         "nbm": backfill._fetch_nbm_cycle,
@@ -118,8 +120,8 @@ def fetch_cycle(day: str, stations: pd.DataFrame) -> dict[str, pd.DataFrame]:
     backfill.DOWNLOAD_FAILURES.clear()
     frames = {}
     for source, fetch in fetchers.items():
-        sampler = backfill._GridSampler(stations["lat"].to_numpy(), stations["lon"].to_numpy())
-        frames[source] = pd.DataFrame(fetch(day, stations, sampler))
+        at = sampler(stations["lat"].to_numpy(), stations["lon"].to_numpy())
+        frames[source] = pd.DataFrame(fetch(day, stations, at))
     failed = [f for f in backfill.DOWNLOAD_FAILURES if not _EXPECTED_MISSING.search(f)]
     if failed:
         raise RuntimeError(f"{len(failed)} downloads failed, first: {failed[:3]}")

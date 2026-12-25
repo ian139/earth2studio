@@ -18,16 +18,21 @@ import shutil
 import tempfile
 import time
 import urllib.request
+from collections.abc import Sequence
 from pathlib import Path
 
 from snowfall.catalog_na import SKI_TRACKER_DIR
 from snowfall.conus import find_latest_nbm_cycle
-from snowfall.conus.nbm_ingest import fetch_nbm_conus_cycle, parse_cycle_id
+from snowfall.conus.nbm_ingest import (
+    ConusCycleData,
+    fetch_nbm_conus_cycle,
+    parse_cycle_id,
+)
 from snowfall.conus.pack import _iso_utc, write_conus_cycle_bundle, write_latest_cycle
 from snowfall.conus.ranges import add_expected_and_ranges
 from snowfall.conus.regions import CORRIDOR_IDS
 from snowfall.conus.resorts import build_conus_resort_outputs
-from snowfall.nationwide import load_na_resorts
+from snowfall.nationwide import NAResort, load_na_resorts
 from snowfall.serve.cloudflare import deploy_cloudflare_site
 from snowfall.verify.regional_scorecard import main as score
 
@@ -51,8 +56,10 @@ def live_cycle_id() -> str | None:
         return None
 
 
-def build_cycle(cycle_id: str, data_dir: Path, ski_tracker: Path) -> Path:
-    """Fetch and pack one cycle into ``data_dir/conus``; returns its directory."""
+def load_cycle(
+    cycle_id: str, data_dir: Path, ski_tracker: Path
+) -> tuple[ConusCycleData, tuple[NAResort, ...]]:
+    """Fetch one cycle with the forecast the sites show, and the resorts it is for."""
     conus_dir = data_dir / "conus"
     cycle = fetch_nbm_conus_cycle(
         corridors=CORRIDOR_IDS,
@@ -64,6 +71,12 @@ def build_cycle(cycle_id: str, data_dir: Path, ski_tracker: Path) -> Path:
         raise FileNotFoundError(f"Resort list not found: {resorts_json}")
     resorts = load_na_resorts(resorts_json, store_dir=data_dir)
     add_expected_and_ranges(cycle, resorts)
+    return cycle, resorts
+
+
+def build_cycle(cycle: ConusCycleData, resorts: Sequence[NAResort], data_dir: Path) -> Path:
+    """Pack a cycle into ``data_dir/conus``; returns its directory."""
+    conus_dir = data_dir / "conus"
     cycle_dir = write_conus_cycle_bundle(cycle, conus_dir)
     fields = (
         "snow_p50_in",
@@ -93,7 +106,7 @@ def build_cycle(cycle_id: str, data_dir: Path, ski_tracker: Path) -> Path:
     for old in (conus_dir / "cycles").iterdir():
         if old != cycle_dir:
             shutil.rmtree(old)
-    logger.info("Built %s: %d grids, %d resorts", cycle_id, len(cycle.grids), len(resorts))
+    logger.info("Built %s: %d grids, %d resorts", cycle.cycle_id, len(cycle.grids), len(resorts))
     return cycle_dir
 
 
@@ -107,7 +120,8 @@ def publish(data_dir: Path, ski_tracker: Path, *, force: bool, dry_run: bool) ->
         return False
     logger.info("Publishing %s (live: %s)", latest, live)
 
-    cycle_dir = build_cycle(latest, data_dir, ski_tracker)
+    cycle, resorts = load_cycle(latest, data_dir, ski_tracker)
+    cycle_dir = build_cycle(cycle, resorts, data_dir)
     try:
         score(
             [

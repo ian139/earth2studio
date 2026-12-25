@@ -157,6 +157,18 @@ button:disabled {
   font-variant-numeric: tabular-nums;
 }
 
+.header-tag {
+  width: fit-content;
+  margin-top: 4px;
+  padding: 1px 8px;
+  border: 1px solid var(--accent);
+  border-radius: 9999px;
+  background: var(--accent-soft);
+  color: var(--ink);
+  font-size: 12px;
+  font-weight: 500;
+}
+
 .brand-name {
   color: var(--text);
   font-weight: 500;
@@ -266,6 +278,17 @@ button:disabled {
 
 #amount-note {
   padding: 6px 8px 0;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.menu-experimental {
+  margin-top: 8px;
+  padding: 4px 4px 0 12px;
+  border-top: 1px solid var(--line);
+}
+
+.menu-experimental p {
   color: var(--muted);
   font-size: 12px;
 }
@@ -596,6 +619,58 @@ button:disabled {
   margin: 6px 0 12px;
   color: var(--muted);
   font-size: 12px;
+}
+
+.experimental {
+  margin-bottom: 12px;
+  border-top: 1px solid var(--line);
+  border-bottom: 1px solid var(--line);
+}
+
+.switch {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  width: 100%;
+  min-height: 40px;
+  padding: 0;
+  font-weight: 500;
+  text-align: left;
+}
+
+.switch span {
+  flex: none;
+  width: 36px;
+  height: 22px;
+  padding: 3px;
+  border: 1px solid var(--muted);
+  border-radius: 9999px;
+  transition: background-color 120ms, border-color 120ms;
+}
+
+.switch span::after {
+  display: block;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: var(--muted);
+  content: '';
+  transition: transform 120ms, background-color 120ms;
+}
+
+.switch[aria-pressed='true'] span {
+  border-color: var(--ink);
+  background: var(--ink);
+}
+
+.switch[aria-pressed='true'] span::after {
+  background: #fff;
+  transform: translateX(14px);
+}
+
+.experimental .hint {
+  margin-bottom: 8px;
 }
 
 details {

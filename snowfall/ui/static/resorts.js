@@ -12,13 +12,14 @@ export function loadResorts() {
       return response.json();
     })
     .then((rows) =>
-      rows.map(({ slug, name, state, lat, lon, mid_ft }) => ({
+      rows.map(({ slug, name, state, score_region, lat, lon, mid_ft }) => ({
         id: slug,
         name,
         state,
         lat,
         lon,
         elev_ft: mid_ft,
+        score_region,
         kind: 'resort',
       })),
     )
@@ -32,6 +33,68 @@ export function loadResorts() {
 /** Published totals, keyed by the lead hour each ends at. */
 const WINDOWS = { 24: '24h', 72: '72h', 168: '7d', 264: '11d' };
 const forecasts = new Map();
+
+/** The ski site's second forecast, from our own model. There is not always one. */
+const EXPERIMENTAL_BASE = 'https://ski.immemorized.com/api/experimental';
+const EXPERIMENTAL_MAX_AGE_MS = 30 * 3600e3;
+const EXPERIMENTAL_KEY = 'snow-experimental';
+
+let experimentalManifest = null;
+let experimentalSummary = null;
+let experimentalOn = null;
+
+/** Resolves to the parsed file, or to null when it is missing or cannot be read. */
+const experimentalFile = (name) =>
+  fetch(`${EXPERIMENTAL_BASE}/${name}`)
+    .then((response) => (response.ok ? response.json() : null))
+    .catch(() => null);
+
+/**
+ * Resolves to the second forecast's manifest, its grids served from `grid_url`,
+ * or to null when there is no recent one. Asked for once per page load.
+ */
+export function loadExperimentalManifest() {
+  experimentalManifest ??= experimentalFile('manifest').then((manifest) =>
+    manifest?.grids?.conus && Date.now() - Date.parse(manifest.init_time_utc) <= EXPERIMENTAL_MAX_AGE_MS
+      ? { ...manifest, grid_url: `${EXPERIMENTAL_BASE}/grid` }
+      : null,
+  );
+  return experimentalManifest;
+}
+
+/**
+ * Resolves to a resort's second-forecast totals, `{ p10, p50, p90 }` inches keyed
+ * by lead hour, or to null when it has none. The file is asked for once per page load.
+ */
+export function loadExperimentalTotals(slug) {
+  experimentalSummary ??= experimentalFile('summary');
+  return experimentalSummary.then((rows) => {
+    const row = rows?.find((r) => r.slug === slug);
+    if (!row?.experimental) return null;
+    return Object.fromEntries(Object.entries(WINDOWS).map(([lead, key]) => [lead, row.totals[key]]));
+  });
+}
+
+/** Whether the reader left the experimental forecast switched on. */
+export function getExperimentalOn() {
+  if (experimentalOn === null) {
+    try {
+      experimentalOn = localStorage.getItem(EXPERIMENTAL_KEY) === 'on';
+    } catch {
+      experimentalOn = false;
+    }
+  }
+  return experimentalOn;
+}
+
+export function setExperimentalOn(on) {
+  experimentalOn = on;
+  try {
+    localStorage.setItem(EXPERIMENTAL_KEY, on ? 'on' : 'off');
+  } catch {
+    // Storage is blocked: the choice lasts for this visit.
+  }
+}
 
 /** Mid-mountain forecast steps in the shape of the map's `samplePoint` frames. */
 function toFrames({ steps, windows }) {

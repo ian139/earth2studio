@@ -132,18 +132,28 @@ export function createMap({
   // Bottom corners stack upward, so the data age sits just above the credits.
   map.addControl({ onAdd: () => ageElement, onRemove: () => ageElement.remove() }, 'bottom-right');
 
-  const weather = new ConusTextureArrayLayer({
-    id: 'weather',
-    manifest,
-    onGridLoaded: () => {
-      refresh();
-      onGridReady();
-    },
-    onGridError: (gridId) => {
-      if (gridId === 'conus') onError();
-    },
-    onPhaseState,
+  const forecastLayer = (source, onGridError) =>
+    new ConusTextureArrayLayer({
+      id: 'weather',
+      manifest: source,
+      onGridLoaded: () => {
+        refresh();
+        onGridReady();
+      },
+      onGridError,
+      onPhaseState,
+    });
+  const normal = forecastLayer(manifest, (gridId) => {
+    if (gridId === 'conus') onError();
   });
+  /** The experimental forecast's layer, made on first use and kept so switching back to it is instant. */
+  let experimental = null;
+  /** The one of the two that is on the map. */
+  let weather = normal;
+  /** The style layer the weather is drawn beneath. */
+  let above;
+  /** The forecast changed under an unchanged view. */
+  let swapped = false;
   if (onFirstPaint) map.once('load', onFirstPaint);
 
   const measure = document.createElement('canvas').getContext('2d');
@@ -402,7 +412,8 @@ export function createMap({
       },
       water?.id
     );
-    map.addLayer(weather, lines?.id);
+    above = lines?.id;
+    map.addLayer(weather, above);
 
     labelFilters = PLACE_LABEL_LAYERS.filter((id) => map.getLayer(id)).map((id) => [id, map.getFilter(id)]);
     for (const [id] of labelFilters) {
@@ -486,9 +497,46 @@ export function createMap({
     showing = map.isMoving() ? place : null;
   }
 
+  /** Snow amounts from the experimental forecast; snow level, type, ratio and wind from the normal one. */
+  function sampleBoth(lat, lon) {
+    const sample = weather.samplePoint(lat, lon);
+    if (!sample || weather === normal) return sample;
+    const other = normal.samplePoint(lat, lon);
+    const byTime = new Map(other?.frames.map((f) => [Date.parse(f.valid_time_utc), f]));
+    const frames = sample.frames.map((f) => {
+      const match = byTime.get(Date.parse(f.valid_time_utc));
+      // Only a time both forecasts have; other times say nothing rather than guess.
+      if (!match) return { ...f, noPhase: true };
+      const { snow_level_ft, slr, ptype, gust_mph } = match;
+      return { ...f, snow_level_ft, slr, ptype, gust_mph };
+    });
+    return { gridId: sample.gridId, phaseReady: other?.phaseReady ?? false, frames };
+  }
+
   return {
+    /** Fetch another forecast's overview grid ahead of `show`; resolves to whether it arrived. */
+    prepare(source) {
+      if (experimental?.manifest !== source) experimental = forecastLayer(source, () => {});
+      return experimental.preloadGrid('conus');
+    },
+
+    /** Draw the normal forecast, or the prepared one. Removing a layer frees its GPU textures. */
+    show(source) {
+      const next = source === manifest ? normal : experimental;
+      if (next === weather) return;
+      const added = Boolean(map.getLayer(weather.id));
+      if (added) map.removeLayer(weather.id);
+      weather = next;
+      if (view) weather.setState(view);
+      if (added) map.addLayer(weather, above);
+      // Cards borrow from the normal forecast, which may never have been on the map to load itself.
+      normal.preloadGrid('conus');
+      swapped = true;
+    },
+
     update(next) {
       const changed =
+        swapped ||
         !view ||
         view.mode !== next.mode ||
         view.percentile !== next.percentile ||
@@ -497,6 +545,7 @@ export function createMap({
         units !== getUnits();
       view = next;
       units = getUnits();
+      swapped = false;
       weather.setState(next);
       if (changed) refresh();
       // The panels may have resized even when the forecast did not.
@@ -505,7 +554,7 @@ export function createMap({
 
     showPlace,
 
-    samplePoint: (lat, lon) => weather.samplePoint(lat, lon),
+    samplePoint: sampleBoth,
 
     /** Mark a clicked spot, or clear the mark with null. */
     setPin(at) {
