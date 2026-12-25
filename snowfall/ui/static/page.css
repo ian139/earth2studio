@@ -3,6 +3,14 @@
  * stops the page from scrolling, so the few shared tokens are repeated here.
  */
 
+@font-face {
+  font-family: 'Inter';
+  font-style: normal;
+  font-weight: 400 500;
+  font-display: swap;
+  src: url('/fonts/inter-latin.woff2') format('woff2');
+}
+
 :root {
   --ground: #faf9f7;
   --line: rgba(31, 27, 22, 0.11);

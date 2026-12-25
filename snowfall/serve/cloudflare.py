@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -214,6 +216,104 @@ def ensure_vendor_maplibre(vendor_dir: Path) -> None:
         tmp.replace(path)
 
 
+def _minify_css(text: str) -> str:
+    """Strip comments and excess whitespace without altering CSS semantics."""
+    no_comments = re.sub(r"/\*.*?\*/", "", text, flags=re.S)
+    lines = [re.sub(r"\s{2,}", " ", ln.strip()) for ln in no_comments.splitlines()]
+    return "\n".join(ln for ln in lines if ln)
+
+
+def _find_esbuild() -> str | None:
+    env_bin = os.environ.get("ESBUILD_BIN")
+    if env_bin and Path(env_bin).is_file():
+        return env_bin
+    on_path = shutil.which("esbuild")
+    if on_path:
+        return on_path
+    wrangler = shutil.which("wrangler")
+    if wrangler:
+        sibling = Path(wrangler).resolve().parent / "esbuild"
+        if sibling.is_file():
+            return str(sibling)
+    return None
+
+
+def _bundle_static_assets(static_dir: Path, out_dir: Path) -> dict[str, int]:
+    """Emit hashed CSS (and JS when esbuild is available) under ``/assets/``."""
+    assets_dir = out_dir / "assets"
+    emitted: dict[str, int] = {}
+    css_names = ("styles.css", "map.css", "search.css")
+    if all((static_dir / n).is_file() for n in css_names):
+        merged = "\n".join(
+            _minify_css((static_dir / n).read_text(encoding="utf-8")) for n in css_names
+        ).encode("utf-8")
+        css_hash = hashlib.sha256(merged).hexdigest()[:8]
+        css_rel = f"assets/app.{css_hash}.css"
+        assets_dir.mkdir(parents=True, exist_ok=True)
+        (out_dir / css_rel).write_bytes(merged)
+        emitted[css_rel] = len(merged)
+
+    js_rel: str | None = None
+    esbuild = _find_esbuild()
+    entry = static_dir / "app.js"
+    if esbuild and entry.is_file():
+        assets_dir.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(suffix=".js", delete=False) as tmp:
+            tmp_path = Path(tmp.name)
+        try:
+            subprocess.run(  # noqa: S603
+                [
+                    esbuild,
+                    str(entry),
+                    "--bundle",
+                    "--format=esm",
+                    "--minify",
+                    "--target=es2022",
+                    f"--outfile={tmp_path}",
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            js_bytes = tmp_path.read_bytes()
+            js_hash = hashlib.sha256(js_bytes).hexdigest()[:8]
+            js_rel = f"assets/app.{js_hash}.js"
+            (out_dir / js_rel).write_bytes(js_bytes)
+            emitted[js_rel] = len(js_bytes)
+        finally:
+            tmp_path.unlink(missing_ok=True)
+
+    index_path = out_dir / "index.html"
+    if index_path.is_file() and (emitted or js_rel):
+        html = index_path.read_text(encoding="utf-8")
+        css_rel = next((k for k in emitted if k.endswith(".css")), None)
+        if css_rel:
+            css_block = (
+                '  <link rel="stylesheet" href="./styles.css" />\n'
+                '  <link rel="stylesheet" href="./map.css" />\n'
+                '  <link rel="stylesheet" href="./search.css" />'
+            )
+            if css_block in html:
+                html = html.replace(
+                    css_block, f'  <link rel="stylesheet" href="/{css_rel}" />', 1
+                )
+        if js_rel:
+            html = re.sub(
+                r'(?:  <link rel="modulepreload" href="\./[^"]+\.js" />\n)+',
+                f'  <link rel="modulepreload" href="/{js_rel}" />\n',
+                html,
+                count=1,
+            )
+            html = html.replace(
+                '<script type="module" src="./app.js"></script>',
+                f'<script type="module" src="/{js_rel}"></script>',
+                1,
+            )
+        index_path.write_text(html, encoding="utf-8")
+        emitted["index.html"] = index_path.stat().st_size
+    return emitted
+
+
 def build_cloudflare_site(
     data_dir: Path,
     out_dir: Path,
@@ -275,6 +375,7 @@ def build_cloudflare_site(
             page.write_text(html, encoding="utf-8")
             files[page.name] = page.stat().st_size
 
+    files.update(_bundle_static_assets(static_dir, out_dir))
     (out_dir / "_headers").write_text(_CF_HEADERS, encoding="utf-8")
     files["_headers"] = len(_CF_HEADERS)
 
