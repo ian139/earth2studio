@@ -34,16 +34,55 @@ _VENDOR_TIMEOUT_S = 30
 _CF_HEADERS = """/vendor/*
   Cache-Control: public, max-age=31536000, immutable
 
+/assets/*
+  Cache-Control: public, max-age=31536000, immutable
+
+/fonts/*
+  Cache-Control: public, max-age=31536000, immutable
+
+/dem/*
+  Cache-Control: public, max-age=31536000, immutable
+
 /cycles/*
   Cache-Control: public, max-age=31536000, immutable
 
 /api/latest.json
   Cache-Control: public, max-age=60, stale-while-revalidate=300
 
-/*.js
+/app.js
   Cache-Control: public, max-age=300, stale-while-revalidate=3600
 
-/*.css
+/map.js
+  Cache-Control: public, max-age=300, stale-while-revalidate=3600
+
+/charts.js
+  Cache-Control: public, max-age=300, stale-while-revalidate=3600
+
+/conus_layer.js
+  Cache-Control: public, max-age=300, stale-while-revalidate=3600
+
+/places.js
+  Cache-Control: public, max-age=300, stale-while-revalidate=3600
+
+/units.js
+  Cache-Control: public, max-age=300, stale-while-revalidate=3600
+
+/search.js
+  Cache-Control: public, max-age=300, stale-while-revalidate=3600
+
+/resorts.js
+  Cache-Control: public, max-age=300, stale-while-revalidate=3600
+
+/styles.css
+  Cache-Control: public, max-age=300, stale-while-revalidate=3600
+
+/map.css
+  Cache-Control: public, max-age=300, stale-while-revalidate=3600
+
+/search.css
+  Cache-Control: public, max-age=300, stale-while-revalidate=3600
+
+/page.css
   Cache-Control: public, max-age=300, stale-while-revalidate=3600
 
 /*.png

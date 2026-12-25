@@ -87,27 +87,45 @@ async function resolveActiveCyclePath(request, url, env) {
   return cyclePath;
 }
 
-async function serveConusBinary(key, request, url, env) {
+async function serveConusBinary(key, request, url, env, ctx) {
+  const isVersioned = url.pathname.startsWith("/cycles/") || url.searchParams.has("v");
+  const cacheControl = isVersioned ? CONUS_IMMUTABLE_CACHE : CONUS_LATEST_CACHE;
+  const gzipOk = acceptsGzip(request);
+  const canCache = request.method === "GET" && typeof caches !== "undefined" && caches.default;
+  const cacheKey = canCache
+    ? new Request(`${url.origin}${url.pathname}${url.search}${url.search ? "&" : "?"}__enc=${gzipOk ? "gz" : "raw"}`)
+    : null;
+  if (cacheKey) {
+    const hit = await caches.default.match(cacheKey);
+    if (hit) return new Response(hit.body, { status: hit.status, headers: hit.headers, encodeBody: "manual" });
+  }
   const resp = await fetchConusObject(key, request, url, env);
   if (!resp) return jsonError("Artifact unavailable", 404);
   const headers = new Headers();
   headers.set("content-type", "application/octet-stream");
-  const isVersioned = url.pathname.startsWith("/cycles/") || url.searchParams.has("v");
-  headers.set("cache-control", isVersioned ? CONUS_IMMUTABLE_CACHE : CONUS_LATEST_CACHE);
+  headers.set("cache-control", cacheControl);
   headers.set("vary", "Accept-Encoding");
-  if (request.method === "HEAD" || acceptsGzip(request)) {
+  if (request.method === "HEAD" || gzipOk) {
     headers.set("content-encoding", "gzip");
-    return new Response(request.method === "HEAD" ? null : resp.body, { status: 200, headers });
+    const response = new Response(request.method === "HEAD" ? null : resp.body, {
+      status: 200,
+      headers,
+      encodeBody: "manual",
+    });
+    if (cacheKey && ctx) ctx.waitUntil(caches.default.put(cacheKey, response.clone()));
+    return response;
   }
   if (typeof DecompressionStream === "function" && resp.body) {
     const stream = resp.body.pipeThrough(new DecompressionStream("gzip"));
-    return new Response(stream, { status: 200, headers });
+    const response = new Response(stream, { status: 200, headers });
+    if (cacheKey && ctx) ctx.waitUntil(caches.default.put(cacheKey, response.clone()));
+    return response;
   }
   headers.set("content-encoding", "gzip");
-  return new Response(resp.body, { status: 200, headers });
+  return new Response(resp.body, { status: 200, headers, encodeBody: "manual" });
 }
 
-async function handleConusRoute(request, url, env) {
+async function handleConusRoute(request, url, env, ctx) {
   if (request.method !== "GET" && request.method !== "HEAD") {
     return jsonError("Method not allowed", 405, { allow: "GET, HEAD" });
   }
@@ -125,7 +143,7 @@ async function handleConusRoute(request, url, env) {
     const key = url.pathname.slice(1);
     if (!isSafeRelPath(key)) return jsonError("Invalid path", 400);
     if (key.endsWith(".bin.gz") || key.endsWith(".gz")) {
-      return serveConusBinary(key, request, url, env);
+      return serveConusBinary(key, request, url, env, ctx);
     }
     const resp = await fetchConusObject(key, request, url, env);
     if (!resp) return jsonError("Artifact unavailable", 404);
@@ -184,7 +202,7 @@ async function handleConusRoute(request, url, env) {
     if (!ID_RE.test(gridId) || !ID_RE.test(layer)) return jsonError("Invalid grid path", 400);
     const cyclePath = await resolveActiveCyclePath(request, url, env);
     if (!cyclePath) return jsonError("CONUS unavailable", 404);
-    return serveConusBinary(`${cyclePath}/${gridId}/${layer}.bin.gz`, request, url, env);
+    return serveConusBinary(`${cyclePath}/${gridId}/${layer}.bin.gz`, request, url, env, ctx);
   }
 
   return jsonError("Not found", 404);
@@ -228,7 +246,7 @@ async function serveHome(request, url, env) {
 }
 
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     const url = new URL(request.url);
     // Opt-in redirect (disabled by default until the entire map is forecasted).
     // Set REDIRECT_ORIGIN="https://ski.immemorized.com" in wrangler vars to enable.
@@ -244,7 +262,7 @@ export default {
       || url.pathname.startsWith("/cycles/")
       || url.pathname.startsWith("/api/conus/")
     ) {
-      return handleConusRoute(request, url, env);
+      return handleConusRoute(request, url, env, ctx);
     }
 
     const route = JSON_ROUTES.get(url.pathname);
