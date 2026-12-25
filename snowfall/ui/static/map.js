@@ -20,8 +20,6 @@ import { US_PLACES } from './places.js';
 import { loadResorts } from './resorts.js';
 import { getUnits } from './units.js';
 
-const maplibregl = window.maplibregl;
-
 const BASEMAP_STYLE = 'https://tiles.openfreemap.org/styles/positron';
 const TERRAIN_TILES = 'https://s3.amazonaws.com/elevation-tiles-prod/terrarium/{z}/{x}/{y}.png';
 /** The opening view: the contiguous USA and southern Canada, on phones both coasts with a margin. */
@@ -99,6 +97,7 @@ export function createMap({
   onPhaseState,
   onFirstPaint,
 }) {
+  const maplibregl = window.maplibregl;
   if (!maplibregl) return null;
 
   const narrow = matchMedia('(max-width: 820px)');

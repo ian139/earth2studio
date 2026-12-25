@@ -250,12 +250,28 @@ def build_cloudflare_site(
     files.update(write_share_files(out_dir, cycle_dir, static_dir))
     # Crawlers cache a preview image by its address, so the home card's changes with the cycle.
     home_card = f"{SITE_URL}/cards/home.png"
+    manifest_path = cycle_dir / "manifest.json"
+    inline_manifest_json = ""
+    if manifest_path.is_file():
+        manifest_obj = json.loads(manifest_path.read_text(encoding="utf-8"))
+        # Escape </ so JSON strings can never close the enclosing <script> tag.
+        inline_manifest_json = json.dumps(
+            manifest_obj, separators=(",", ":"), allow_nan=False
+        ).replace("</", "<\\/")
     for page in out_dir.glob("*.html"):
         html = page.read_text(encoding="utf-8")
+        changed = False
         if home_card in html:
-            page.write_text(
-                html.replace(home_card, f"{home_card}?v={cycle_id}"), encoding="utf-8"
-            )
+            html = html.replace(home_card, f"{home_card}?v={cycle_id}")
+            changed = True
+        if page.name == "index.html" and inline_manifest_json:
+            marker = "<!--INLINE_MANIFEST-->"
+            tag = f"<script>window.__INLINE_MANIFEST={inline_manifest_json};</script>"
+            if marker in html:
+                html = html.replace(marker, tag, 1)
+                changed = True
+        if changed:
+            page.write_text(html, encoding="utf-8")
             files[page.name] = page.stat().st_size
 
     (out_dir / "_headers").write_text(_CF_HEADERS, encoding="utf-8")

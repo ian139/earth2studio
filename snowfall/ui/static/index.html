@@ -20,21 +20,28 @@
   <link rel="icon" type="image/png" sizes="32x32" href="./favicon.png" />
   <link rel="icon" type="image/png" sizes="192x192" href="./icon-192.png" />
   <link rel="apple-touch-icon" href="./apple-touch-icon.png" />
-  <!-- Runs before any stylesheet so the data request is never blocked on CSS. -->
+  <!--INLINE_MANIFEST-->
+  <!-- Runs before any stylesheet so data and style requests are never blocked on CSS or MapLibre. -->
   <script>
-    window.__manifest = fetch('/api/conus/manifest').then((r) => (r.ok ? r.json() : null)).catch(() => null);
+    window.__manifest = window.__INLINE_MANIFEST
+      ? Promise.resolve(window.__INLINE_MANIFEST)
+      : fetch('/api/conus/manifest').then((r) => (r.ok ? r.json() : null)).catch(() => null);
     window.__conusSnowQpf = window.__manifest
       .then((m) => {
         if (!m) return null;
         const v = encodeURIComponent(m.generated_at_utc || m.cycle_id || '');
-        return fetch(`/api/conus/grid/conus/snow_qpf.bin${v ? '?v=' + v : ''}`)
-          .then((r) => (r.ok ? r.arrayBuffer() : null));
+        const fastLayers = m.fast_layers || [];
+        const layer = fastLayers.includes('snow_p50') ? 'snow_p50' : 'snow_qpf';
+        const url = `/api/conus/grid/conus/${layer}.bin${v ? '?v=' + v : ''}`;
+        return fetch(url).then((r) => (r.ok ? r.arrayBuffer().then((buf) => ({ layer, buf })) : null));
       })
       .catch(() => null);
+    window.__maplibreReady = new Promise((resolve) => {
+      window.__resolveMaplibre = resolve;
+    });
   </script>
   <link rel="preload" href="./vendor/maplibre-gl.js?v=4.7.1" as="script" />
   <link rel="preconnect" href="https://tiles.openfreemap.org" crossorigin />
-  <link rel="preconnect" href="https://s3.amazonaws.com" crossorigin />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link rel="modulepreload" href="./app.js" />
@@ -51,6 +58,7 @@
   <link rel="stylesheet" href="./styles.css" />
   <link rel="stylesheet" href="./map.css" />
   <link rel="stylesheet" href="./search.css" />
+  <script async src="./vendor/maplibre-gl.js?v=4.7.1" onload="window.__resolveMaplibre && window.__resolveMaplibre(window.maplibregl)" onerror="var s=document.createElement('script');s.src='https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.js';s.crossOrigin='';s.onload=function(){window.__resolveMaplibre && window.__resolveMaplibre(window.maplibregl)};s.onerror=function(){window.__resolveMaplibre && window.__resolveMaplibre(null)};document.head.appendChild(s)"></script>
 </head>
 <body>
   <main id="map" aria-label="Forecast map"></main>
@@ -171,11 +179,6 @@
 
   <noscript>The snow forecast map needs JavaScript.</noscript>
 
-  <script src="./vendor/maplibre-gl.js?v=4.7.1"></script>
-  <!-- document.write keeps the fallback parser-blocking: map.js reads window.maplibregl as it loads. -->
-  <script>
-    window.maplibregl || document.write('<script src="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.js" crossorigin=""><\/script>');
-  </script>
   <script type="module" src="./app.js"></script>
 </body>
 </html>

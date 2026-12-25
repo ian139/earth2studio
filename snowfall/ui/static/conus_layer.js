@@ -350,7 +350,12 @@ async function fetchLayerBlob(manifest, gridId, layerName) {
       ? window.__conusSnowQpf
       : null;
   if (prefetched) window.__conusSnowQpf = null;
-  let buffer = prefetched ? await prefetched : null;
+  let buffer = null;
+  if (prefetched) {
+    const resolved = await prefetched;
+    if (resolved && resolved.layer === layerName) buffer = resolved.buf;
+    else if (resolved instanceof ArrayBuffer) buffer = resolved;
+  }
   if (!buffer) {
     const response = await fetch(url);
     if (!response.ok) throw new Error(`HTTP ${response.status} for ${url}`);
