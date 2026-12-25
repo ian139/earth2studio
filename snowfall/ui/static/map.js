@@ -514,10 +514,10 @@ export function createMap({
   }
 
   return {
-    /** Fetch another forecast's overview grid ahead of `show`; resolves to whether it arrived. */
+    /** Fetch what the view needs of another forecast ahead of `show`; resolves to whether it can be drawn. */
     prepare(source) {
       if (experimental?.manifest !== source) experimental = forecastLayer(source, () => {});
-      return experimental.preloadGrid('conus');
+      return experimental.loadSnow(map);
     },
 
     /** Draw the normal forecast, or the prepared one. Removing a layer frees its GPU textures. */

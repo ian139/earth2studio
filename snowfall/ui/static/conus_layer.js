@@ -1021,6 +1021,17 @@ export class ConusTextureArrayLayer {
     this.onPhaseState(state);
   }
 
+  /** Fetch the snow a view needs, before the layer is on the map; resolves to whether the overview arrived. */
+  async loadSnow(map) {
+    const wanted = ['conus'];
+    if (map.getZoom() >= CORRIDOR_MIN_ZOOM) {
+      const viewBounds = map.getBounds();
+      wanted.push(...CORRIDOR_IDS.filter((id) => this.grids.has(id) && fillsView(this.grids.get(id).meta.bounds, viewBounds)));
+    }
+    const [ok] = await Promise.all(wanted.map((id) => this.preloadGrid(id)));
+    return ok;
+  }
+
   /** Fetch what the current view and layer need beyond the CONUS snow grid. */
   _loadForView() {
     const needsPhase = this._needsPhase();
