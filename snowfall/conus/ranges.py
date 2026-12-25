@@ -1,0 +1,126 @@
+"""Low and high ends of the snow forecast, learned from past NBM errors.
+
+``range_table.json`` holds how far measured snow fell from NBM's main snowfall
+number (10th and 90th percentile, relative to the forecast) by region, forecast
+size and window length. It is the NBM-only range of the frozen v3 model, fitted
+on the winters ending 2024 to 2026 (``snowfall/reports/stage-3-honest-range.md``).
+
+The table has steps and four windows. Here it is interpolated between forecast
+sizes, lead times and regions, so maps and charts have no jumps.
+"""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Sequence
+from functools import cache
+from pathlib import Path
+
+import numpy as np
+
+from snowfall.conus.nbm_ingest import ConusCycleData
+from snowfall.nationwide import NAResort
+
+TABLE_PATH = Path(__file__).with_name("range_table.json")
+
+# Regions blend over about this distance; far from every resort the all-region errors apply.
+_BLEND_KM = 110.0
+_ALL_REGIONS_WEIGHT = 0.02
+_EARTH_DIAMETER_KM = 12742.0
+_CHUNK = 16384
+
+
+@cache
+def _table() -> tuple[tuple[str, ...], np.ndarray, np.ndarray, np.ndarray]:
+    """Regions, log window days, size knots, and quantiles ``(window, region, knot, low high)``.
+
+    The last region is all regions together. The first knot is a dry forecast, with no spread.
+    """
+    raw = json.loads(TABLE_PATH.read_text(encoding="utf-8"))
+    quantiles = np.asarray(raw["quantiles"], dtype=np.float64)
+    dry = np.zeros_like(quantiles[:, :, :1])
+    return (
+        tuple(raw["regions"]),
+        np.log(np.asarray(raw["window_days"], dtype=np.float64)),
+        np.concatenate([[0.0], raw["size_knots"]]),
+        np.concatenate([dry, quantiles], axis=2),
+    )
+
+
+def region_weights(
+    lat: np.ndarray,
+    lon: np.ndarray,
+    resorts: Sequence[NAResort],
+) -> np.ndarray:
+    """How much each region's errors count at each point, shape ``(points, regions + 1)``.
+
+    The resorts mark out where each region is.
+    """
+    regions = _table()[0]
+    unknown = {r.score_region for r in resorts} - set(regions)
+    if unknown:
+        raise ValueError(f"No range for regions {sorted(unknown)}")
+    a_lat = np.radians([r.lat for r in resorts])
+    a_lon = np.radians([r.lon for r in resorts])
+    member = np.zeros((len(resorts), len(regions) + 1))
+    member[np.arange(len(resorts)), [regions.index(r.score_region) for r in resorts]] = 1.0
+    p_lat = np.radians(np.asarray(lat, dtype=np.float64)).ravel()
+    p_lon = np.radians(np.asarray(lon, dtype=np.float64)).ravel()
+    out = np.empty((p_lat.size, len(regions) + 1))
+    for i in range(0, p_lat.size, _CHUNK):
+        la, lo = p_lat[i : i + _CHUNK, None], p_lon[i : i + _CHUNK, None]
+        h = np.sin((la - a_lat) / 2) ** 2 + np.cos(la) * np.cos(a_lat) * np.sin((lo - a_lon) / 2) ** 2
+        km = _EARTH_DIAMETER_KM * np.arcsin(np.sqrt(h))
+        out[i : i + _CHUNK] = np.exp(-0.5 * (km / _BLEND_KM) ** 2) @ member
+    out[:, -1] += _ALL_REGIONS_WEIGHT
+    return out / out.sum(axis=1, keepdims=True)
+
+
+def cumulative_range(
+    lead_hours: Sequence[int],
+    main_in: np.ndarray,
+    expected_in: np.ndarray,
+    weights: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Low and high running totals, each shaped like the inputs ``(steps, points)``.
+
+    ``main_in`` is NBM's main snowfall number and ``expected_in`` the total the
+    sites show, both running totals. The range always contains the shown total
+    and never falls as time goes on.
+    """
+    _, log_windows, knots, quantiles = _table()
+    low = np.empty(main_in.shape, dtype=np.float32)
+    high = np.empty(main_in.shape, dtype=np.float32)
+    points = np.arange(main_in.shape[1])
+    for t, lead in enumerate(lead_hours):
+        days = lead / 24.0
+        at = np.clip(np.log(days), log_windows[0], log_windows[-1])
+        w = min(int(np.searchsorted(log_windows, at, side="right")) - 1, len(log_windows) - 2)
+        f = (at - log_windows[w]) / (log_windows[w + 1] - log_windows[w])
+        by_region = quantiles[w] * (1.0 - f) + quantiles[w + 1] * f
+        curves = np.tensordot(weights, by_region, axes=(1, 0))
+
+        main = np.maximum(main_in[t].astype(np.float64), 0.0)
+        size = main / np.sqrt(days)
+        k = np.clip(np.searchsorted(knots, size, side="right") - 1, 0, len(knots) - 2)
+        g = np.clip((size - knots[k]) / (knots[k + 1] - knots[k]), 0.0, 1.0)[:, None]
+        rel = curves[points, k] * (1.0 - g) + curves[points, k + 1] * g
+        spread = rel * np.maximum(main, 0.5 * np.sqrt(days))[:, None]
+        low[t] = np.clip(main + spread[:, 0], 0.0, expected_in[t])
+        high[t] = np.maximum(main + spread[:, 1], expected_in[t])
+    return np.maximum.accumulate(low, axis=0), np.maximum.accumulate(high, axis=0)
+
+
+def add_ranges(cycle: ConusCycleData, resorts: Sequence[NAResort]) -> None:
+    """Fill in the low and high running totals of every map grid."""
+    for grid in cycle.grids.values():
+        shape = grid.snow_main_in.shape
+        lats, lons = grid.spec.latlon_mesh()
+        low, high = cumulative_range(
+            cycle.lead_hours,
+            np.cumsum(grid.snow_main_in, axis=0, dtype=np.float32).reshape(shape[0], -1),
+            grid.cum_snow_p50_in.reshape(shape[0], -1),
+            region_weights(lats, lons, resorts),
+        )
+        grid.cum_snow_p10_in = low.reshape(shape)
+        grid.cum_snow_p90_in = high.reshape(shape)

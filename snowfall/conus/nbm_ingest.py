@@ -92,9 +92,8 @@ class ConusGridData:
     """Per-grid projected NBM arrays of shape ``(T, H, W)``."""
 
     spec: GridSpec
-    snow_p50_in: np.ndarray
-    snow_p90_in: np.ndarray
-    snow_p10_in: np.ndarray
+    snow_p50_in: np.ndarray  # median where NBM has one (first two days), else its main number
+    snow_main_in: np.ndarray  # main (deterministic) number throughout
     qpf_in: np.ndarray
     snow_level_ft: np.ndarray
     slr: np.ndarray
@@ -102,9 +101,10 @@ class ConusGridData:
     gust_mph: np.ndarray
     temp_c: np.ndarray
     cum_snow_p50_in: np.ndarray
-    cum_snow_p90_in: np.ndarray
-    cum_snow_p10_in: np.ndarray
     cum_qpf_in: np.ndarray
+    # Low and high ends of the running total, from `add_ranges`.
+    cum_snow_p10_in: np.ndarray | None = None
+    cum_snow_p90_in: np.ndarray | None = None
 
 
 @dataclass
@@ -216,11 +216,6 @@ def select_nbm_messages(
         if existing is None:
             chosen[key] = candidate
             return
-        if candidate.field_name == "snow_p50":
-            # Prefer percentile 50% level over deterministic for ASNOW median.
-            if not candidate.is_deterministic and existing.is_deterministic:
-                chosen[key] = candidate
-            return
         # Prefer deterministic over percentile/fallback for all other fields.
         if candidate.is_deterministic and not existing.is_deterministic:
             chosen[key] = candidate
@@ -245,27 +240,7 @@ def select_nbm_messages(
                 continue
             if "std dev" in extra_l or "prob " in extra_l:
                 continue
-            if "10% level" in extra_l:
-                _put(
-                    SelectedMessage(
-                        record=rec,
-                        field_name="snow_p10",
-                        lead_hour=lead,
-                        unit_scale=METERS_TO_INCHES,
-                        is_deterministic=False,
-                    )
-                )
-            elif "90% level" in extra_l:
-                _put(
-                    SelectedMessage(
-                        record=rec,
-                        field_name="snow_p90",
-                        lead_hour=lead,
-                        unit_scale=METERS_TO_INCHES,
-                        is_deterministic=False,
-                    )
-                )
-            elif "50% level" in extra_l:
+            if "50% level" in extra_l:
                 _put(
                     SelectedMessage(
                         record=rec,
@@ -279,7 +254,7 @@ def select_nbm_messages(
                 _put(
                     SelectedMessage(
                         record=rec,
-                        field_name="snow_p50",
+                        field_name="snow_main",
                         lead_hour=lead,
                         unit_scale=METERS_TO_INCHES,
                         is_deterministic=True,
@@ -558,7 +533,7 @@ def fetch_nbm_conus_cycle(
     cache_dir = Path(lut_cache_dir) if lut_cache_dir is not None else None
 
     # Build 6-hour sub-lead decomposition so 12h and 24h frames sum all constituent steps.
-    step_fields = {"snow_p50", "snow_p10", "snow_p90", "qpf"}
+    step_fields = {"snow_main", "snow_p50", "qpf"}
     frame_sub_leads: list[list[int]] = []
     sub_lead_targets: dict[int, list[tuple[int, bool]]] = {}
     unique_sub_leads: list[int] = []
@@ -574,6 +549,7 @@ def fetch_nbm_conus_cycle(
 
     # Fetch and parse .idx manifests for each unique 6-hour sub-lead in parallel.
     idx_jobs: list[tuple[int, str, SelectedMessage]] = []
+    with_median: set[int] = set()
     with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
         idx_futures = {
             pool.submit(_fetch_text, f"{nbm_grib_url(init_time_utc, sub_lh)}.idx", timeout): sub_lh
@@ -584,9 +560,11 @@ def fetch_nbm_conus_cycle(
             grib_url = nbm_grib_url(init_time_utc, sub_lh)
             messages = select_nbm_messages(parse_idx(fut.result()), lead_hours=(sub_lh,))
             # A missing step would read as zero snow, so an incomplete cycle is an error.
-            missing = {"snow_p50", "qpf"} - {msg.field_name for msg in messages}
+            missing = {"snow_main", "qpf"} - {msg.field_name for msg in messages}
             if missing:
                 raise RuntimeError(f"NBM {cycle_id} f{sub_lh:03d} is missing {sorted(missing)}")
+            if any(msg.field_name == "snow_p50" for msg in messages):
+                with_median.add(sub_lh)
             need_inst = any(is_inst for _, is_inst in sub_lead_targets[sub_lh])
             for msg in messages:
                 if msg.field_name not in step_fields and not need_inst:
@@ -595,9 +573,8 @@ def fetch_nbm_conus_cycle(
 
     t_count = len(leads)
     field_names = (
+        "snow_main",
         "snow_p50",
-        "snow_p90",
-        "snow_p10",
         "qpf",
         "snow_level",
         "slr",
@@ -614,9 +591,6 @@ def fetch_nbm_conus_cycle(
             for fn in field_names
         }
         for spec in specs
-    }
-    downloaded_fields_by_sub_lead: dict[int, set[str]] = {
-        sub_lh: set() for sub_lh in unique_sub_leads
     }
 
     luts: dict[str, ReprojectionLUT] | None = None
@@ -648,78 +622,26 @@ def fetch_nbm_conus_cycle(
             if msg.unit_scale != 1.0 or msg.unit_offset != 0.0:
                 arr = arr * np.float32(msg.unit_scale) + np.float32(msg.unit_offset)
 
-            downloaded_fields_by_sub_lead[sub_lh].add(msg.field_name)
             fill_val = np.nan if msg.field_name in {"snow_level", "slr"} else 0.0
             is_step = msg.field_name in step_fields
+            targets = [msg.field_name]
+            if msg.field_name == "snow_main" and sub_lh not in with_median:
+                targets.append("snow_p50")
             for spec in specs:
                 projected = luts[spec.grid_id].apply(arr, fill=fill_val)
                 for t_idx, is_inst in sub_lead_targets[sub_lh]:
                     if is_step:
-                        buffers[spec.grid_id][msg.field_name][t_idx] += projected
+                        for name in targets:
+                            buffers[spec.grid_id][name][t_idx] += projected
                     elif is_inst:
                         buffers[spec.grid_id][msg.field_name][t_idx] = projected
             # Release raw 3.7M-cell array immediately.
             del arr, vals, grb, raw
 
-    has_real_pct = [
-        bool(
-            p50_subs := [
-                sl for sl in frame_sub_leads[t_idx] if "snow_p50" in downloaded_fields_by_sub_lead[sl]
-            ]
-        )
-        and all(
-            "snow_p10" in downloaded_fields_by_sub_lead[sl]
-            and "snow_p90" in downloaded_fields_by_sub_lead[sl]
-            for sl in p50_subs
-        )
-        for t_idx in range(t_count)
-    ]
-
     grids: dict[str, ConusGridData] = {}
     for spec in specs:
         buf = buffers[spec.grid_id]
         snow_p50 = np.maximum(buf["snow_p50"], np.float32(0.0))
-        snow_p90 = np.maximum(buf["snow_p90"], snow_p50)
-        snow_p10 = np.clip(buf["snow_p10"], np.float32(0.0), snow_p50)
-
-        rel_samples: list[np.ndarray] = []
-        for t_idx in range(t_count):
-            if not has_real_pct[t_idx]:
-                continue
-            wet = snow_p50[t_idx] > np.float32(0.05)
-            if np.any(wet):
-                sigma_t = (snow_p90[t_idx, wet] - snow_p10[t_idx, wet]) / np.float32(2.5631)
-                rel_samples.append(sigma_t / snow_p50[t_idx, wet])
-        if rel_samples:
-            sigma_rel_base = float(np.clip(np.median(np.concatenate(rel_samples)), 0.15, 0.85))
-        else:
-            sigma_rel_base = 0.35
-
-        for t_idx in range(t_count):
-            if has_real_pct[t_idx]:
-                continue
-            rel = min(0.85, sigma_rel_base * float(np.sqrt(leads[t_idx] / 54.0)))
-            snow_p10[t_idx] = np.maximum(
-                np.float32(0.0),
-                snow_p50[t_idx] * np.float32(max(0.0, 1.0 - 1.28155 * rel)),
-            )
-            snow_p90[t_idx] = snow_p50[t_idx] * np.float32(1.0 + 1.28155 * rel)
-
-        snow_p10 = np.clip(snow_p10, np.float32(0.0), snow_p50)
-        snow_p90 = np.maximum(snow_p90, snow_p50)
-
-        step_sigma = np.maximum(np.float32(0.0), (snow_p90 - snow_p10) / np.float32(2.5631))
-        s1 = np.cumsum(step_sigma, axis=0, dtype=np.float32)
-        s2 = np.cumsum(step_sigma * step_sigma, axis=0, dtype=np.float32)
-        cum_sigma = np.sqrt(np.float32(0.75) * s1 * s1 + np.float32(0.25) * s2)
-        cum_p50 = np.cumsum(snow_p50, axis=0, dtype=np.float32)
-        cum_p10 = np.maximum(np.float32(0.0), cum_p50 - np.float32(1.28155) * cum_sigma)
-        cum_p90 = cum_p50 + np.float32(1.28155) * cum_sigma
-        cum_p10 = np.clip(cum_p10, np.float32(0.0), cum_p50)
-        cum_p90 = np.maximum(cum_p90, cum_p50)
-        zero_mask = cum_p50 <= np.float32(0.0)
-        cum_p10[zero_mask] = np.float32(0.0)
-        cum_p90[zero_mask] = np.float32(0.0)
 
         qpf = np.maximum(buf["qpf"], np.float32(0.0))
         snow_lvl = np.where(
@@ -740,17 +662,14 @@ def fetch_nbm_conus_cycle(
         grids[spec.grid_id] = ConusGridData(
             spec=spec,
             snow_p50_in=snow_p50,
-            snow_p90_in=snow_p90,
-            snow_p10_in=snow_p10,
+            snow_main_in=np.maximum(buf["snow_main"], np.float32(0.0)),
             qpf_in=qpf,
             snow_level_ft=snow_lvl,
             slr=slr,
             ptype=ptype,
             gust_mph=gust,
             temp_c=temp_c,
-            cum_snow_p50_in=cum_p50,
-            cum_snow_p90_in=cum_p90,
-            cum_snow_p10_in=cum_p10,
+            cum_snow_p50_in=np.cumsum(snow_p50, axis=0, dtype=np.float32),
             cum_qpf_in=np.cumsum(qpf, axis=0, dtype=np.float32),
         )
 

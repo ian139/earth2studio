@@ -411,6 +411,12 @@ float normCdf(float z) {
   return 0.5 * (1.0 + (z >= 0.0 ? erfv : -erfv));
 }
 
+// Chance of 6"+. The range is lopsided, so each side has its own spread.
+float prob6(float low, float mid, float high) {
+  float side = mid < 6.0 ? high - mid : mid - low;
+  return 100.0 * (1.0 - normCdf((6.0 - mid) / max(0.25, side / 1.28155)));
+}
+
 float crossing(float edge, float value, float feather) {
   return smoothstep(edge - feather, edge + feather, value);
 }
@@ -551,8 +557,7 @@ void main() {
       color = binColor(slr, feather);
     }
   } else {
-    float sigma = max(0.25, (snow.g - snow.b) / 2.5631);
-    float prob = 100.0 * (1.0 - normCdf((6.0 - snow.r) / sigma));
+    float prob = prob6(snow.b, snow.r, snow.g);
     float feather = max(fwidth(prob) * 0.75, 0.1);
     color = binColor(prob, feather);
   }
@@ -658,8 +663,7 @@ void main() {
       color = binColor(slr, feather);
     }
   } else {
-    float sigma = max(0.25, (snow.g - snow.b) / 2.5631);
-    float prob = 100.0 * (1.0 - normCdf((6.0 - snow.r) / sigma));
+    float prob = prob6(snow.b, snow.r, snow.g);
     float feather = max(fwidth(prob) * 0.75, 0.1);
     color = binColor(prob, feather);
   }
@@ -713,13 +717,19 @@ function decodePtypeByte(b) {
   return 'snow';
 }
 
-export function normCdf(z) {
+function normCdf(z) {
   const x = Math.abs(z) * Math.SQRT1_2;
   const t = 1.0 / (1.0 + 0.3275911 * x);
   const poly =
     t * (0.254829592 + t * (-0.284496736 + t * (1.421413741 + t * (-1.453152027 + t * 1.061405429))));
   const erfv = 1.0 - poly * Math.exp(-x * x);
   return 0.5 * (1.0 + (z >= 0.0 ? erfv : -erfv));
+}
+
+/** Percent chance of 6"+. The range is lopsided, so each side has its own spread. */
+export function prob6(low, mid, high) {
+  const side = mid < 6 ? high - mid : mid - low;
+  return 100 * (1 - normCdf((6 - mid) / Math.max(0.25, side / 1.28155)));
 }
 
 function pointInBounds(bounds, lat, lon) {
@@ -1132,8 +1142,6 @@ export class ConusTextureArrayLayer {
     const { x0, y0, x1, y1, tx, ty, nx, ny } = this._gridCoords(entry, lat, lon);
     const snowMax = this.manifest?.snow_max_in ?? 96;
     const s = sampleGridFrame(entry, f, x0, y0, x1, y1, tx, ty, nx, ny, snowMax);
-    const sigma = Math.max(0.25, (s.p90 - s.p10) / 2.5631);
-    const prob6 = 100 * (1 - normCdf((6 - s.p50) / sigma));
     return {
       gridId: entry.id,
       cum_p10_in: s.p10,
@@ -1143,7 +1151,7 @@ export class ConusTextureArrayLayer {
       slr: s.slr,
       ptype: s.ptype,
       gust_mph: s.gust,
-      prob6,
+      prob6: prob6(s.p10, s.p50, s.p90),
     };
   }
 

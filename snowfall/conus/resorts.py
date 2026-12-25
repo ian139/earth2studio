@@ -11,6 +11,7 @@ from typing import Any
 
 import numpy as np
 
+from snowfall.conus.ranges import cumulative_range, region_weights
 from snowfall.nationwide import NAResort
 
 SUMMARY_WINDOWS_H: tuple[tuple[str, int], ...] = (
@@ -34,7 +35,9 @@ def _ptype_label(value: float) -> str:
 
 
 def _prob_6in(p10: float, p50: float, p90: float) -> float:
-    sigma = max(0.25, (p90 - p10) / 2.5631)
+    # The range is lopsided, so each side has its own spread.
+    side = p90 - p50 if p50 < 6.0 else p50 - p10
+    sigma = max(0.25, side / 1.28155)
     z = (6.0 - p50) / sigma
     prob = 1.0 - 0.5 * (1.0 + math.erf(z / math.sqrt(2.0)))
     return round(prob, 3)
@@ -136,29 +139,16 @@ def _in_bounds(lat: float, lon: float, bounds: Sequence[Sequence[float]]) -> boo
     return lat_min <= lat <= lat_max and lon_min <= lon <= lon_max
 
 
-def _elevation_scale(
-    elev_ft: np.ndarray,
-    mid_ft: np.ndarray,
-    snow_level_ft: np.ndarray,
-) -> np.ndarray:
-    """Mild elevation-band scaling factor relative to mid elevation and snow level."""
-    orographic = np.clip(1.0 + (elev_ft - mid_ft) / 12000.0, 0.88, 1.15)
-    below_sl = np.clip(0.5 + (elev_ft - snow_level_ft) / 2000.0, 0.1, 1.0)
-    has_sl = np.isfinite(snow_level_ft)
-    return np.where(~has_sl | (elev_ft >= snow_level_ft), orographic, orographic * below_sl).astype(
-        np.float32
-    )
+def _orographic(elev_ft: np.ndarray, mid_ft: np.ndarray) -> np.ndarray:
+    """Mild snowfall scaling with height relative to mid-mountain."""
+    return np.clip(1.0 + (elev_ft - mid_ft) / 12000.0, 0.88, 1.15).astype(np.float32)
 
 
-def _clamp_snow_triplets(
-    p10: np.ndarray,
-    p50: np.ndarray,
-    p90: np.ndarray,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    c10 = np.maximum(np.nan_to_num(p10, nan=0.0, posinf=0.0, neginf=0.0), 0.0)
-    c50 = np.maximum(np.nan_to_num(p50, nan=0.0, posinf=0.0, neginf=0.0), c10)
-    c90 = np.maximum(np.nan_to_num(p90, nan=0.0, posinf=0.0, neginf=0.0), c50)
-    return c10, c50, c90
+def _below_snow_level(elev_ft: np.ndarray, snow_level_ft: np.ndarray) -> np.ndarray:
+    """Share of the snow that counts at an elevation below the snow level."""
+    share = np.clip(0.5 + (elev_ft - snow_level_ft) / 2000.0, 0.1, 1.0)
+    below = np.isfinite(snow_level_ft) & (elev_ft < snow_level_ft)
+    return np.where(below, share, 1.0).astype(np.float32)
 
 
 def build_conus_resort_outputs(
@@ -208,9 +198,8 @@ def build_conus_resort_outputs(
 
     # Allocate sampled (T, N) arrays across all resorts.
     n_resorts = len(resorts)
-    raw_p10 = np.zeros((n_steps, n_resorts), dtype=np.float32)
     raw_p50 = np.zeros((n_steps, n_resorts), dtype=np.float32)
-    raw_p90 = np.zeros((n_steps, n_resorts), dtype=np.float32)
+    raw_main = np.zeros((n_steps, n_resorts), dtype=np.float32)
     qpf = np.zeros((n_steps, n_resorts), dtype=np.float32)
     snow_level = np.full((n_steps, n_resorts), np.nan, dtype=np.float32)
     slr = np.full((n_steps, n_resorts), 10.0, dtype=np.float32)
@@ -230,9 +219,8 @@ def build_conus_resort_outputs(
                 return np.full((n_steps, len(subset)), default, dtype=np.float32)
             return sample_grid_at_resorts(bounds, arr, subset, method=method)
 
-        raw_p50[:, idx_arr] = _sample("snow_p50_in", 0.0)
-        raw_p90[:, idx_arr] = _sample("snow_p90_in", 0.0)
-        raw_p10[:, idx_arr] = _sample("snow_p10_in", 0.0)
+        raw_p50[:, idx_arr] = np.maximum(_sample("snow_p50_in", 0.0), 0.0)
+        raw_main[:, idx_arr] = np.maximum(_sample("snow_main_in", 0.0), 0.0)
         qpf[:, idx_arr] = np.maximum(_sample("qpf_in", 0.0), 0.0)
         sl_sampled = _sample("snow_level_ft", np.nan)
         snow_level[:, idx_arr] = np.where(np.isfinite(sl_sampled), np.maximum(sl_sampled, 0.0), np.nan)
@@ -240,48 +228,39 @@ def build_conus_resort_outputs(
         ptype[:, idx_arr] = np.clip(_sample("ptype", 0.0, method="nearest"), 0.0, 255.0)
         gust[:, idx_arr] = np.maximum(_sample("gust_mph", 0.0), 0.0)
 
-    raw_p10, raw_p50, raw_p90 = _clamp_snow_triplets(raw_p10, raw_p50, raw_p90)
-
     # Compute band-scaled (T, N) snowfall arrays.
     base_ft = np.fromiter((r.base_ft for r in resorts), dtype=np.float32, count=n_resorts)[None, :]
     mid_ft = np.fromiter((r.mid_ft for r in resorts), dtype=np.float32, count=n_resorts)[None, :]
     summit_ft = np.fromiter((r.summit_ft for r in resorts), dtype=np.float32, count=n_resorts)[None, :]
 
     band_elevs = {"base": base_ft, "mid": mid_ft, "summit": summit_ft}
-    band_snow: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
+    weights = region_weights([r.lat for r in resorts], [r.lon for r in resorts], resorts)
+    band_step: dict[str, np.ndarray] = {}
+    band_total: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}  # low, expected, high
     for band, elev in band_elevs.items():
-        scale = _elevation_scale(elev, mid_ft, snow_level)
-        band_snow[band] = _clamp_snow_triplets(raw_p10 * scale, raw_p50 * scale, raw_p90 * scale)
+        orographic = _orographic(elev, mid_ft)
+        step = raw_p50 * orographic * _below_snow_level(elev, snow_level)
+        expected = np.cumsum(step, axis=0, dtype=np.float64)
+        main = np.cumsum(raw_main * orographic, axis=0, dtype=np.float64)
+        low, high = cumulative_range(lead_hours, main, expected, weights)
+        band_step[band] = step
+        band_total[band] = (low, expected, high)
 
+    # The last step at or before the end of each window.
     lh_arr = np.asarray(lead_hours, dtype=np.int32)
-    window_masks = {label: lh_arr <= max_h for label, max_h in SUMMARY_WINDOWS_H}
-
-    # Precompute cumulative window sums per band using rho=0.75 spread accumulation: shape (N,)
-    window_totals: dict[str, dict[str, tuple[np.ndarray, np.ndarray, np.ndarray]]] = {
-        label: {} for label, _ in SUMMARY_WINDOWS_H
+    window_steps = {
+        label: int(np.searchsorted(lh_arr, max_h, side="right")) - 1 for label, max_h in SUMMARY_WINDOWS_H
     }
-    for label, mask in window_masks.items():
-        for band in _BANDS:
-            b10, b50, b90 = band_snow[band]
-            if np.any(mask):
-                m10, m50, m90 = b10[mask], b50[mask], b90[mask]
-                w50 = m50.sum(axis=0)
-                step_sigma = np.maximum(0.0, (m90 - m10) / 2.5631)
-                s1 = step_sigma.sum(axis=0)
-                s2 = np.square(step_sigma).sum(axis=0)
-                cum_sigma = np.sqrt(0.75 * s1 * s1 + 0.25 * s2)
-                w10 = np.maximum(0.0, w50 - 1.28155 * cum_sigma)
-                w90 = w50 + 1.28155 * cum_sigma
-                w10 = np.where(w50 <= 0.0, 0.0, w10)
-                w90 = np.where(w50 <= 0.0, 0.0, w90)
-            else:
-                w10 = np.zeros(n_resorts, dtype=np.float32)
-                w50 = np.zeros(n_resorts, dtype=np.float32)
-                w90 = np.zeros(n_resorts, dtype=np.float32)
-            window_totals[label][band] = _clamp_snow_triplets(w10, w50, w90)
+
+    def _window(label: str, band: str, i: int) -> tuple[float, float, float]:
+        t = window_steps[label]
+        if t < 0:
+            return 0.0, 0.0, 0.0
+        low, expected, high = band_total[band]
+        return float(low[t, i]), float(expected[t, i]), float(high[t, i])
 
     # Running mid-mountain median at every lead hour, for the ski site's time slider.
-    mid_p50_cum = np.round(np.cumsum(band_snow["mid"][1], axis=0, dtype=np.float64), 2)
+    mid_p50_cum = np.round(band_total["mid"][1], 2)
 
     summary_rows: list[dict[str, Any]] = []
     resort_files_bytes = 0
@@ -289,9 +268,8 @@ def build_conus_resort_outputs(
     for i, resort in enumerate(resorts):
         totals_compact = {
             label: {
-                "p10": round(float(window_totals[label]["mid"][0][i]), 2),
-                "p50": round(float(window_totals[label]["mid"][1][i]), 2),
-                "p90": round(float(window_totals[label]["mid"][2][i]), 2),
+                key: round(value, 2)
+                for key, value in zip(("p10", "p50", "p90"), _window(label, "mid", i), strict=True)
             }
             for label, _ in SUMMARY_WINDOWS_H
         }
@@ -324,14 +302,10 @@ def build_conus_resort_outputs(
         windows_detail = {
             label: {
                 band: {
-                    "p10_in": round(float(window_totals[label][band][0][i]), 2),
-                    "p50_in": round(float(window_totals[label][band][1][i]), 2),
-                    "p90_in": round(float(window_totals[label][band][2][i]), 2),
-                    "prob_6in": _prob_6in(
-                        float(window_totals[label][band][0][i]),
-                        float(window_totals[label][band][1][i]),
-                        float(window_totals[label][band][2][i]),
-                    ),
+                    "p10_in": round(_window(label, band, i)[0], 2),
+                    "p50_in": round(_window(label, band, i)[1], 2),
+                    "p90_in": round(_window(label, band, i)[2], 2),
+                    "prob_6in": _prob_6in(*_window(label, band, i)),
                 }
                 for band in _BANDS
             }
@@ -352,20 +326,13 @@ def build_conus_resort_outputs(
                 "gust_mph": round(float(gust[t, i]), 1),
                 "qpf_in": round(float(qpf[t, i]), 3),
                 "nbm_raw_p50_in": round(float(raw_p50[t, i]), 2),
-                "base": {
-                    "p10_in": round(float(band_snow["base"][0][t, i]), 2),
-                    "p50_in": round(float(band_snow["base"][1][t, i]), 2),
-                    "p90_in": round(float(band_snow["base"][2][t, i]), 2),
-                },
-                "mid": {
-                    "p10_in": round(float(band_snow["mid"][0][t, i]), 2),
-                    "p50_in": round(float(band_snow["mid"][1][t, i]), 2),
-                    "p90_in": round(float(band_snow["mid"][2][t, i]), 2),
-                },
-                "summit": {
-                    "p10_in": round(float(band_snow["summit"][0][t, i]), 2),
-                    "p50_in": round(float(band_snow["summit"][1][t, i]), 2),
-                    "p90_in": round(float(band_snow["summit"][2][t, i]), 2),
+                **{
+                    band: {
+                        "p50_in": round(float(band_step[band][t, i]), 2),
+                        "cum_p10_in": round(float(band_total[band][0][t, i]), 2),
+                        "cum_p90_in": round(float(band_total[band][2][t, i]), 2),
+                    }
+                    for band in _BANDS
                 },
             }
             for t in range(n_steps)

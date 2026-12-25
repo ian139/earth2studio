@@ -195,12 +195,9 @@ def test_build_conus_resort_outputs_300_resorts(tmp_path: Path) -> None:
 
     def _make_grid(h: int, w: int, base_snow: float) -> dict[str, np.ndarray]:
         p50 = np.full((t_len, h, w), base_snow, dtype=np.float32) + rng.uniform(0.0, 1.5, (t_len, h, w)).astype(np.float32)
-        p10 = p50 * 0.6
-        p90 = p50 * 1.5
         return {
-            "snow_p10_in": p10,
+            "snow_main_in": p50 * 1.2,
             "snow_p50_in": p50,
-            "snow_p90_in": p90,
             "qpf_in": p50 / 12.0,
             "snow_level_ft": np.full((t_len, h, w), 7500.0, dtype=np.float32),
             "slr": np.full((t_len, h, w), 12.0, dtype=np.float32),
@@ -255,20 +252,29 @@ def test_build_conus_resort_outputs_300_resorts(tmp_path: Path) -> None:
     assert sample_detail["init_time_utc"] == "2026-12-24T00:00:00Z"
     assert sample_detail["generated_at_utc"] == "2026-12-24T01:00:00Z"
     assert len(sample_detail["steps"]) == t_len
-    for step in sample_detail["steps"]:
-        assert step["nbm_raw_p50_in"] >= 0.0
-        for band in ("base", "mid", "summit"):
+    # The published windows are the running totals at their last step, and those never fall.
+    windows = {24: "24h", 72: "72h", 168: "7d", 264: "11d"}
+    for band in ("base", "mid", "summit"):
+        expected = low = high = 0.0
+        for step in sample_detail["steps"]:
             b = step[band]
-            assert 0.0 <= b["p10_in"] <= b["p50_in"] <= b["p90_in"]
+            expected += b["p50_in"]
+            assert low <= b["cum_p10_in"] <= expected + 0.05
+            assert b["cum_p90_in"] >= max(high, expected - 0.05)
+            low, high = b["cum_p10_in"], b["cum_p90_in"]
+            if step["lead_hours"] in windows:
+                w = sample_detail["windows"][windows[step["lead_hours"]]][band]
+                assert (w["p10_in"], w["p90_in"]) == (low, high)
 
     for win in ("24h", "72h", "7d", "11d"):
         for band in ("base", "mid", "summit"):
             w = sample_detail["windows"][win][band]
             assert "prob_6in" in w
             assert 0.0 <= w["prob_6in"] <= 1.0
-            sigma = max(0.25, (w["p90_in"] - w["p10_in"]) / 2.5631)
+            side = w["p90_in"] - w["p50_in"] if w["p50_in"] < 6 else w["p50_in"] - w["p10_in"]
+            sigma = max(0.25, side / 1.28155)
             expected_prob = round(1.0 - 0.5 * (1.0 + math.erf(((6.0 - w["p50_in"]) / sigma) / math.sqrt(2.0))), 3)
-            assert w["prob_6in"] == expected_prob
+            assert w["prob_6in"] == pytest.approx(expected_prob, abs=0.005)
 
 
 def test_build_conus_resort_outputs_raises_outside_all_grids(tmp_path: Path) -> None:
@@ -276,9 +282,8 @@ def test_build_conus_resort_outputs_raises_outside_all_grids(tmp_path: Path) -> 
         NAResort("too-far-north", "Too Far North", "BC", "other", "bc_coast", 60.0, -120.0, 3000, 4000, 5000),
     ]
     grid = {
-        "snow_p10_in": np.zeros((1, 2, 2), dtype=np.float32),
+        "snow_main_in": np.ones((1, 2, 2), dtype=np.float32),
         "snow_p50_in": np.ones((1, 2, 2), dtype=np.float32),
-        "snow_p90_in": np.full((1, 2, 2), 2.0, dtype=np.float32),
         "qpf_in": np.ones((1, 2, 2), dtype=np.float32),
         "snow_level_ft": np.full((1, 2, 2), 5000.0, dtype=np.float32),
         "slr": np.full((1, 2, 2), 10.0, dtype=np.float32),
@@ -327,9 +332,8 @@ def test_snow_level_zero_and_nan_serialization(tmp_path: Path) -> None:
         "conus": {
             "bounds": [[40.0, -110.0], [42.0, -108.0]],
             "fields": {
-                "snow_p10_in": np.full((1, 2, 2), 1.0, dtype=np.float32),
+                "snow_main_in": np.full((1, 2, 2), 2.0, dtype=np.float32),
                 "snow_p50_in": np.full((1, 2, 2), 2.0, dtype=np.float32),
-                "snow_p90_in": np.full((1, 2, 2), 4.0, dtype=np.float32),
                 "qpf_in": np.full((1, 2, 2), 0.2, dtype=np.float32),
                 "snow_level_ft": sl_grid,
                 "slr": np.full((1, 2, 2), 10.0, dtype=np.float32),

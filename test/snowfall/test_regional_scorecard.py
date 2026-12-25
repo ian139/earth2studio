@@ -50,9 +50,9 @@ def _make_detail(
             "gust_mph": 20.0,
             "qpf_in": 0.1,
             "nbm_raw_p50_in": nbm,
-            "base": {"p10_in": p10, "p50_in": p50, "p90_in": p90},
-            "mid": {"p10_in": p10, "p50_in": p50, "p90_in": p90},
-            "summit": {"p10_in": p10, "p50_in": p50, "p90_in": p90},
+            "base": {"p50_in": p50},
+            "mid": {"p50_in": p50},
+            "summit": {"p50_in": p50},
         }
         for lead in (6, 12, 18, 24)
     ]
@@ -67,9 +67,9 @@ def _make_detail(
                 "gust_mph": 20.0,
                 "qpf_in": 0.1,
                 "nbm_raw_p50_in": 99.0,
-                "base": {"p10_in": 99.0, "p50_in": 99.0, "p90_in": 99.0},
-                "mid": {"p10_in": 99.0, "p50_in": 99.0, "p90_in": 99.0},
-                "summit": {"p10_in": 99.0, "p50_in": 99.0, "p90_in": 99.0},
+                "base": {"p50_in": 99.0},
+                "mid": {"p50_in": 99.0},
+                "summit": {"p50_in": 99.0},
             }
         )
     return {
@@ -81,7 +81,7 @@ def _make_detail(
         },
         "init_time_utc": init_time_utc,
         "generated_at_utc": generated_at_utc,
-        "windows": {},
+        "windows": {"24h": {"mid": {"p10_in": 4 * p10, "p50_in": 4 * p50, "p90_in": 4 * p90}}},
         "steps": steps,
     }
 

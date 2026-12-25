@@ -103,11 +103,19 @@ def _load_ski_tracker_nws(
 def _sum_24h_detail(
     detail: Mapping[str, Any],
 ) -> tuple[float, float, float, float | None] | None:
-    """Sum first-24h mid quantiles and raw NBM P50 from a CONUS resort detail."""
+    """First-24h mid-mountain low, expected and high totals, and raw NBM P50."""
     steps = detail.get("steps")
     if not isinstance(steps, list) or not steps:
         return None
-    p10 = p50 = p90 = nbm = 0.0
+    try:
+        day = detail["windows"]["24h"]["mid"]
+    except (KeyError, TypeError):
+        return None
+    totals = [_finite_or_none(day.get(key)) for key in ("p10_in", "p50_in", "p90_in")]
+    if any(v is None for v in totals):
+        return None
+    p10, p50, p90 = (float(v) for v in totals)
+    nbm = 0.0
     nbm_complete = True
     seen = False
     for step in steps:
@@ -120,15 +128,6 @@ def _sum_24h_detail(
         if lead <= 0 or lead > 24:
             continue
         seen = True
-        mid = step.get("mid")
-        if not isinstance(mid, Mapping):
-            return None
-        vals = [_finite_or_none(mid.get(key)) for key in ("p10_in", "p50_in", "p90_in")]
-        if any(v is None for v in vals):
-            return None
-        p10 += float(vals[0])
-        p50 += float(vals[1])
-        p90 += float(vals[2])
         raw = _finite_or_none(step.get("nbm_raw_p50_in"))
         if raw is None:
             nbm_complete = False

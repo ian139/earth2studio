@@ -29,35 +29,23 @@ export function loadResorts() {
   return resorts;
 }
 
-const Z90 = 1.28155;
 /** Published totals, keyed by the lead hour each ends at. */
 const WINDOWS = { 24: '24h', 72: '72h', 168: '7d', 264: '11d' };
 const forecasts = new Map();
 
-/**
- * Mid-mountain forecast steps in the shape of the map's `samplePoint` frames.
- * Low and high ends do not add up, so spread accumulates as in
- * snowfall/conus/resorts.py; the published totals are used where they exist.
- */
+/** Mid-mountain forecast steps in the shape of the map's `samplePoint` frames. */
 function toFrames({ steps, windows }) {
-  let p50 = 0;
-  let sigmas = 0;
-  let squares = 0;
+  let expected = 0;
   let qpf = 0;
   return steps.map(({ mid, ...step }) => {
-    const sigma = (mid.p90_in - mid.p10_in) / (2 * Z90);
-    p50 += mid.p50_in;
-    sigmas += sigma;
-    squares += sigma * sigma;
+    expected += mid.p50_in;
     qpf += step.qpf_in;
-    const spread = Z90 * Math.sqrt(0.75 * sigmas * sigmas + 0.25 * squares);
-    const total = windows[WINDOWS[step.lead_hours]]?.mid;
     return {
       lead_hours: step.lead_hours,
       valid_time_utc: step.valid_time_utc,
-      cum_p10_in: total?.p10_in ?? Math.max(0, p50 - spread),
-      cum_p50_in: total?.p50_in ?? p50,
-      cum_p90_in: total?.p90_in ?? p50 + spread,
+      cum_p10_in: mid.cum_p10_in,
+      cum_p50_in: windows[WINDOWS[step.lead_hours]]?.mid.p50_in ?? expected,
+      cum_p90_in: mid.cum_p90_in,
       cum_qpf_in: qpf,
       snow_level_ft: step.snow_level_ft,
       slr: step.slr,

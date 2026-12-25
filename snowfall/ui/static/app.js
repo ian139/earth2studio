@@ -19,7 +19,7 @@ import {
   sixInches,
   toNum,
 } from './charts.js';
-import { SCALES_LEGEND, normCdf } from './conus_layer.js';
+import { SCALES_LEGEND, prob6 } from './conus_layer.js';
 import { createMap } from './map.js';
 import { US_PLACES } from './places.js';
 import { loadResortForecast, loadResorts } from './resorts.js';
@@ -320,11 +320,6 @@ function openMenu() {
 /* Point card                                                                 */
 /* -------------------------------------------------------------------------- */
 
-function prob6Pct(p10, p50, p90) {
-  const sigma = Math.max(0.25, (p90 - p10) / 2.5631);
-  return Math.round(100 * (1 - normCdf((6 - p50) / sigma)));
-}
-
 function renderTotals() {
   const { frames } = S.selected;
   el.cardTotals.innerHTML = TOTALS.map(({ lead, label }) => {
@@ -353,7 +348,7 @@ function renderFacts() {
   const when = fmtWhen(validDate(S.timeIndex));
   const later = (value) => (phaseReady ? value : phaseState === 'error' ? 'Retrying…' : 'Loading…');
   const facts = [
-    [`Chance of ${sixInches()}+ by ${when}`, `${prob6Pct(f.cum_p10_in, f.cum_p50_in, f.cum_p90_in)}%`],
+    [`Chance of ${sixInches()}+ by ${when}`, `${Math.round(prob6(f.cum_p10_in, f.cum_p50_in, f.cum_p90_in))}%`],
     ['Falling then', later(ptype === 'unknown' ? 'Nothing' : ptype[0].toUpperCase() + ptype.slice(1))],
     ['Snow level then', later(fmtFt(f.snow_level_ft))],
     ['Snow ratio then', later(describeRatio(f.slr))],

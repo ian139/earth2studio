@@ -234,18 +234,17 @@ def test_parse_idx_and_select_nbm_messages() -> None:
         "gust_mph",
         "qpf",
         "snow_p50",
-        "snow_p10",
-        "snow_p90",
+        "snow_main",
         "snow_level",
         "slr",
     }
-    # 50% level preferred over deterministic for ASNOW median when both exist.
+    # The median and the main number are separate fields.
     assert by_name["snow_p50"].record.msg_num == 6
     assert by_name["slr"].record.msg_num == 11
     assert np.isclose(by_name["slr"].unit_scale, 1.0)
     assert np.isclose(by_name["snow_p50"].unit_scale, METERS_TO_INCHES)
-    assert np.isclose(by_name["snow_p10"].unit_scale, METERS_TO_INCHES)
-    assert np.isclose(by_name["snow_p90"].unit_scale, METERS_TO_INCHES)
+    assert not by_name["snow_main"].record.extra
+    assert np.isclose(by_name["snow_main"].unit_scale, METERS_TO_INCHES)
     assert np.isclose(by_name["qpf"].unit_scale, MM_TO_INCHES)
     assert np.isclose(by_name["snow_level"].unit_scale, METERS_TO_FEET)
     assert np.isclose(by_name["gust_mph"].unit_scale, MPS_TO_MPH)
@@ -382,8 +381,7 @@ def test_write_conus_cycle_bundle(tmp_path: Path) -> None:
             "conus": ConusGridData(
                 spec=spec,
                 snow_p50_in=snow,
-                snow_p90_in=snow * 1.5,
-                snow_p10_in=snow * 0.5,
+                snow_main_in=snow,
                 qpf_in=qpf,
                 snow_level_ft=lvl,
                 slr=slr,
