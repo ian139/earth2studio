@@ -7,12 +7,13 @@ and `features_v3.aggregate_window_features`).
 Contract:
   - Missing `model_path` -> raises `FileNotFoundError`.
   - Corrupt or invalid model file -> raises `ValueError`.
-  - Missing required source (`hrrr`, `gfs`, `gefs`) or missing daily lead time for
-    a Stage 4 ML row -> uses Stage 3 (`s3_eb_rel_k60`), sets
-    `routed_model = "s3_eb_rel_k60_fallback"`, and lists every missing source/lead
-    in `fallback_reason` (for example, `"missing_sources:gefs"` or
-    `"incomplete_leads:gfs(5/7),hrrr(1/2)"`).
-  - Works identically for 00, 06, 12, and 18 UTC `init_time_utc` runs.
+  - Missing required source (`hrrr`, `gfs`, `gefs`) or ANY blank field the model uses
+    from a source (`nbm`, `hrrr`, `gfs`, `gefs`) on a required day -> uses Stage 3
+    (`s3_eb_rel_k60`), sets `routed_model = "s3_eb_rel_k60_fallback"`, and names every
+    missing source/field in `fallback_reason` (for example,
+    `"missing_sources:gefs"` or `"missing_fields:gfs.gfs_rh700(6/7)"`).
+  - Works mechanically for 00, 06, 12, and 18 UTC `init_time_utc` runs (note: 00, 06,
+    and 18 UTC forecast accuracy is unmeasured; all backtests used 12 UTC cycles).
   - Always enforces `1d <= 3d <= 7d <= 11d` and `0 <= P10 <= P50 <= P90`.
 """
 
@@ -37,6 +38,47 @@ from snowfall.v3.metrics_v3 import WINDOWS_DAYS
 
 logger = logging.getLogger(__name__)
 
+# Every daily field consumed by features_v3.py for Stage 4 ML models.
+# Tuples are (canonical_column_name, min_lead_hours).
+_REQUIRED_DAILY_FIELDS: dict[str, tuple[tuple[str, int], ...]] = {
+    "nbm": (
+        ("nbm_snow_in", 24),
+        ("nbm_qpf_in", 24),
+        ("nbm_t2m_c", 24),
+        ("nbm_slr", 24),
+        ("nbm_snow_level_ft", 24),
+        ("nbm_gust_mph", 24),
+    ),
+    "hrrr": (
+        ("hrrr_snow_in", 24),
+        ("hrrr_qpf_in", 24),
+        ("hrrr_weasd_in", 24),
+        ("hrrr_t2m_c", 24),
+        ("hrrr_d2m_c", 24),
+        ("hrrr_csnow", 24),
+    ),
+    "gfs": (
+        ("gfs_snow_in", 24),
+        ("gfs_qpf_in", 24),
+        # GFS f024 has no prior-day WEASD in the archive (0% finite at f024, 100% at f048+).
+        ("gfs_dweasd_in", 48),
+        ("gfs_csnow", 24),
+        ("gfs_t850_k", 24),
+        ("gfs_t700_k", 24),
+        ("gfs_rh700", 24),
+        ("gfs_u700", 24),
+        ("gfs_v700", 24),
+        ("gfs_w700", 24),
+    ),
+    "gefs": (
+        ("gefs_avg_qpf_in", 24),
+        ("gefs_spr_qpf_in", 24),
+        ("gefs_avg_snow10_in", 24),
+        ("gefs_spr_snow10_in", 24),
+        ("gefs_spr_t2m_c", 24),
+    ),
+}
+
 
 def _load_frozen_bundle(model_path: str | Path) -> dict[str, Any]:
     mpath = Path(model_path)
@@ -55,7 +97,7 @@ def _load_frozen_bundle(model_path: str | Path) -> dict[str, Any]:
 
 
 def _required_sources(model_name: str) -> tuple[str, ...]:
-    req: list[str] = []
+    req: list[str] = ["nbm"]
     if "hrrr" in model_name or model_name in ("h6_blend_tree_emos_s3", "h7_blend_tail_fix"):
         req.append("hrrr")
     if "gfs" in model_name or model_name in ("h6_blend_tree_emos_s3", "h7_blend_tail_fix"):
@@ -65,52 +107,72 @@ def _required_sources(model_name: str) -> tuple[str, ...]:
     return tuple(req)
 
 
-def _required_lead_count(source: str, window_days: int) -> int:
+def _source_max_lead(source: str, window_days: int) -> int:
     if source == "hrrr":
-        return min(int(window_days), 2)
+        return 24 * min(int(window_days), 2)
     if source == "gefs":
         # NOAA GEFS 0.25-deg pgrb2sp25 ends at f240 (10 days), matching training.
-        return min(int(window_days), 10)
-    return int(window_days)
+        return 24 * min(int(window_days), 10)
+    return 24 * int(window_days)
 
 
-def _build_fallback_reasons(
+def _build_field_completeness_reasons(
+    daily: pd.DataFrame,
     wdf: pd.DataFrame,
     *,
     req_sources: tuple[str, ...],
     provided_sources: set[str],
     window_days: int,
 ) -> list[str]:
-    """Compute exact per-row fallback reason string ('' means complete and ML-eligible)."""
+    """Check every used field on every required day for each `(station_id, init_time_utc)` row.
+
+    Returns one reason string per row of `wdf` ('' means all sources and fields complete).
+    """
     n = len(wdf)
-    reasons_per_row: list[list[str]] = [[] for _ in range(n)]
-    missing_sources = [s for s in req_sources if s not in provided_sources]
+    missing_sources = [s for s in req_sources if s != "nbm" and s not in provided_sources]
 
-    avail_arrays: dict[str, np.ndarray] = {}
-    for s in req_sources:
-        if s in missing_sources:
-            continue
-        col = f"{s}_days_avail"
-        if col in wdf.columns:
-            avail_arrays[s] = np.nan_to_num(wdf[col].to_numpy(dtype=np.float64), nan=0.0).astype(int)
-        else:
-            avail_arrays[s] = np.zeros(n, dtype=int)
+    # Pre-index daily counts per (station_id, init_time_utc) for each active source & required field
+    active_sources = [s for s in req_sources if s == "nbm" or s in provided_sources]
+    keys_series = list(zip(wdf["station_id"].astype(str).tolist(), wdf["init_time_utc"].tolist()))
+    key_index = pd.MultiIndex.from_tuples(keys_series, names=["station_id", "init_time_utc"])
 
+    d_sub_base = daily[daily["lead_hours"] <= 24 * int(window_days)].copy()
+    d_sub_base["_sid_str"] = d_sub_base["station_id"].astype(str)
+
+    field_issues: list[list[str]] = [[] for _ in range(n)]
+    for src in sorted(active_sources):
+        max_lh = _source_max_lead(src, window_days)
+        for col, min_lh in _REQUIRED_DAILY_FIELDS[src]:
+            if max_lh < min_lh:
+                continue
+            need = (max_lh - min_lh) // 24 + 1
+            if col not in d_sub_base.columns:
+                tag = f"{src}.{col}(0/{need})"
+                for i in range(n):
+                    field_issues[i].append(tag)
+                continue
+            sl = d_sub_base[(d_sub_base["lead_hours"] >= min_lh) & (d_sub_base["lead_hours"] <= max_lh)]
+            vals = sl[col].to_numpy(dtype=np.float64)
+            finite = np.isfinite(vals)
+            cnt_s = (
+                pd.Series(finite.astype(np.int64), index=sl.index)
+                .groupby([sl["_sid_str"], sl["init_time_utc"]], sort=False)
+                .sum()
+            )
+            aligned = cnt_s.reindex(key_index, fill_value=0).to_numpy(dtype=np.int64)
+            bad_idx = np.flatnonzero(aligned < need)
+            for i in bad_idx:
+                field_issues[int(i)].append(f"{src}.{col}({int(aligned[i])}/{need})")
+
+    out: list[str] = []
     for i in range(n):
         parts: list[str] = []
         if missing_sources:
             parts.append("missing_sources:" + ",".join(sorted(missing_sources)))
-        inc: list[str] = []
-        for s in sorted(avail_arrays):
-            need = _required_lead_count(s, window_days)
-            have = int(avail_arrays[s][i])
-            if have < need:
-                inc.append(f"{s}({have}/{need})")
-        if inc:
-            parts.append("incomplete_leads:" + ",".join(inc))
-        reasons_per_row[i] = parts
-
-    return [";".join(p) for p in reasons_per_row]
+        if field_issues[i]:
+            parts.append("missing_fields:" + ",".join(field_issues[i]))
+        out.append(";".join(parts))
+    return out
 
 
 def predict_resorts_v3(
@@ -134,8 +196,8 @@ def predict_resorts_v3(
         `ValueError` if corrupt or invalid.
     extra_models : Mapping[str, pd.DataFrame] | None
         Optional raw daily DataFrames keyed by source name: `"hrrr"`, `"gfs"`, `"gefs"`.
-        Any row missing a required source or daily lead time uses Stage 3 `s3_eb_rel_k60`
-        and reports the exact gap in `fallback_reason`.
+        Any row missing a required source or with any blank used field on a required day
+        uses Stage 3 `s3_eb_rel_k60` and names every gap in `fallback_reason`.
 
     Returns
     -------
@@ -162,7 +224,6 @@ def predict_resorts_v3(
         if frame is not None and not frame.empty
     }
 
-    # Build daily features using the EXACT shared training function
     daily = compute_daily_features(
         nbm_daily_df,
         hrrr_df=hrrr_df if "hrrr" in provided_sources else None,
@@ -170,7 +231,6 @@ def predict_resorts_v3(
         gefs_df=gefs_df if "gefs" in provided_sources else None,
         elev_df=resorts_df,
     )
-    # Keep only rows matching resorts_df
     if "station_id" in resorts_df.columns:
         valid_ids = set(resorts_df["station_id"].astype(str))
     elif "resort_slug" in resorts_df.columns:
@@ -195,7 +255,6 @@ def predict_resorts_v3(
 
     window_parts = []
     for w in WINDOWS_DAYS:
-        # Aggregate cumulative features using the EXACT shared training function
         wdf = aggregate_window_features(
             daily,
             w,
@@ -208,13 +267,10 @@ def predict_resorts_v3(
         wdf["climate_group_id"] = wdf["climate_group"].map(grp_id).fillna(0.0)
         wdf["region_id"] = wdf["region"].map(reg_id).fillna(0.0)
 
-        # Always compute Stage 3 NBM-only baseline first
         s3_p = apply_honest_range_table(s3_tables[w], wdf)
         s3_p["routed_model"] = "s3_eb_rel_k60"
         s3_p["fallback_reason"] = ""
 
-        # Apply Stage 4 ML model ONLY to rows whose region routes to ML AND
-        # whose required sources and lead times are 100% present.
         for rg in sorted(wdf["region"].astype(str).unique()):
             target_m = routing.get(rg, "s3_eb_rel_k60")
             if target_m == "s3_eb_rel_k60":
@@ -224,7 +280,8 @@ def predict_resorts_v3(
                 continue
             sub_all = wdf.loc[rmask].reset_index(drop=True)
             req_sources = _required_sources(target_m)
-            reasons = _build_fallback_reasons(
+            reasons = _build_field_completeness_reasons(
+                daily,
                 sub_all,
                 req_sources=req_sources,
                 provided_sources=provided_sources,
@@ -234,7 +291,6 @@ def predict_resorts_v3(
             ready_local = [i for i, rsn in enumerate(reasons) if rsn == ""]
             fallback_local = [i for i, rsn in enumerate(reasons) if rsn != ""]
 
-            # Flag fallback rows cleanly with exact reason
             for li in fallback_local:
                 gi = int(r_indices[li])
                 s3_p.loc[gi, "routed_model"] = "s3_eb_rel_k60_fallback"

@@ -229,7 +229,7 @@ def test_predict_resorts_v3_and_frozen_artifact(tmp_path: Path) -> None:
     assert set(ut_ng["routed_model"]) == {"s3_eb_rel_k60_fallback"}
     assert all("missing_sources:gefs" in r for r in ut_ng["fallback_reason"])
 
-    # 6. Missing single lead (gfs f168) -> 1d & 3d still ML, 7d & 11d fall back naming gfs(6/7) / gfs(10/11)
+    # 6. Missing single lead (gfs f168) -> 1d & 3d still ML, 7d & 11d fall back naming gfs fields
     gfs_partial = extra["gfs"][extra["gfs"]["lead_hours"] != 168].copy()
     out_part = predict_resorts_v3(
         nbm_df, resorts_df, model_path=FROZEN_V3_JOBLIB,
@@ -240,11 +240,13 @@ def test_predict_resorts_v3_and_frozen_artifact(tmp_path: Path) -> None:
     assert ut_p.loc[1, "routed_model"] == "h4_nbm_hrrr_gfs_gefs"
     assert ut_p.loc[3, "routed_model"] == "h4_nbm_hrrr_gfs_gefs"
     assert ut_p.loc[7, "routed_model"] == "s3_eb_rel_k60_fallback"
-    assert "incomplete_leads:gfs(6/7)" in ut_p.loc[7, "fallback_reason"]
+    assert "missing_fields:" in ut_p.loc[7, "fallback_reason"]
+    assert "gfs.gfs_snow_in(6/7)" in ut_p.loc[7, "fallback_reason"]
     assert ut_p.loc[11, "routed_model"] == "s3_eb_rel_k60_fallback"
-    assert "incomplete_leads:gfs(10/11)" in ut_p.loc[11, "fallback_reason"]
+    assert "missing_fields:" in ut_p.loc[11, "fallback_reason"]
+    assert "gfs.gfs_snow_in(10/11)" in ut_p.loc[11, "fallback_reason"]
 
-    # 7. Missing HRRR f048 -> 1d still ML, 3d/7d/11d fall back naming hrrr(1/2)
+    # 7. Missing HRRR f048 -> 1d still ML, 3d/7d/11d fall back naming hrrr fields
     hrrr_partial = extra["hrrr"][extra["hrrr"]["lead_hours"] != 48].copy()
     out_hp = predict_resorts_v3(
         nbm_df, resorts_df, model_path=FROZEN_V3_JOBLIB,
@@ -255,7 +257,8 @@ def test_predict_resorts_v3_and_frozen_artifact(tmp_path: Path) -> None:
     assert ut_h.loc[1, "routed_model"] == "h4_nbm_hrrr_gfs_gefs"
     for ww in (3, 7, 11):
         assert ut_h.loc[ww, "routed_model"] == "s3_eb_rel_k60_fallback"
-        assert "incomplete_leads:hrrr(1/2)" in ut_h.loc[ww, "fallback_reason"]
+        assert "missing_fields:" in ut_h.loc[ww, "fallback_reason"]
+        assert "hrrr.hrrr_snow_in(1/2)" in ut_h.loc[ww, "fallback_reason"]
 
     # 8. Missing GEFS f240 (leaving 9/10 leads) -> 1d/3d/7d still ML, 11d falls back naming gefs(9/10)
     gefs_partial = extra["gefs"][extra["gefs"]["lead_hours"] != 240].copy()
@@ -269,7 +272,79 @@ def test_predict_resorts_v3_and_frozen_artifact(tmp_path: Path) -> None:
     assert ut_g.loc[3, "routed_model"] == "h4_nbm_hrrr_gfs_gefs"
     assert ut_g.loc[7, "routed_model"] == "h4_nbm_hrrr_gfs_gefs"
     assert ut_g.loc[11, "routed_model"] == "s3_eb_rel_k60_fallback"
-    assert "incomplete_leads:gefs(9/10)" in ut_g.loc[11, "fallback_reason"]
+    assert "gefs." in ut_g.loc[11, "fallback_reason"] and "(9/10)" in ut_g.loc[11, "fallback_reason"]
+
+    # 9. Blank one used field at a time from EVERY source (nbm, hrrr, gfs, gefs) on a required day
+    # (a) NBM: blank gust_mph on f024 for r-ut only -> all windows fall back naming nbm.nbm_gust_mph
+    nbm_blank = nbm_df.copy()
+    nbm_blank.loc[(nbm_blank["station_id"] == "r-ut") & (nbm_blank["lead_hours"] == 24), "gust_mph"] = np.nan
+    out_nb = predict_resorts_v3(nbm_blank, resorts_df, model_path=FROZEN_V3_JOBLIB, extra_models=extra)
+    assert_monotonic_windows(out_nb)
+    ut_nb = out_nb[out_nb["region"] == "wasatch"].set_index("window_days")
+    for ww in (1, 3, 7, 11):
+        assert ut_nb.loc[ww, "routed_model"] == "s3_eb_rel_k60_fallback"
+        assert "nbm.nbm_gust_mph" in ut_nb.loc[ww, "fallback_reason"]
+    # r-nr (northern_rockies) unaffected!
+    assert (out_nb[out_nb["region"] == "northern_rockies"]["routed_model"] == "h6_blend_tree_emos_s3").all()
+
+    # (b) HRRR: blank d2m_c on f048 -> 1d still ML, 3d/7d/11d fall back naming hrrr.hrrr_d2m_c
+    hrrr_blank = extra["hrrr"].copy()
+    hrrr_blank.loc[(hrrr_blank["station_id"] == "r-ut") & (hrrr_blank["lead_hours"] == 48), "d2m_c"] = np.nan
+    out_hb = predict_resorts_v3(
+        nbm_df, resorts_df, model_path=FROZEN_V3_JOBLIB,
+        extra_models={"hrrr": hrrr_blank, "gfs": extra["gfs"], "gefs": extra["gefs"]},
+    )
+    assert_monotonic_windows(out_hb)
+    ut_hb = out_hb[out_hb["region"] == "wasatch"].set_index("window_days")
+    assert ut_hb.loc[1, "routed_model"] == "h4_nbm_hrrr_gfs_gefs"
+    for ww in (3, 7, 11):
+        assert ut_hb.loc[ww, "routed_model"] == "s3_eb_rel_k60_fallback"
+        assert "hrrr.hrrr_d2m_c(1/2)" in ut_hb.loc[ww, "fallback_reason"]
+
+    # (c) GFS: blank rh700 on f120 -> 1d/3d still ML, 7d/11d fall back naming gfs.gfs_rh700
+    gfs_blank = extra["gfs"].copy()
+    gfs_blank.loc[(gfs_blank["station_id"] == "r-ut") & (gfs_blank["lead_hours"] == 120), "rh700"] = np.nan
+    out_gb = predict_resorts_v3(
+        nbm_df, resorts_df, model_path=FROZEN_V3_JOBLIB,
+        extra_models={"hrrr": extra["hrrr"], "gfs": gfs_blank, "gefs": extra["gefs"]},
+    )
+    assert_monotonic_windows(out_gb)
+    ut_gb = out_gb[out_gb["region"] == "wasatch"].set_index("window_days")
+    assert ut_gb.loc[1, "routed_model"] == "h4_nbm_hrrr_gfs_gefs"
+    assert ut_gb.loc[3, "routed_model"] == "h4_nbm_hrrr_gfs_gefs"
+    assert ut_gb.loc[7, "routed_model"] == "s3_eb_rel_k60_fallback"
+    assert "gfs.gfs_rh700(6/7)" in ut_gb.loc[7, "fallback_reason"]
+    assert ut_gb.loc[11, "routed_model"] == "s3_eb_rel_k60_fallback"
+    assert "gfs.gfs_rh700(10/11)" in ut_gb.loc[11, "fallback_reason"]
+
+    # (c2) GFS dweasd_in: blank on f024 is allowed (0% in archive), blank on f048 triggers fallback
+    gfs_dw = extra["gfs"].copy()
+    gfs_dw.loc[(gfs_dw["station_id"] == "r-ut") & (gfs_dw["lead_hours"] == 24), "dweasd_in"] = np.nan
+    gfs_dw.loc[(gfs_dw["station_id"] == "r-ut") & (gfs_dw["lead_hours"] == 48), "dweasd_in"] = np.nan
+    out_dw = predict_resorts_v3(
+        nbm_df, resorts_df, model_path=FROZEN_V3_JOBLIB,
+        extra_models={"hrrr": extra["hrrr"], "gfs": gfs_dw, "gefs": extra["gefs"]},
+    )
+    ut_dw = out_dw[out_dw["region"] == "wasatch"].set_index("window_days")
+    assert ut_dw.loc[1, "routed_model"] == "h4_nbm_hrrr_gfs_gefs"
+    assert ut_dw.loc[3, "routed_model"] == "s3_eb_rel_k60_fallback"
+    assert "gfs.gfs_dweasd_in(1/2)" in ut_dw.loc[3, "fallback_reason"]
+
+    # (d) GEFS: blank gefs_spr_t2m_c on f168 -> 1d/3d still ML, 7d/11d fall back naming gefs.gefs_spr_t2m_c
+    gefs_blank = extra["gefs"].copy()
+    gefs_blank.loc[(gefs_blank["station_id"] == "r-ut") & (gefs_blank["lead_hours"] == 168), "gefs_spr_t2m_c"] = np.nan
+    out_eb = predict_resorts_v3(
+        nbm_df, resorts_df, model_path=FROZEN_V3_JOBLIB,
+        extra_models={"hrrr": extra["hrrr"], "gfs": extra["gfs"], "gefs": gefs_blank},
+    )
+    assert_monotonic_windows(out_eb)
+    ut_eb = out_eb[out_eb["region"] == "wasatch"].set_index("window_days")
+    assert ut_eb.loc[1, "routed_model"] == "h4_nbm_hrrr_gfs_gefs"
+    assert ut_eb.loc[3, "routed_model"] == "h4_nbm_hrrr_gfs_gefs"
+    assert ut_eb.loc[7, "routed_model"] == "s3_eb_rel_k60_fallback"
+    assert "gefs.gefs_spr_t2m_c(6/7)" in ut_eb.loc[7, "fallback_reason"]
+    assert ut_eb.loc[11, "routed_model"] == "s3_eb_rel_k60_fallback"
+    assert "gefs.gefs_spr_t2m_c(9/10)" in ut_eb.loc[11, "fallback_reason"]
 
 
 @pytest.mark.parametrize("init_hour", [0, 6, 12, 18])
