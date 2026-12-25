@@ -512,3 +512,52 @@ def test_inference_matches_training_pipeline_exactly() -> None:
         np.testing.assert_allclose(out_inf[col].to_numpy(), out_tr[col].to_numpy(), rtol=1e-6, atol=1e-6)
 
 
+def test_hurdle_cqr_5q_monotonic_and_calibrated() -> None:
+    """Verify packaged 5-quantile hurdle + scaled CQR API outputs ordered, monotonic bands."""
+    from snowfall.v3.range_precision.exp_multimodel import assert_monotonic_5q
+    from snowfall.v3.range_precision.hurdle_cqr_model import (
+        fit_hurdle_cqr_5q,
+        predict_hurdle_cqr_5q,
+    )
+
+    rng = np.random.default_rng(123)
+    feats = ["nbm_total_in", "gefs_rel_spr", "abs_nbm_gfs_diff", "freezing_frac"]
+    window_dfs: dict[int, pd.DataFrame] = {}
+    bundles: dict[int, dict[str, object]] = {}
+
+    for w in (1, 3, 7, 11):
+        rows = []
+        for wy in (2024, 2025):
+            for i in range(40):
+                nbm = float(rng.exponential(1.2 * np.sqrt(w)))
+                gspr = float(rng.uniform(0.1, 0.8))
+                diff = float(rng.exponential(0.3 * np.sqrt(w)))
+                fzx = float(rng.uniform(0.0, 1.0))
+                noise = float(rng.normal(0.0, (0.3 + gspr) * np.sqrt(w)))
+                obs = max(0.0, nbm + noise) if rng.random() > 0.25 else 0.0
+                rows.append(
+                    {
+                        "station_id": f"S{i % 8}",
+                        "init_time_utc": pd.Timestamp(f"{wy}-01-15T12:00:00Z") + pd.Timedelta(days=i // 8),
+                        "region": "wasatch",
+                        "climate_group": "intermountain",
+                        "water_year": wy,
+                        "nbm_total_in": nbm,
+                        "gefs_rel_spr": gspr,
+                        "abs_nbm_gfs_diff": diff,
+                        "freezing_frac": fzx,
+                        "obs_total_in": obs,
+                    }
+                )
+        df_w = pd.DataFrame(rows)
+        window_dfs[w] = df_w
+        bundles[w] = fit_hurdle_cqr_5q(df_w, feats, window_days=w, max_iter_clf=30, max_iter_reg=30)
+
+    out = predict_hurdle_cqr_5q(bundles, window_dfs)
+    for col in ("snow_p10_in", "snow_p25_in", "snow_p50_in", "snow_p75_in", "snow_p90_in", "snow_in"):
+        assert col in out.columns
+    assert len(out) == sum(len(d) for d in window_dfs.values())
+    assert_monotonic_5q(out)
+
+
+

@@ -49,9 +49,9 @@ const URL_WRITE_MS = 500;
 const SHARE_NOTE_MS = 2500;
 const SNOW_TITLES = { p10: 'Low-end snowfall', p50: 'Expected snowfall', p90: 'High-end snowfall' };
 const AMOUNT_NOTES = {
-  p10: 'A cautious number: 9 in 10 chance of getting more.',
+  p10: 'A cautious number: 3 in 4 chance of getting more.',
   p50: 'The best single estimate for the place and time.',
-  p90: 'If the storms over-deliver: 1 in 10 chance of getting more.',
+  p90: 'If the storms over-deliver: 1 in 4 chance of getting more.',
 };
 const DEFAULT_LEAD = 72;
 const PLAY_INTERVAL_MS = 450;

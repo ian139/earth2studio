@@ -71,3 +71,21 @@ def test_expected_snow_uses_the_main_number_only_where_it_did_better() -> None:
 def test_unknown_region_is_an_error() -> None:
     with pytest.raises(ValueError, match="No range"):
         region_weights([40.0], [-100.0], [_resort("atlantis", 40.0, -100.0)])
+
+
+def test_range_table_is_50pct_and_tighter_on_big_storms() -> None:
+    import json
+
+    from snowfall.conus.ranges import TABLE_PATH
+
+    raw = json.loads(TABLE_PATH.read_text(encoding="utf-8"))
+    assert raw["quantile_levels"] == [0.25, 0.75]
+    assert raw["coverage_pct"] == 50
+
+    pnw = [_resort("pacific_northwest", 47.4, -121.4)]
+    weights = region_weights([47.4], [-121.4], pnw)
+    total = np.array([[39.0]])
+    low, high = cumulative_range([264], total, total, weights)
+    width = float(high[0, 0] - low[0, 0])
+    assert 0.0 <= float(low[0, 0]) <= 39.0 <= float(high[0, 0])
+    assert width < 24.0, f"Expected 50% range width < 24\" on 39\" 11d forecast, got {width:.2f}\""

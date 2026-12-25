@@ -1,9 +1,9 @@
 """The expected snow and its low and high ends, chosen from past NBM errors.
 
 ``range_table.json`` holds how far measured snow fell from NBM's main snowfall
-number (10th and 90th percentile, relative to the forecast) by region, forecast
-size and window length. It is the NBM-only range of the frozen v3 model, fitted
-on the winters ending 2024 to 2026 (``snowfall/reports/stage-3-honest-range.md``).
+number (25th and 75th percentile, 50% likely range, relative to the forecast) by
+region, forecast size and window length. Fitted on dev winters ending 2024 to
+2026 via ``snowfall/v3/range_precision/export_range_table_p50.py``.
 
 The table has steps and four windows. Here it is interpolated between forecast
 sizes, lead times and regions, so maps and charts have no jumps.
