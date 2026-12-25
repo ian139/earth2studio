@@ -1,36 +1,65 @@
 # Stage 5: Handover Report (Snowfall Forecast Model v3)
 
-This page summarizes what beats the live site (`ski.immemorized.com` and `snow.immemorized.com`) across all 15 North American regions (391 resorts), measured on a **sealed test set** that was never used for tuning (`WY2023` winter plus 49 unused stations, including high-elevation sites like Whistler Roundhouse `6,020 ft`, Silver Star Lodge `5,202 ft`, Mt. Washington `6,272 ft`, and Stamford VT `2,238 ft`). Nothing live was changed, deployed, or scheduled. Your running `v2` hidden trial (`snowfall-frozen-v2`, `snow-trial` branch) is untouched.
+This page compares the live site (`ski.immemorized.com` and `snow.immemorized.com`) against Stage 3 (`s3_eb_rel_k60`, NBM-only) and the frozen `v3` bundle (`frozen_model_v3.joblib`, SHA256 `a94a4dda87ed092df2a866bf39f8b54faeab802d995560b452be645e06abb756`). Nothing live was changed, deployed, or scheduled. Your running `v2` trial (`snowfall-frozen-v2`, `snow-trial` branch) is untouched.
 
-## Bottom Line
+## Corrections to Earlier Claims
 
-- **Fastest safe win (`13:10 UTC`, same time as the live site, NBM only):** Stage 3 (`s3_eb_rel_k60`, a simple range learned from past NBM errors by region and snow climate) beat the live site in **14 of 15 regions** (0 worse; `wasatch` was a statistical tie on the sealed winter). The live site's 80% range only held **18–50%** of the time on 1-day snow days and **28–61%** on 3-day snow days; Stage 3 lifts that to **59–86%** (1-day) and **70–88%** (3-day).
-- **Best overall (`17:10 UTC`, NBM + HRRR + GFS + GEFS, no ECMWF needed):** Stage 4 (`frozen_model_v3`) beat the live site in **all 15 of 15 regions**, and beat Stage 3 in **14 of 15 regions** (`quebec` tied Stage 3 on the sealed test, so `frozen_model_v3` keeps `quebec` on the simpler Stage 3 range).
-- **Recommendation:** **Switch all 15 regions** when you choose to integrate `frozen_model_v3` (13 regions on `h4_nbm_hrrr_gfs_gefs`, `northern_rockies` on `h6_blend_tree_emos_s3`, and `quebec` on `s3_eb_rel_k60`). If you want the simplest zero-extra-download rollout first, ship Stage 3 (`s3_eb_rel_k60`) at `13:10 UTC` immediately and layer the `17:10 UTC` update later.
+1. **Not a "one-shot" sealed test.** Stage 3 evaluated `WY2023 + 49 unused stations` twice (re-scored after fixing the `CAN*` ECCC `+1d` reporting-day bug). Stage 4 then evaluated on that same set, and `quebec` was routed back to Stage 3 after inspecting Stage 4's tie on it. Treat these scores as strong retrospective evidence, not as a pristine single-look proof.
+2. **Not "switch all 15" regions to `v3`.** Combining `WY2023` (an unseen winter) with new stations in `WY2024–WY2026` (where pooled models saw the same storm days at nearby training stations) inflated apparent skill. Separating the two slices below shows **8 regions clearly justify switching to `v3`**, **5 regions justify switching to the simpler Stage 3 NBM range** (`13:10 UTC`), and **2 regions (`wasatch`, `green_mountains`) need more unseen-winter data** (wait for the running trial).
 
-## 15-Region Sealed Test Summary (Live Site vs Recommended `v3`)
+## Bottom Line (Unseen Winter `WY2023` Drives Recommendations)
 
-Headline numbers show CRPS skill versus the live site (`+` is better, 95% intervals resample whole 7-day storms). Every region has `n = 190..1,483` paired totals per window. All totals obey `1d <= 3d <= 7d <= 11d` and `0 <= P10 <= P50 <= P90`. Every cell below is generated directly from `stage3_range_scores.csv` and `stage4_model_scores.csv`.
+- **`switch (v3)` (8 regions):** `v3` clearly beats both the live site and Stage 3 on the unseen winter (`WY2023`) and on new stations (`WY2024–WY2026`): `bc_coast`, `canadian_rockies`, `colorado_rockies`, `mid_atlantic_appalachians`, `midwest_great_lakes`, `northern_rockies`, `ny_catskills_adirondacks`, `sierra_california`.
+- **`switch (Stage 3 NBM range)` (5 regions):** Stage 3 beats the live site on `WY2023` (`13:10 UTC`, zero extra downloads), while `v3` does not clearly beat Stage 3 on `WY2023` (or is routed to Stage 3): `northern_new_england`, `ontario`, `pacific_northwest`, `quebec`, `southern_new_england`.
+- **`needs more data / wait for trial` (2 regions):** `wasatch` (neither Stage 3 nor `v3` clears zero CI vs the live site on `WY2023`) and `green_mountains` (only `n = 88` pairs on `WY2023` unused stations; `v3` beats the live site there, neither Stage 3 nor `v3` clearly beats the other on `WY2023`). Wait for the running hidden trial in both pilot regions.
 
-| Region | Recommended option | Skill vs live site (1d / 3d / 7d / 11d) | `P50` MAE (1d / 3d / 7d / 11d) | `P50` 6"+ bias (1d / 11d) | Snow-day 80% cov (live → rec) | Recommendation |
-| --- | --- | --- | --- | --- | --- | --- |
-| `bc_coast` | `h4_nbm_hrrr_gfs_gefs` | `+26.2% / +21.3% / +17.3% / +15.2%` | `0.33 / 0.88 / 1.90 / 2.94"` | `-2.9" / -2.6"` | `39–72%` → `73–82%` | **switch** |
-| `canadian_rockies` | `h4_nbm_hrrr_gfs_gefs` | `+27.6% / +18.8% / +16.4% / +12.9%` | `0.28 / 0.85 / 1.84 / 2.94"` | `-5.5" / -5.2"` | `35–67%` → `75–83%` | **switch** |
-| `colorado_rockies` | `h4_nbm_hrrr_gfs_gefs` | `+28.0% / +26.1% / +25.0% / +14.0%` | `0.34 / 0.72 / 1.73 / 3.38"` | `-3.1" / -7.0"` | `36–59%` → `69–83%` | **switch** |
-| `green_mountains` | `h4_nbm_hrrr_gfs_gefs` | `+31.1% / +29.7% / +30.1% / +22.0%` | `0.52 / 1.35 / 2.50 / 4.11"` | `-4.3" / -2.1"` | `25–62%` → `71–89%` | **switch** |
-| `mid_atlantic_appalachians` | `h4_nbm_hrrr_gfs_gefs` | `+35.4% / +32.6% / +23.3% / +12.7%` | `0.12 / 0.32 / 0.85 / 1.52"` | `-3.4" / -3.5"` | `18–49%` → `74–84%` | **switch** |
-| `midwest_great_lakes` | `h4_nbm_hrrr_gfs_gefs` | `+25.6% / +19.3% / +11.9% / +10.3%` | `0.17 / 0.58 / 1.39 / 2.20"` | `-2.6" / -4.1"` | `50–66%` → `75–81%` | **switch** |
-| `northern_new_england` | `h4_nbm_hrrr_gfs_gefs` | `+31.6% / +30.6% / +19.3% / +10.3%` | `0.42 / 1.05 / 2.37 / 3.71"` | `-2.7" / -1.0"` | `39–77%` → `75–87%` | **switch** |
-| `northern_rockies` | `h6_blend_tree_emos_s3` | `+20.0% / +13.4% / +13.3% / +11.1%` | `0.46 / 1.13 / 2.30 / 3.45"` | `-7.7" / -4.3"` | `36–80%` → `59–82%` | **switch** |
-| `ny_catskills_adirondacks` | `h4_nbm_hrrr_gfs_gefs` | `+34.8% / +30.3% / +17.7% / +10.8%` | `0.36 / 0.91 / 2.15 / 3.34"` | `-3.5" / -2.5"` | `30–67%` → `82–88%` | **switch** |
-| `ontario` | `h4_nbm_hrrr_gfs_gefs` | `+27.8% / +27.8% / +19.8% / +15.8%` | `0.46 / 0.92 / 1.98 / 2.97"` | `-4.1" / -3.8"` | `41–72%` → `79–84%` | **switch** |
-| `pacific_northwest` | `h4_nbm_hrrr_gfs_gefs` | `+25.1% / +18.0% / +8.5% / +4.4%` | `0.53 / 1.14 / 2.45 / 3.86"` | `-4.5" / -4.8"` | `38–68%` → `74–82%` | **switch** |
-| `quebec` | `s3_eb_rel_k60` | `+23.5% / +18.1% / +9.4% / +4.5%` | `0.39 / 1.06 / 2.40 / 3.68"` | `-2.0" / -1.9"` | `48–77%` → `81–87%` | **switch** |
-| `sierra_california` | `h4_nbm_hrrr_gfs_gefs` | `+27.5% / +25.7% / +22.2% / +17.3%` | `0.63 / 1.22 / 2.73 / 4.51"` | `-6.5" / -7.4"` | `32–64%` → `61–75%` | **switch** |
-| `southern_new_england` | `h4_nbm_hrrr_gfs_gefs` | `+46.9% / +34.6% / +24.6% / +13.6%` | `0.14 / 0.53 / 1.48 / 2.70"` | `-3.2" / -7.0"` | `25–56%` → `73–77%` | **switch** |
-| `wasatch` | `h4_nbm_hrrr_gfs_gefs` | `+19.8% / +10.7% / +12.2% / +9.8%` | `0.38 / 1.05 / 1.86 / 2.64"` | `-9.1" / -5.5"` | `31–78%` → `69–74%` | **switch** |
+Note: `frozen_model_v3.joblib` itself was NOT altered (SHA256 unchanged). Callers apply the recommendation table below when choosing which regions to enable.
 
-Exact row-level numbers (including 95% CIs, `n_pairs`, `bss_6in`, `bss_12in`, and all three opponents) live in `snowfall/reports/stage3_range_scores.csv` and `snowfall/reports/stage4_model_scores.csv`.
+## Table 1: Unseen Winter (`WY2023`, All Unused Stations)
+
+Generated directly from `snowfall/reports/sealed_unseen_winter_wy2023.csv` and `sealed_unseen_winter_wy2023_verdicts.csv` (1,000 7-day storm-block bootstraps).
+
+| Region | Routed in `v3` | Min `n` | Stage 3 vs live | `v3` vs live (1d / 3d / 7d / 11d) | `v3` vs live | `v3` vs S3 (1d / 3d / 7d / 11d) | `v3` vs S3 | Recommendation |
+| --- | --- | ---: | --- | --- | --- | --- | --- | --- |
+| `bc_coast` | `h4_nbm_hrrr_gfs_gefs` | 533 | better | `+25.0% / +21.4% / +20.2% / +18.4%` | better | `+8.9% / +11.6% / +13.1% / +10.1%` | better | **switch (v3)** |
+| `canadian_rockies` | `h4_nbm_hrrr_gfs_gefs` | 376 | better | `+26.6% / +13.2% / +14.6% / +10.8%` | better | `+10.4% / +0.2% / +8.6% / +7.6%` | better | **switch (v3)** |
+| `colorado_rockies` | `h4_nbm_hrrr_gfs_gefs` | 210 | better | `+27.8% / +31.5% / +29.6% / +16.2%` | better | `+9.8% / +14.7% / +20.0% / +7.8%` | better | **switch (v3)** |
+| `green_mountains` | `h4_nbm_hrrr_gfs_gefs` | 88 | no clear difference | `+35.2% / +13.8% / +18.8% / +4.7%` | better | `+15.9% / +2.2% / +8.1% / +10.6%` | no clear difference | **needs more data (wait for trial)** |
+| `mid_atlantic_appalachians` | `h4_nbm_hrrr_gfs_gefs` | 592 | better | `+31.4% / +27.3% / +19.8% / +5.8%` | better | `+10.7% / +14.1% / +11.8% / +12.9%` | better | **switch (v3)** |
+| `midwest_great_lakes` | `h4_nbm_hrrr_gfs_gefs` | 427 | better | `+24.1% / +20.6% / +11.3% / +9.5%` | better | `+6.9% / +7.5% / +7.8% / +6.7%` | better | **switch (v3)** |
+| `northern_new_england` | `h4_nbm_hrrr_gfs_gefs` | 593 | better | `+22.2% / +22.2% / +8.4% / -1.2%` | better | `+7.5% / +4.9% / +1.7% / +0.4%` | no clear difference | **switch (Stage 3 NBM range)** |
+| `northern_rockies` | `h6_blend_tree_emos_s3` | 555 | better | `+17.6% / +15.5% / +14.0% / +10.2%` | better | `+8.6% / +4.3% / +0.5% / -0.6%` | better | **switch (v3)** |
+| `ny_catskills_adirondacks` | `h4_nbm_hrrr_gfs_gefs` | 547 | no clear difference | `+36.0% / +23.2% / +6.8% / -5.4%` | better | `+11.5% / +10.0% / +6.1% / +10.1%` | better | **switch (v3)** |
+| `ontario` | `h4_nbm_hrrr_gfs_gefs` | 362 | better | `+27.6% / +16.1% / +7.6% / -2.9%` | better | `-0.4% / +2.6% / -3.3% / +0.5%` | no clear difference | **switch (Stage 3 NBM range)** |
+| `pacific_northwest` | `h4_nbm_hrrr_gfs_gefs` | 304 | better | `+22.7% / +15.4% / +7.2% / +2.4%` | better | `+6.4% / +5.1% / -0.1% / -4.0%` | no clear difference | **switch (Stage 3 NBM range)** |
+| `quebec` | `s3_eb_rel_k60` | 394 | better | `+11.8% / +12.6% / +9.5% / +2.5%` | better | `+0.0% / +0.0% / +0.0% / +0.0%` | same_as_s3 | **switch (Stage 3 NBM range)** |
+| `sierra_california` | `h4_nbm_hrrr_gfs_gefs` | 230 | better | `+25.3% / +19.7% / +13.7% / +4.4%` | better | `-3.6% / +6.2% / +6.9% / +5.5%` | better | **switch (v3)** |
+| `southern_new_england` | `h4_nbm_hrrr_gfs_gefs` | 361 | better | `+51.4% / +23.0% / +15.0% / +3.0%` | better | `+14.7% / -1.7% / +1.2% / -4.1%` | no clear difference | **switch (Stage 3 NBM range)** |
+| `wasatch` | `h4_nbm_hrrr_gfs_gefs` | 229 | no clear difference | `+15.8% / +8.3% / +5.1% / +0.2%` | no clear difference | `+1.2% / +3.8% / +2.7% / +5.8%` | better | **needs more data (wait for trial)** |
+
+## Table 2: New Stations During Training Winters (`WY2024–WY2026`, 49 Sealed Stations)
+
+These stations were never in training, but the storm days themselves appeared at neighboring stations in `dev`. Generated directly from `snowfall/reports/sealed_new_stations_wy24_26.csv` and `sealed_new_stations_wy24_26_verdicts.csv`.
+
+| Region | Min `n` | Stage 3 vs live | `v3` vs live (1d / 3d / 7d / 11d) | `v3` vs live | `v3` vs S3 (1d / 3d / 7d / 11d) | `v3` vs S3 |
+| --- | ---: | --- | --- | --- | --- | --- |
+| `bc_coast` | 576 | no clear difference | `+27.7% / +21.1% / +14.9% / +12.3%` | better | `+18.1% / +14.4% / +14.9% / +16.4%` | better |
+| `canadian_rockies` | 427 | better | `+28.6% / +24.3% / +18.1% / +14.9%` | better | `+7.4% / +6.2% / +10.6% / +12.2%` | better |
+| `colorado_rockies` | 149 | no clear difference | `+28.8% / +15.3% / +14.1% / +8.0%` | better | `+13.5% / +8.9% / +10.5% / +6.1%` | better |
+| `green_mountains` | 102 | better | `+25.4% / +45.6% / +38.9% / +36.0%` | better | `+16.6% / +19.0% / +19.2% / +16.3%` | better |
+| `mid_atlantic_appalachians` | 304 | better | `+42.0% / +38.3% / +28.1% / +25.2%` | better | `+19.4% / +12.3% / +13.3% / +11.8%` | better |
+| `midwest_great_lakes` | 387 | no clear difference | `+28.9% / +15.9% / +13.4% / +12.3%` | better | `+12.4% / +14.1% / +14.7% / +15.2%` | better |
+| `northern_new_england` | 612 | better | `+39.6% / +38.0% / +27.7% / +20.3%` | better | `+12.5% / +19.2% / +17.2% / +12.4%` | better |
+| `northern_rockies` | 437 | better | `+25.3% / +9.2% / +12.1% / +12.6%` | better | `+5.7% / +5.0% / +4.5% / +3.1%` | better |
+| `ny_catskills_adirondacks` | 560 | better | `+33.2% / +36.5% / +26.4% / +23.6%` | better | `+13.0% / +15.6% / +15.1% / +15.7%` | better |
+| `ontario` | 357 | better | `+28.1% / +36.3% / +29.5% / +28.7%` | better | `+8.5% / +18.6% / +18.5% / +15.8%` | better |
+| `pacific_northwest` | 148 | better | `+29.3% / +25.0% / +13.7% / +13.6%` | better | `+13.6% / +14.1% / +13.0% / +12.4%` | better |
+| `quebec` | 360 | better | `+35.1% / +22.9% / +9.4% / +6.5%` | better | `+0.0% / +0.0% / +0.0% / +0.0%` | same_as_s3 |
+| `sierra_california` | 278 | better | `+32.0% / +37.0% / +33.8% / +32.1%` | better | `-3.3% / +6.1% / +13.2% / +10.3%` | better |
+| `southern_new_england` | 217 | better | `+40.3% / +46.4% / +36.0% / +28.7%` | better | `+13.7% / +23.4% / +22.9% / +17.8%` | better |
+| `wasatch` | 314 | better | `+27.4% / +15.4% / +23.3% / +22.5%` | better | `+9.5% / +3.6% / +8.2% / +5.9%` | better |
+
+All 15 regions clearly transfer spatially to unseen stations during known winters (`v3` beats live in 15/15 and Stage 3 in 14/15). The gap between Table 1 and Table 2 explains why true unseen-winter (`WY2023`) scoring is the stricter bar.
 
 ## When Forecasts Are Ready (Timing Tradeoff)
 
@@ -43,30 +72,37 @@ Exact row-level numbers (including 95% CIs, `n_pairs`, `bss_6in`, `bss_12in`, an
 
 Adding `12Z ECMWF` at `20:30 UTC` is not worth delaying the main forecast: on 22,014 overlapping rows, `18Z NBM` (`19:10 UTC`) beat standalone `12Z IFS` at every lead (`0.699"` vs `0.780"` MAE at days 1–3). A 50/50 blend of `18Z NBM + 12Z IFS` trims MAE slightly further (`0.679"` days 1–3), so ECMWF only makes sense as an optional evening refresh.
 
-## Frozen Artifact and Single-Function API
+## Frozen Artifact and Fixed Single-Function API
 
-- **Bundle:** `frozen_model_v3.joblib` (`10,022,868` bytes, `9.56 MiB`)
-- **SHA256:** `a94a4dda87ed092df2a866bf39f8b54faeab802d995560b452be645e06abb756`
+- **Bundle (unchanged):** `frozen_model_v3.joblib` (`10,022,868` bytes, `9.55 MiB`)
+- **SHA256 (unchanged):** `a94a4dda87ed092df2a866bf39f8b54faeab802d995560b452be645e06abb756`
 - **Off-Mac copy:** GitHub Release `snowfall-frozen-v3` on `ian139/earth2studio` (with `frozen_model_v3_manifest.json` and pinned `v3-requirements.txt`).
 - **One function to call when ready to integrate (not integrated now):**
   ```python
   from snowfall.v3.inference_api import predict_resorts_v3
 
   df_out = predict_resorts_v3(
-      nbm_daily_df,           # daily 24h NBM rows (lead_hours 24..264) for all 391 resorts
-      resorts_df,             # slug/station_id, region, mid_ft/elevation_ft, optional nbm_elev_ft
+      nbm_daily_df,     # daily 24h NBM rows (lead_hours 24..264) for any 00, 06, 12, or 18 UTC run
+      resorts_df,       # slug/station_id, region, mid_ft/elevation_ft, optional nbm/hrrr/gfs_elev_ft
       model_path="frozen_model_v3.joblib",
-      extra_models=None,      # optional dict {'w1': df, 'w3': df, 'w7': df, 'w11': df} for HRRR/GFS/GEFS
+      extra_models={    # optional raw daily frames matching training schema
+          "hrrr": hrrr_daily_df,  # f024, f048
+          "gfs": gfs_daily_df,    # f024..f264
+          "gefs": gefs_daily_df,  # f024..f264
+      },
   )
   ```
-- **Output:** One row per `(station_id, init_time_utc, window_days)` for `1, 3, 7, 11` days with `snow_in`, `snow_p10_in`, `snow_p50_in`, `snow_p90_in`, `routed_model`, and `fallback_reason`. Always monotonic (`1d <= 3d <= 7d <= 11d`, `0 <= P10 <= P50 <= P90`).
-- **Measured CPU runtime for 391 resorts (`1,564` output rows):**
-  - NBM-only (`extra_models=None`, `13:10 UTC`): **`0.391 s`**
-  - Full ML (`17:10 UTC`): **`8.408 s`**
-- **Failure behaviour:** If `extra_models` is missing or errors occur inside an ML model, affected regions silently and safely fall back to Stage 3 `s3_eb_rel_k60` (NBM-only). If `model_path` is missing or corrupted, all 391 resorts fall back cleanly to `site_current`.
+- **Shared feature code:** Calls `features_v3.compute_daily_features` and `features_v3.aggregate_window_features`; verified exact parity against the training pipeline on real WY2025 cached data (`rtol=1e-6`, `atol=1e-6`).
+- **UTC cycles:** Tested on `00`, `06`, `12`, and `18` UTC `init_time_utc` runs.
+- **Output & failure behavior:**
+  - Missing `model_path` raises **`FileNotFoundError`**.
+  - Corrupt or invalid model file raises **`ValueError`**.
+  - Missing required source or incomplete daily lead times on any row in an ML region routes **that row** to Stage 3 (`routed_model = "s3_eb_rel_k60_fallback"`) and names every gap in `fallback_reason` (for example, `"missing_sources:gefs"` or `"incomplete_leads:gfs(6/7)"`). Unaffected windows (such as `1d` when `gfs f168` or `hrrr f048` is missing) still run ML.
+  - Always enforces `1d <= 3d <= 7d <= 11d` and `0 <= P10 <= P50 <= P90` (0 violations asserted).
 
 ## Honest Limits and Blocked Sources
 
+- **GEFS 0.25° lead limit:** NOAA's `gefs` `pgrb2sp25` archive stops at `f240` (10 days), so `frozen_model_v3`'s 11-day window was trained and is served with GEFS days 1–10 (`min(window_days, 10)` required leads).
 - **Canada HRDPS historical archive:** `dynamical-eccc-hrdps` on S3 starts `2026-07-09` (no multi-winter history for WY2022–WY2026); direct MSC Datamart history returned 404.
-- **High-summit station gaps:** Even after adding the highest public GHCN `SNOW` stations, median resort summits remain above the highest station in `canadian_rockies` (`+2,093 ft`), `green_mountains` (`+1,391 ft`, Stamford VT `2,238 ft`), `wasatch` (`+813 ft`), and `quebec` (`+98 ft`).
-- **Big single-day `6"+` storm under-prediction:** Tree models still read low on rare heavy 24-hour dumps (e.g., `-9.1"` in `wasatch`, `-6.5"` in `sierra_california`), and applying a linear tail-shift fix (`h7`) cost CRPS overall (`-1.35%` on `dev_oof`). New high-elevation summit gauges and real storm-season data will help most here.
+- **High-summit station gaps:** Median resort summits remain above the highest active GHCN `SNOW` station in `canadian_rockies` (`+2,093 ft`), `green_mountains` (`+1,391 ft`, Stamford VT `2,238 ft`), `wasatch` (`+813 ft`), and `quebec` (`+98 ft`).
+- **Big single-day `6"+` storm under-prediction:** Tree models still read low on rare heavy 24-hour dumps (e.g., `-9.1"` in `wasatch`, `-6.5"` in `sierra_california` on combined sealed test), and applying a linear tail-shift fix (`h7`) cost CRPS overall (`-1.35%` on `dev_oof`).

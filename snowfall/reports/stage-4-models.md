@@ -1,6 +1,6 @@
 # Stage 4: Region-by-Region Model Improvement and Timing Analysis
 
-Evaluated all 15 regions in the exact order specified by `snow-model-plan.md`, using only `dev_oof` (`WY2024–WY2026`, leave-one-water-year-out CV, 60 region×window slices) for model selection. Rule 7 enforced strictly: a Stage 4 model replaced Stage 3 (`s3_eb_rel_k60`) ONLY when its pooled `dev_oof` CRPS gain had a 95% storm-block bootstrap CI strictly above zero and zero losing windows. Each region's single chosen model was then opened **once** on the sealed test (`WY2023` + 49 unused stations, 1,000 storm-block bootstrap resamples).
+Evaluated all 15 regions in the exact order specified by `snow-model-plan.md`, using only `dev_oof` (`WY2024–WY2026`, leave-one-water-year-out CV, 60 region×window slices) for model selection. Rule 7 enforced strictly: a Stage 4 model replaced Stage 3 (`s3_eb_rel_k60`) ONLY when its pooled `dev_oof` CRPS gain had a 95% storm-block bootstrap CI strictly above zero and zero losing windows. Each region's single chosen model was then evaluated on the `WY2023 + 49 stations` set already opened during Stage 3 (1,000 storm-block bootstrap resamples). **Correction:** this was not an untouched one-shot sealed test. Stage 3 had already opened this set twice, and `quebec` was routed back to Stage 3 in `frozen_model_v3` after inspecting Stage 4's tie on it. Stage 5 separates the unseen winter (`WY2023`) from new stations during training winters (`WY2024–WY2026`).
 
 ## Incremental Step Ablation (`dev_oof`, 15 regions pooled vs Stage 3 `eb_rel_k60`)
 
@@ -35,7 +35,7 @@ Pooled `dev_oof` CRPS skill vs `site_current` across all 15 regions (`n = 18,189
 
 Waiting 7 hours for `12Z ECMWF` is not justified for the primary forecast because `18Z NBM` arrives 80 minutes earlier and beats standalone `12Z IFS` at every lead.
 
-## One-Shot Sealed Test Verdicts (All 15 Regions)
+## Stage 4 Test Verdicts (All 15 Regions, combined WY2023 + 49 new stations)
 
 Result: **15/15 `better` vs `site_current`**, **14/15 `better` vs Stage 3** (`quebec`: `no clear difference`, kept on Stage 3 `s3_eb_rel_k60` in `frozen_model_v3`). Min `n_pairs = 190`, 0 NaNs.
 
