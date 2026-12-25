@@ -181,6 +181,8 @@ export function createMap({
   let labelFilters = null;
   let pin = null;
   let panelRects = null;
+  let layoutRaf = 0;
+  let basemapTimer = null;
   /** The place the map is currently travelling to. */
   let showing = null;
 
@@ -357,11 +359,9 @@ export function createMap({
     clearBasemap(shown);
   }
 
-  /** Keep basemap names from printing under, or repeating, the markers. */
-  function clearBasemap(shown) {
+  function applyBasemap(list) {
     const source = map.getSource('pill-space');
     if (!source) return;
-    const list = [...shown.values()];
     const key = list.map((s) => `${keyOf(s.place)}${s.text ?? s.side}`).join();
     if (key !== reserved) {
       reserved = key;
@@ -392,13 +392,24 @@ export function createMap({
     }
   }
 
-  function addLayers() {
+  /** Keep basemap names from printing under, or repeating, the markers. */
+  function clearBasemap(shown) {
+    const list = [...shown.values()];
+    clearTimeout(basemapTimer);
+    if (reserved === '') {
+      applyBasemap(list);
+      return;
+    }
+    basemapTimer = setTimeout(() => {
+      basemapTimer = null;
+      applyBasemap(list);
+    }, 120);
+  }
+
+  function addTerrainRelief() {
+    if (map.getSource('terrain-dem')) return;
     const { layers } = map.getStyle();
     const water = layers.find((l) => l.id === 'water') ?? layers.find((l) => l.id === 'waterway');
-    const lines = layers.find(
-      (l) => l['source-layer'] === 'transportation' || l['source-layer'] === 'boundary' || l.type === 'symbol'
-    );
-
     map.addSource('terrain-dem', {
       type: 'raster-dem',
       tiles: [TERRAIN_TILES],
@@ -414,6 +425,7 @@ export function createMap({
         source: 'terrain-dem',
         paint: {
           'hillshade-exaggeration': 0.42,
+          'hillshade-exaggeration-transition': { duration: 250, delay: 0 },
           'hillshade-shadow-color': '#78716c',
           'hillshade-highlight-color': '#ffffff',
           'hillshade-accent-color': '#57534e',
@@ -421,8 +433,20 @@ export function createMap({
       },
       water?.id
     );
+  }
+
+  function addLayers() {
+    const { layers } = map.getStyle();
+    const lines = layers.find(
+      (l) => l['source-layer'] === 'transportation' || l['source-layer'] === 'boundary' || l.type === 'symbol'
+    );
+
     above = lines?.id;
     map.addLayer(weather, above);
+    map.once('render', () => {
+      if (typeof requestIdleCallback === 'function') requestIdleCallback(addTerrainRelief, { timeout: 450 });
+      else setTimeout(addTerrainRelief, 180);
+    });
 
     labelFilters = PLACE_LABEL_LAYERS.filter((id) => map.getLayer(id)).map((id) => [id, map.getFilter(id)]);
     for (const [id] of labelFilters) {
@@ -460,8 +484,16 @@ export function createMap({
     layout();
   }
 
+  function scheduleLayout() {
+    if (layoutRaf) return;
+    layoutRaf = requestAnimationFrame(() => {
+      layoutRaf = 0;
+      layout();
+    });
+  }
+
   map.once('style.load', addLayers);
-  map.on('move', layout);
+  map.on('move', scheduleLayout);
   map.on('resize', () => {
     panelRects = null;
     layout();

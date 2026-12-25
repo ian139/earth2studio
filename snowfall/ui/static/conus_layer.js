@@ -787,7 +787,7 @@ void main() {
   gl_FragColor = vec4(color.rgb * alpha, alpha);
 }`;
 
-function compileProgram(gl, webgl2) {
+function startProgramLink(gl, webgl2) {
   if (!webgl2) gl.getExtension('OES_standard_derivatives');
   const program = gl.createProgram();
   const make = (type, src) => {
@@ -801,13 +801,7 @@ function compileProgram(gl, webgl2) {
   const fs = make(gl.FRAGMENT_SHADER, webgl2 ? WEBGL2_FRAGMENT : WEBGL1_FRAGMENT);
   gl.bindAttribLocation(program, 0, 'a_uv');
   gl.linkProgram(program);
-  if (!gl.getProgramParameter(program, gl.LINK_STATUS) && !gl.isContextLost()) {
-    const log = [gl.getProgramInfoLog(program), gl.getShaderInfoLog(vs), gl.getShaderInfoLog(fs)];
-    throw new Error(`CONUS shader failed: ${log.filter(Boolean).join('\n')}`);
-  }
-  gl.deleteShader(vs);
-  gl.deleteShader(fs);
-  return program;
+  return { program, vs, fs };
 }
 
 /* -------------------------------------------------------------------------- */
@@ -980,6 +974,10 @@ export class ConusTextureArrayLayer {
     this.gl = null;
     this.webgl2 = false;
     this.program = null;
+    this.pendingShaders = null;
+    this.programReady = false;
+    this.parallelExt = null;
+    this.parallelChecked = false;
     this.uniforms = {};
     this.buffer = null;
     this.matrix = new Float32Array(16);
@@ -1067,25 +1065,70 @@ export class ConusTextureArrayLayer {
     for (const entry of this.grids.values()) clearTimeout(entry.phaseRetry);
     if (gl) {
       for (const entry of this.grids.values()) this._deleteEntryTextures(gl, entry);
+      if (this.pendingShaders) {
+        gl.deleteShader(this.pendingShaders.vs);
+        gl.deleteShader(this.pendingShaders.fs);
+      }
       if (this.buffer) gl.deleteBuffer(this.buffer);
       if (this.program) gl.deleteProgram(this.program);
     }
+    this.pendingShaders = null;
+    this.programReady = false;
+    this.program = null;
+    this.buffer = null;
     this.map = null;
     this.gl = null;
   }
 
   _initGL(gl) {
+    if (this.pendingShaders) {
+      gl.deleteShader(this.pendingShaders.vs);
+      gl.deleteShader(this.pendingShaders.fs);
+      this.pendingShaders = null;
+    }
+    this.programReady = false;
+    this.parallelChecked = false;
+    this.parallelExt = null;
     this.webgl2 = typeof gl.texImage3D === 'function';
-    this.program = compileProgram(gl, this.webgl2);
+    const linked = startProgramLink(gl, this.webgl2);
+    this.program = linked.program;
+    this.pendingShaders = { vs: linked.vs, fs: linked.fs };
+    this.uniforms = {};
+    this.buffer = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.buffer);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([0, 0, 1, 0, 0, 1, 1, 1]), gl.STATIC_DRAW);
+  }
+
+  _ensureProgramReady(gl) {
+    if (this.programReady) return true;
+    if (!this.program) return false;
+    if (!this.parallelChecked) {
+      this.parallelChecked = true;
+      this.parallelExt = gl.getExtension('KHR_parallel_shader_compile');
+    }
+    if (this.parallelExt && !gl.getProgramParameter(this.program, this.parallelExt.COMPLETION_STATUS_KHR)) {
+      this.map?.triggerRepaint();
+      return false;
+    }
+    if (!gl.getProgramParameter(this.program, gl.LINK_STATUS) && !gl.isContextLost()) {
+      const vs = this.pendingShaders?.vs;
+      const fs = this.pendingShaders?.fs;
+      const log = [gl.getProgramInfoLog(this.program), vs ? gl.getShaderInfoLog(vs) : '', fs ? gl.getShaderInfoLog(fs) : ''];
+      throw new Error(`CONUS shader failed: ${log.filter(Boolean).join('\n')}`);
+    }
+    if (this.pendingShaders) {
+      gl.deleteShader(this.pendingShaders.vs);
+      gl.deleteShader(this.pendingShaders.fs);
+      this.pendingShaders = null;
+    }
     this.uniforms = {};
     const count = gl.getProgramParameter(this.program, gl.ACTIVE_UNIFORMS);
     for (let i = 0; i < count; i++) {
       const name = gl.getActiveUniform(this.program, i).name.replace('[0]', '');
       this.uniforms[name] = gl.getUniformLocation(this.program, name);
     }
-    this.buffer = gl.createBuffer();
-    gl.bindBuffer(gl.ARRAY_BUFFER, this.buffer);
-    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([0, 0, 1, 0, 0, 1, 1, 1]), gl.STATIC_DRAW);
+    this.programReady = true;
+    return true;
   }
 
   _deleteEntryTextures(gl, entry) {
@@ -1400,10 +1443,11 @@ export class ConusTextureArrayLayer {
     };
   }
 
-  _uploadWebGL2(gl, entry) {
+  _uploadWebGL2(gl, entry, budget) {
     const { width, height, frames } = entry.meta;
     const expected = width * height * frames * 4;
     const expected1 = width * height * frames;
+    let deferred = false;
 
     const makeArrayTex = (data, filter, texW = width, texH = height, texF = frames, isRed = false) => {
       const tex = gl.createTexture();
@@ -1435,16 +1479,26 @@ export class ConusTextureArrayLayer {
       if (entry.snowP50Buf.byteLength < expected1) {
         throw new Error(`Grid "${entry.id}" snow_p50 truncated: expected ${expected1} bytes`);
       }
-      if (entry.snowP50Tex) gl.deleteTexture(entry.snowP50Tex);
-      entry.snowP50Tex = makeArrayTex(entry.snowP50Buf, gl.NEAREST, width, height, frames, true);
-      entry.uploaded = true;
+      if (budget.remaining > 0) {
+        if (entry.snowP50Tex) gl.deleteTexture(entry.snowP50Tex);
+        entry.snowP50Tex = makeArrayTex(entry.snowP50Buf, gl.NEAREST, width, height, frames, true);
+        entry.uploaded = true;
+        budget.remaining--;
+      } else {
+        deferred = true;
+      }
     } else if (!entry.uploaded && entry.snowBuf) {
       if (entry.snowBuf.byteLength < expected) {
         throw new Error(`Grid "${entry.id}" snow_qpf truncated: expected ${expected} bytes`);
       }
-      if (entry.snowTex) gl.deleteTexture(entry.snowTex);
-      entry.snowTex = makeArrayTex(entry.snowBuf, gl.NEAREST);
-      entry.uploaded = true;
+      if (budget.remaining > 0) {
+        if (entry.snowTex) gl.deleteTexture(entry.snowTex);
+        entry.snowTex = makeArrayTex(entry.snowBuf, gl.NEAREST);
+        entry.uploaded = true;
+        budget.remaining--;
+      } else {
+        deferred = true;
+      }
     }
     if (!entry.snowP50Tex) {
       entry.snowP50Tex = makeArrayTex(new Uint8Array([0]), gl.NEAREST, 1, 1, 1, true);
@@ -1453,9 +1507,14 @@ export class ConusTextureArrayLayer {
       if (entry.snowExtraBuf.byteLength < expected) {
         throw new Error(`Grid "${entry.id}" snow_extra truncated: expected ${expected} bytes`);
       }
-      if (entry.snowTex) gl.deleteTexture(entry.snowTex);
-      entry.snowTex = makeArrayTex(entry.snowExtraBuf, gl.NEAREST);
-      entry.extraUploaded = true;
+      if (budget.remaining > 0) {
+        if (entry.snowTex) gl.deleteTexture(entry.snowTex);
+        entry.snowTex = makeArrayTex(entry.snowExtraBuf, gl.NEAREST);
+        entry.extraUploaded = true;
+        budget.remaining--;
+      } else {
+        deferred = true;
+      }
     }
     if (!entry.snowTex) {
       entry.snowTex = makeArrayTex(new Uint8Array([0, 0, 0, 0]), gl.NEAREST, 1, 1, 1);
@@ -1467,10 +1526,16 @@ export class ConusTextureArrayLayer {
       if (entry.phaseBuf.byteLength < expected) {
         throw new Error(`Grid "${entry.id}" phase truncated: expected ${expected} bytes`);
       }
-      if (entry.phaseTex) gl.deleteTexture(entry.phaseTex);
-      entry.phaseTex = makeArrayTex(entry.phaseBuf, gl.LINEAR);
-      entry.phaseUploaded = true;
+      if (budget.remaining > 0) {
+        if (entry.phaseTex) gl.deleteTexture(entry.phaseTex);
+        entry.phaseTex = makeArrayTex(entry.phaseBuf, gl.LINEAR);
+        entry.phaseUploaded = true;
+        budget.remaining--;
+      } else {
+        deferred = true;
+      }
     }
+    return deferred;
   }
 
   _ensureWebGL1Slices(gl, entry, f0, f1, pf0, pf1) {
@@ -1539,13 +1604,6 @@ export class ConusTextureArrayLayer {
     const frame = Math.min(maxFrame, Math.max(0, this.state.frame));
 
     if (this.webgl2) {
-      if (
-        !entry.uploaded ||
-        (!entry.extraUploaded && entry.snowExtraBuf) ||
-        (!entry.phaseUploaded && entry.phaseBuf)
-      ) {
-        this._uploadWebGL2(gl, entry);
-      }
       gl.activeTexture(gl.TEXTURE0);
       gl.bindTexture(gl.TEXTURE_2D_ARRAY, entry.snowTex);
       gl.uniform1i(u.u_snowTex, 0);
@@ -1628,7 +1686,7 @@ export class ConusTextureArrayLayer {
   }
 
   render(gl, args) {
-    if (!this.program) return;
+    if (!this.program || !this._ensureProgramReady(gl)) return;
 
     const isMatrix = Array.isArray(args) || ArrayBuffer.isView(args);
     const m = isMatrix ? args : args.defaultProjectionData?.mainMatrix ?? args.modelViewProjectionMatrix;
@@ -1661,14 +1719,35 @@ export class ConusTextureArrayLayer {
     }
 
     const conus = this.grids.get('conus');
-    if (drawable(conus)) {
-      this._drawEntry(gl, m, conus, scale, activeCorridors);
+    let needsMore = false;
+    let drawConus = drawable(conus);
+    let drawCorridors = activeCorridors;
+    if (this.webgl2) {
+      // Pace heavy texImage3D uploads to one texture per frame to avoid main-thread stalls.
+      const budget = { remaining: 1 };
+      if (drawConus) {
+        if (this._uploadWebGL2(gl, conus, budget)) needsMore = true;
+      }
+      for (const entry of activeCorridors) {
+        if (this._uploadWebGL2(gl, entry, budget)) needsMore = true;
+      }
+      const gpuReady = (entry) =>
+        entry.uploaded &&
+        (!needsPhase || entry.phaseUploaded) &&
+        (!needsExtra || entry.snowBuf !== null || entry.extraUploaded);
+      drawConus = drawConus && gpuReady(conus);
+      drawCorridors = activeCorridors.filter(gpuReady);
     }
 
-    for (let i = 0; i < activeCorridors.length; i++) {
-      this._drawEntry(gl, m, activeCorridors[i], scale, activeCorridors.slice(i + 1));
+    if (drawConus) {
+      this._drawEntry(gl, m, conus, scale, drawCorridors);
+    }
+
+    for (let i = 0; i < drawCorridors.length; i++) {
+      this._drawEntry(gl, m, drawCorridors[i], scale, drawCorridors.slice(i + 1));
     }
 
     gl.disableVertexAttribArray(0);
+    if (needsMore) this.map?.triggerRepaint();
   }
 }

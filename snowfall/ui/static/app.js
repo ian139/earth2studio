@@ -213,7 +213,7 @@ function render() {
   frameRequest = requestAnimationFrame(() => {
     frameRequest = null;
     renderTime();
-    map.update({
+    map?.update({
       mode: S.mode,
       percentile: S.percentile,
       frame: S.timeIndex,
@@ -512,7 +512,7 @@ function renderSubtitle() {
 /** Read the forecast for the open point; a no-op until a grid, or a resort's own forecast, has loaded. */
 function fillCard() {
   if (S.selected.place?.kind !== 'resort') {
-    const sample = map.samplePoint(S.selected.lat, S.selected.lon);
+    const sample = map?.samplePoint(S.selected.lat, S.selected.lon) ?? null;
     S.selected.frames = sample?.frames ?? null;
     S.selected.phaseReady = sample?.phaseReady ?? false;
   }
@@ -560,7 +560,7 @@ function openPoint({ lat, lon, place = null }, { move = false, focus = true } = 
   };
   S.selected = selected;
   pendingResort = null;
-  map.setPin({ lat, lon });
+  map?.setPin({ lat, lon });
   el.cardName.textContent = place?.name ?? 'Selected spot';
   document.title = `${place ? `${[place.name, place.state].filter(Boolean).join(', ')} snow forecast` : 'Selected spot'} | ${SITE}`; // Same form as share.py's titles.
   el.cardResort.hidden = place?.kind !== 'resort';
@@ -574,8 +574,10 @@ function openPoint({ lat, lon, place = null }, { move = false, focus = true } = 
   fillCard();
   el.card.scrollTop = 0;
   if (focus) el.card.focus({ preventScroll: true });
-  if (move) map.showPlace(place ?? { lat, lon });
-  else map.reveal(lat, lon, el.card.getBoundingClientRect());
+  if (map) {
+    if (move) map.showPlace(place ?? { lat, lon });
+    else map.reveal(lat, lon, el.card.getBoundingClientRect());
+  }
   render();
 
   if (place?.kind === 'resort') {
@@ -609,7 +611,7 @@ function showForecast(next, keepLead) {
   S.timeIndex = keepLead ? indexNearLead(lead) : stepNearTime(time);
   el.timeSlider.max = String(leads().length - 1);
   el.experimentalTag.hidden = manifest === normalManifest;
-  map.show(manifest);
+  map?.show(manifest);
   renderAge();
   if (S.selected) fillCard();
   render();
@@ -620,6 +622,7 @@ const wantedForecast = () =>
 
 /** Bring the map in line with the switch and the layer. */
 async function syncForecast(keepLead = false) {
+  if (!map) return;
   const wanted = wantedForecast();
   if (wanted !== normalManifest && !(await map.prepare(wanted))) {
     // Its grid will not load: carry on as though there were no experimental forecast.
@@ -662,10 +665,10 @@ function closeCard() {
   S.selected = null;
   document.title = SITE;
   hideShareNote();
-  map.setPin(null);
+  map?.setPin(null);
   el.card.hidden = true;
   document.body.classList.remove('has-card');
-  if (hadFocus) map.focusPlace(id);
+  if (hadFocus) map?.focusPlace(id);
   render();
 }
 
@@ -799,9 +802,16 @@ async function load() {
     fail('The forecast could not be loaded.');
     return;
   }
-  // The time bar takes its full size first: the map frames its opening view around it.
+  // Make controls usable right away while MapLibre and basemap style finish downloading.
   el.timebar.hidden = false;
+  el.timeSlider.max = String(leads().length - 1);
+  el.layerButton.disabled = false;
+  search.button.disabled = false;
+  bindEvents();
+  renderAge();
+  restore();
   renderLayer();
+  render();
   const [, basemapStyle] = await Promise.all([
     !window.maplibregl && window.__maplibreReady ? window.__maplibreReady : Promise.resolve(),
     window.__basemapStylePromise || Promise.resolve(null),
@@ -831,18 +841,21 @@ async function load() {
   });
   if (!map) {
     el.timebar.hidden = true;
+    el.layerButton.disabled = true;
+    search.button.disabled = true;
     fail('The map could not be loaded. Check your connection.');
     return;
   }
-  el.timeSlider.max = String(leads().length - 1);
-  el.layerButton.disabled = false;
-  search.button.disabled = false;
-  bindEvents();
-  renderAge();
-  restore();
-  renderLayer();
+  if (S.selected) {
+    map.setPin({ lat: S.selected.lat, lon: S.selected.lon });
+    map.showPlace(S.selected.place ?? { lat: S.selected.lat, lon: S.selected.lon });
+    fillCard();
+  }
   render();
-  if (getExperimentalOn()) checkExperimental();
+  if (getExperimentalOn()) {
+    if (typeof requestIdleCallback === 'function') requestIdleCallback(checkExperimental, { timeout: 600 });
+    else setTimeout(checkExperimental, 250);
+  }
 }
 
 load();
