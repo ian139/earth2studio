@@ -803,6 +803,19 @@ class _UIRequestHandler(BaseHTTPRequestHandler):
                 cache_control="public, max-age=3600",
             )
             return True
+        if route.startswith("/api/dem/"):
+            parts = route[len("/api/dem/") :].split("/")
+            if len(parts) == 3 and all(p.isdigit() for p in parts):
+                z, x, y = (int(p) for p in parts)
+                if 0 <= z <= 12 and 0 <= x < (1 << z) and 0 <= y < (1 << z):
+                    self.send_response(HTTPStatus.FOUND)
+                    self.send_header(
+                        "Location",
+                        f"https://s3.amazonaws.com/elevation-tiles-prod/terrarium/{z}/{x}/{y}.png",
+                    )
+                    self.send_header("Cache-Control", "public, max-age=86400")
+                    self.end_headers()
+                    return True
         if self._handle_conus_api(route, head_only=head_only):
             return True
         if route.startswith("/api/"):

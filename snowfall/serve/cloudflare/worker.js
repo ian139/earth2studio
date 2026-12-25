@@ -17,6 +17,8 @@ const CONUS_LATEST_CACHE = "public, max-age=60, stale-while-revalidate=300";
 const CONUS_IMMUTABLE_CACHE = "public, max-age=31536000, immutable";
 const SLUG_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 const ID_RE = /^[A-Za-z0-9_]+$/;
+const DEM_PATH_RE = /^\/api\/dem\/(\d{1,2})\/(\d+)\/(\d+)$/;
+const TERRARIUM_ORIGIN = "https://s3.amazonaws.com/elevation-tiles-prod/terrarium";
 let cachedCycle = { path: null, exp: 0 };
 
 function jsonError(error, status, extraHeaders = {}) {
@@ -260,6 +262,50 @@ async function serveHome(request, url, env) {
   return rewriter.transform(new Response(page.body, { status: page.status, headers }));
 }
 
+async function serveDemTile(match, request, url, env, ctx) {
+  if (request.method !== "GET" && request.method !== "HEAD") {
+    return jsonError("Method not allowed", 405, { allow: "GET, HEAD" });
+  }
+  const z = Number.parseInt(match[1], 10);
+  const x = Number.parseInt(match[2], 10);
+  const y = Number.parseInt(match[3], 10);
+  const maxTile = 1 << z;
+  if (!Number.isInteger(z) || z < 0 || z > 12 || x < 0 || x >= maxTile || y < 0 || y >= maxTile) {
+    return jsonError("Invalid DEM tile", 400);
+  }
+  if (z <= 5) {
+    const assetResp = await env.ASSETS.fetch(
+      new Request(new URL(`/dem/${z}/${x}/${y}.webp`, url.origin), { method: request.method }),
+    );
+    if (assetResp.ok) {
+      const headers = new Headers(assetResp.headers);
+      headers.set("content-type", "image/webp");
+      headers.set("cache-control", CONUS_IMMUTABLE_CACHE);
+      headers.set("access-control-allow-origin", "*");
+      return new Response(request.method === "HEAD" ? null : assetResp.body, { status: 200, headers });
+    }
+  }
+  const canCache = request.method === "GET" && typeof caches !== "undefined" && caches.default;
+  const cacheKey = canCache ? new Request(`${url.origin}/api/dem/${z}/${x}/${y}`) : null;
+  if (cacheKey) {
+    const hit = await caches.default.match(cacheKey);
+    if (hit) return hit;
+  }
+  const upstream = `${TERRARIUM_ORIGIN}/${z}/${x}/${y}.png`;
+  const resp = await fetch(upstream, {
+    method: request.method,
+    cf: { cacheEverything: true, cacheTtl: 2592000 },
+  });
+  if (!resp.ok) return new Response(null, { status: resp.status });
+  const headers = new Headers();
+  headers.set("content-type", resp.headers.get("content-type") || "image/png");
+  headers.set("cache-control", CONUS_IMMUTABLE_CACHE);
+  headers.set("access-control-allow-origin", "*");
+  const out = new Response(request.method === "HEAD" ? null : resp.body, { status: 200, headers });
+  if (cacheKey && ctx) ctx.waitUntil(caches.default.put(cacheKey, out.clone()));
+  return out;
+}
+
 export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
@@ -271,6 +317,9 @@ export default {
     }
 
     if (url.pathname === "/") return serveHome(request, url, env);
+
+    const demMatch = DEM_PATH_RE.exec(url.pathname);
+    if (demMatch) return serveDemTile(demMatch, request, url, env, ctx);
 
     if (
       url.pathname === "/api/latest.json"

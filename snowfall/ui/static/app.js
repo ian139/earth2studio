@@ -664,7 +664,7 @@ async function elevationFt(lat, lon) {
   const y = ((1 - Math.log(Math.tan(rad) + 1 / Math.cos(rad)) / Math.PI) / 2) * n;
   const img = new Image();
   img.crossOrigin = 'anonymous';
-  img.src = `https://s3.amazonaws.com/elevation-tiles-prod/terrarium/${ELEVATION_ZOOM}/${((Math.floor(x) % n) + n) % n}/${Math.floor(y)}.png`;
+  img.src = `/api/dem/${ELEVATION_ZOOM}/${((Math.floor(x) % n) + n) % n}/${Math.floor(y)}`;
   await img.decode();
   const ctx = new OffscreenCanvas(1, 1).getContext('2d');
   ctx.drawImage(img, -Math.floor((x % 1) * img.width), -Math.floor((y % 1) * img.height));

@@ -21,7 +21,7 @@ import { loadResorts } from './resorts.js';
 import { getUnits } from './units.js';
 
 const BASEMAP_STYLE = 'https://tiles.openfreemap.org/styles/positron';
-const TERRAIN_TILES = 'https://s3.amazonaws.com/elevation-tiles-prod/terrarium/{z}/{x}/{y}.png';
+const TERRAIN_TILES = `${location.origin}/api/dem/{z}/{x}/{y}`;
 /** The opening view: the contiguous USA and southern Canada, on phones both coasts with a margin. */
 const HOME_BOUNDS = [[-125, 25], [-66.5, 54]];
 const PHONE_BOUNDS = [[-125.5, 25], [-66.5, 52]];
@@ -153,7 +153,7 @@ export function createMap({
   let above;
   /** The forecast changed under an unchanged view. */
   let swapped = false;
-  if (onFirstPaint) map.once('load', onFirstPaint);
+  if (onFirstPaint) map.once('style.load', () => map.once('render', onFirstPaint));
 
   const measure = document.createElement('canvas').getContext('2d');
   const widths = new Map();
@@ -395,7 +395,7 @@ export function createMap({
       encoding: 'terrarium',
       // The images are 256px; declaring 512 fetches one zoom level lower, a quarter of the tiles.
       tileSize: 512,
-      maxzoom: 15,
+      maxzoom: 12,
     });
     map.addLayer(
       {

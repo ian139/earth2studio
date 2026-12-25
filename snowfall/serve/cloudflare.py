@@ -12,6 +12,7 @@ from http.client import HTTPException
 from pathlib import Path
 from typing import Any
 
+from snowfall.serve.dem_tiles import ensure_dem_tiles, export_dem_tiles
 from snowfall.share import SITE_URL, write_share_files
 
 DEFAULT_STATIC_DIR = Path(__file__).resolve().parents[1] / "ui" / "static"
@@ -277,7 +278,7 @@ def build_cloudflare_site(
     (out_dir / "_headers").write_text(_CF_HEADERS, encoding="utf-8")
     files["_headers"] = len(_CF_HEADERS)
 
-    # MapLibre is served from the same origin.
+    # MapLibre and low-zoom North America DEM tiles are served from the same origin.
     vendor_dir = data_dir / "vendor"
     if fetch_vendor:
         ensure_vendor_maplibre(vendor_dir)
@@ -287,6 +288,11 @@ def build_cloudflare_site(
             dst = out_dir / "vendor" / name
             shutil.copy2(vendor_dir / name, dst)
             files[f"vendor/{name}"] = dst.stat().st_size
+
+    dem_dir = data_dir / "dem"
+    if fetch_vendor:
+        ensure_dem_tiles(dem_dir)
+    files.update(export_dem_tiles(dem_dir, out_dir / "dem"))
 
     summary_path = out_dir / "api" / "conus" / "summary.json"
     resorts = len(json.loads(summary_path.read_text(encoding="utf-8")))
