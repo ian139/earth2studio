@@ -1,4 +1,4 @@
-"""Low and high ends of the snow forecast, learned from past NBM errors.
+"""The expected snow and its low and high ends, chosen from past NBM errors.
 
 ``range_table.json`` holds how far measured snow fell from NBM's main snowfall
 number (10th and 90th percentile, relative to the forecast) by region, forecast
@@ -22,6 +22,14 @@ from snowfall.conus.nbm_ingest import ConusCycleData
 from snowfall.nationwide import NAResort
 
 TABLE_PATH = Path(__file__).with_name("range_table.json")
+
+# NBM has a main snowfall number and, for the first two days, a median. The median
+# runs low over most of the map. In these regions NBM runs high instead, and the
+# median with a cut below the snow level missed by less in the winters ending 2024
+# to 2026. Everywhere else the main number did.
+MEDIAN_REGIONS = frozenset(
+    {"bc_coast", "northern_rockies", "pacific_northwest", "sierra_california", "wasatch"}
+)
 
 # Regions blend over about this distance; far from every resort the all-region errors apply.
 _BLEND_KM = 110.0
@@ -76,6 +84,12 @@ def region_weights(
     return out / out.sum(axis=1, keepdims=True)
 
 
+def main_share(weights: np.ndarray) -> np.ndarray:
+    """How much of the expected snow comes from NBM's main number at each point, 0 to 1."""
+    uses_main = [region not in MEDIAN_REGIONS for region in _table()[0]]
+    return weights @ np.array([*uses_main, True], dtype=np.float64)
+
+
 def cumulative_range(
     lead_hours: Sequence[int],
     main_in: np.ndarray,
@@ -111,16 +125,17 @@ def cumulative_range(
     return np.maximum.accumulate(low, axis=0), np.maximum.accumulate(high, axis=0)
 
 
-def add_ranges(cycle: ConusCycleData, resorts: Sequence[NAResort]) -> None:
-    """Fill in the low and high running totals of every map grid."""
+def add_expected_and_ranges(cycle: ConusCycleData, resorts: Sequence[NAResort]) -> None:
+    """Set the expected snow and its low and high ends on every map grid."""
     for grid in cycle.grids.values():
         shape = grid.snow_main_in.shape
         lats, lons = grid.spec.latlon_mesh()
-        low, high = cumulative_range(
-            cycle.lead_hours,
-            np.cumsum(grid.snow_main_in, axis=0, dtype=np.float32).reshape(shape[0], -1),
-            grid.cum_snow_p50_in.reshape(shape[0], -1),
-            region_weights(lats, lons, resorts),
-        )
+        weights = region_weights(lats, lons, resorts)
+        share = main_share(weights).astype(np.float32)
+        main = np.cumsum(grid.snow_main_in, axis=0, dtype=np.float32).reshape(shape[0], -1)
+        median = np.cumsum(grid.snow_p50_in, axis=0, dtype=np.float32).reshape(shape[0], -1)
+        expected = median + (main - median) * share
+        low, high = cumulative_range(cycle.lead_hours, main, expected, weights)
+        grid.cum_snow_p50_in = expected.reshape(shape)
         grid.cum_snow_p10_in = low.reshape(shape)
         grid.cum_snow_p90_in = high.reshape(shape)

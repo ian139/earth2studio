@@ -11,7 +11,7 @@ from typing import Any
 
 import numpy as np
 
-from snowfall.conus.ranges import cumulative_range, region_weights
+from snowfall.conus.ranges import cumulative_range, main_share, region_weights
 from snowfall.nationwide import NAResort
 
 SUMMARY_WINDOWS_H: tuple[tuple[str, int], ...] = (
@@ -235,11 +235,17 @@ def build_conus_resort_outputs(
 
     band_elevs = {"base": base_ft, "mid": mid_ft, "summit": summit_ft}
     weights = region_weights([r.lat for r in resorts], [r.lon for r in resorts], resorts)
+    share = main_share(weights)
+    mid_below = _below_snow_level(mid_ft, snow_level)
     band_step: dict[str, np.ndarray] = {}
     band_total: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}  # low, expected, high
     for band, elev in band_elevs.items():
         orographic = _orographic(elev, mid_ft)
-        step = raw_p50 * orographic * _below_snow_level(elev, snow_level)
+        below = _below_snow_level(elev, snow_level)
+        # The main number already allows for rain at mid-mountain, so only the base is cut further.
+        median = raw_p50 * below
+        main_step = raw_main * np.minimum(below / mid_below, 1.0)
+        step = (median * (1.0 - share) + main_step * share) * orographic
         expected = np.cumsum(step, axis=0, dtype=np.float64)
         main = np.cumsum(raw_main * orographic, axis=0, dtype=np.float64)
         low, high = cumulative_range(lead_hours, main, expected, weights)

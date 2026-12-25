@@ -100,9 +100,9 @@ class ConusGridData:
     ptype: np.ndarray
     gust_mph: np.ndarray
     temp_c: np.ndarray
-    cum_snow_p50_in: np.ndarray
     cum_qpf_in: np.ndarray
-    # Low and high ends of the running total, from `add_ranges`.
+    # Expected running total and its low and high ends, from `add_expected_and_ranges`.
+    cum_snow_p50_in: np.ndarray | None = None
     cum_snow_p10_in: np.ndarray | None = None
     cum_snow_p90_in: np.ndarray | None = None
 
@@ -669,7 +669,6 @@ def fetch_nbm_conus_cycle(
             ptype=ptype,
             gust_mph=gust,
             temp_c=temp_c,
-            cum_snow_p50_in=np.cumsum(snow_p50, axis=0, dtype=np.float32),
             cum_qpf_in=np.cumsum(qpf, axis=0, dtype=np.float32),
         )
 

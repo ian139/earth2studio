@@ -24,7 +24,7 @@ from snowfall.catalog_na import SKI_TRACKER_DIR
 from snowfall.conus import find_latest_nbm_cycle
 from snowfall.conus.nbm_ingest import fetch_nbm_conus_cycle, parse_cycle_id
 from snowfall.conus.pack import _iso_utc, write_conus_cycle_bundle, write_latest_cycle
-from snowfall.conus.ranges import add_ranges
+from snowfall.conus.ranges import add_expected_and_ranges
 from snowfall.conus.regions import CORRIDOR_IDS
 from snowfall.conus.resorts import build_conus_resort_outputs
 from snowfall.nationwide import load_na_resorts
@@ -63,7 +63,7 @@ def build_cycle(cycle_id: str, data_dir: Path, ski_tracker: Path) -> Path:
     if not resorts_json.is_file():
         raise FileNotFoundError(f"Resort list not found: {resorts_json}")
     resorts = load_na_resorts(resorts_json, store_dir=data_dir)
-    add_ranges(cycle, resorts)
+    add_expected_and_ranges(cycle, resorts)
     cycle_dir = write_conus_cycle_bundle(cycle, conus_dir)
     fields = (
         "snow_p50_in",

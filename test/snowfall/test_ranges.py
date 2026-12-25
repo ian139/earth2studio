@@ -3,7 +3,12 @@
 import numpy as np
 import pytest
 
-from snowfall.conus.ranges import cumulative_range, region_weights
+from snowfall.conus.ranges import (
+    MEDIAN_REGIONS,
+    cumulative_range,
+    main_share,
+    region_weights,
+)
 from snowfall.nationwide import NAResort
 
 LEADS = [6, 24, 48, 72, 120, 168, 264]
@@ -51,6 +56,16 @@ def test_regions_use_their_own_errors_and_far_places_use_all() -> None:
     assert weights[0].max() > 0.9 and weights[1].max() > 0.9
     assert weights[0].argmax() != weights[1].argmax()
     assert weights[2, -1] > 0.99
+
+
+def test_expected_snow_uses_the_main_number_only_where_it_did_better() -> None:
+    assert "sierra_california" in MEDIAN_REGIONS and "green_mountains" not in MEDIAN_REGIONS
+    vermont, sierra, florida = main_share(region_weights([44.5, 38.9, 27.0], [-72.8, -120.0, -81.0], RESORTS))
+    assert vermont > 0.99 and florida > 0.99
+    assert sierra < 0.05
+    # No seam between regions.
+    lons = np.linspace(-125.0, -70.0, 2000)
+    assert np.abs(np.diff(main_share(region_weights(np.full(2000, 42.0), lons, RESORTS)))).max() < 0.05
 
 
 def test_unknown_region_is_an_error() -> None:
