@@ -385,11 +385,11 @@ function renderExperimental() {
   const selected = S.selected;
   const { place, experimental } = selected;
   const on = getExperimentalOn();
-  // Until the totals have been asked for, the manifest's regions say which resorts have them.
+  // Until the totals have been asked for, the manifest says which resorts have them.
   const offered =
     place?.kind === 'resort' &&
     experimentalManifest !== null &&
-    (experimental === undefined ? experimentalManifest.regions.includes(place.score_region) : experimental !== null);
+    (experimental === undefined ? experimentalManifest.resorts.includes(place.id) : experimental !== null);
   el.cardExp.hidden = !offered;
   if (!offered) return;
   el.expSwitch.setAttribute('aria-pressed', String(on));

@@ -65,6 +65,8 @@ _HRRR = Proj(proj="lcc", lat_1=38.5, lat_2=38.5, lat_0=38.5, lon_0=-97.5, R=6371
 _HRRR_CORNER = (-122.719528, 21.138123)
 _HRRR_SIZE_M = (1798 * 3000.0, 1058 * 3000.0)
 _HRRR_FADE_M = 150_000.0
+# Resorts below this keep the normal forecast, because the map around them has mostly faded back to it.
+_MIN_RESORT_COVER = 0.75
 _OVER_WATER = r"missing_fields:gfs\.gfs_dweasd_in\(0/\d+\)$"
 
 
@@ -233,7 +235,7 @@ def build(day: str, ski_tracker: Path, out_dir: Path) -> None:
         shares = region_shares(weights) * hrrr_cover(lat2d.ravel(), lon2d.ravel())[:, None]
         shares[shares < _MIN_WEIGHT * shares.sum(axis=1, keepdims=True)] = 0.0
         used = np.flatnonzero(shares.sum(axis=1) > 0.0)
-        covered = hrrr_cover(np.array([r.lat for r in resorts]), np.array([r.lon for r in resorts])) > 0.0
+        covered = hrrr_cover(np.array([r.lat for r in resorts]), np.array([r.lon for r in resorts])) >= _MIN_RESORT_COVER
         experimental = [r for r, ok in zip(resorts, covered, strict=True) if ok and r.score_region in REGIONS]
         cells = pd.DataFrame(
             {
@@ -308,7 +310,7 @@ def _write(
 ) -> None:
     generated = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
     manifest = json.loads((cycle_dir / "manifest.json").read_text(encoding="utf-8"))
-    manifest |= {"generated_at_utc": generated, "regions": list(REGIONS)}
+    manifest |= {"generated_at_utc": generated, "resorts": sorted(r.slug for r in experimental)}
     for grid_id, grid in manifest["grids"].items():
         grid["layers"] = ["snow_qpf"]
         target = out_dir / "grid" / grid_id / "snow_qpf.bin.gz"
