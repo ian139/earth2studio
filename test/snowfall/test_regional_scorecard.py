@@ -317,6 +317,7 @@ def test_archive_from_conus_cycle_is_idempotent_and_sums_24h(tmp_path: Path) -> 
 
     snap = json.loads(out1.read_text(encoding="utf-8"))
     assert snap["schema_version"] == ARCHIVE_SCHEMA_VERSION
+    assert snap["range_quantiles"] == [0.25, 0.75]
     assert snap["cycle_id"] == "20261220T00Z"
     assert snap["resort_count"] == 2
     alta = snap["resorts"]["alta-ski-area"]
@@ -480,6 +481,61 @@ def test_scorecard_dedups_cycles_and_ignores_old_schema(tmp_path: Path) -> None:
     assert wasatch["n_pairs"] == 1
     assert wasatch["n_days"] == 1
     assert wasatch["n_snow_days"] == 1
+
+
+def test_scorecard_uses_snapshot_range_quantiles_for_crps_and_bss6(tmp_path: Path) -> None:
+    def _score_with_quantiles(quantiles: list[float] | None) -> dict:
+        hist = tmp_path / ("h_none" if quantiles is None else f"h_{quantiles[0]}")
+        archive = tmp_path / ("a_none" if quantiles is None else f"a_{quantiles[0]}")
+        base = datetime(2026, 12, 1, 0, 0, tzinfo=timezone.utc)
+        for i in range(10):
+            day = (base + timedelta(days=i)).date()
+            obs_date = day.isoformat()
+            is_storm = i == 0
+            obs_in = 8.0 if is_storm else 0.0
+            _write_history_day(hist, "alta-ski-area", obs_date, obs_in)
+            init = (
+                datetime.combine(day - timedelta(days=1), datetime.min.time(), tzinfo=timezone.utc)
+                + timedelta(hours=12)
+            )
+            cycle_id = init.strftime("%Y%m%dT%HZ")
+            p10, p50, p90 = (5.0, 8.0, 11.0) if is_storm else (0.0, 0.2, 0.6)
+            payload = {
+                "schema_version": ARCHIVE_SCHEMA_VERSION,
+                "cycle_id": cycle_id,
+                "init_time_utc": init.isoformat(),
+                "generated_at_utc": (init + timedelta(hours=1)).isoformat(),
+                "snapshot_time_utc": (init + timedelta(hours=1)).isoformat(),
+                "resort_count": 1,
+                "resorts": {
+                    "alta-ski-area": _archive_record(
+                        slug="alta-ski-area",
+                        region="wasatch",
+                        valid_date=obs_date,
+                        init_time_utc=init.isoformat(),
+                        window_end_utc=(init + timedelta(hours=24)).isoformat(),
+                        p50=p50,
+                        nbm=p50,
+                        nws=p50,
+                        obs_p10=p10,
+                        obs_p90=p90,
+                    )
+                },
+            }
+            if quantiles is not None:
+                payload["range_quantiles"] = quantiles
+            _write_json(archive / f"{cycle_id}.json", payload)
+        sc = compute_regional_scorecard(archive, hist, min_pairs=1, min_days=1, min_snow_days=1)
+        return next(r for r in sc["regions"] if r["region"] == "wasatch")
+
+    w_default = _score_with_quantiles(None)
+    w_80 = _score_with_quantiles([0.10, 0.90])
+    w_50 = _score_with_quantiles([0.25, 0.75])
+
+    assert w_default["our_model"]["crps_in"] == pytest.approx(w_80["our_model"]["crps_in"])
+    assert w_50["our_model"]["crps_in"] != pytest.approx(w_80["our_model"]["crps_in"])
+    assert w_50["our_model"]["bss_6in"] > 0.5
+    assert w_80["our_model"]["bss_6in"] > 0.5
     # The 12Z cycle's window ends at 12:00Z on Dec 21 and is selected.
     assert wasatch["our_model"]["qsf_mae_in"] == pytest.approx(1.0)
 
@@ -623,3 +679,58 @@ def test_cli_end_to_end(tmp_path: Path) -> None:
     assert wasatch["n_pairs"] == 1
     assert wasatch["n_days"] == 1
     assert wasatch["n_snow_days"] == 1
+
+
+def test_scorecard_uses_snapshot_range_quantiles_for_crps_and_bss6(tmp_path: Path) -> None:
+    def _score_with_quantiles(quantiles: list[float] | None) -> dict:
+        hist = tmp_path / ("h_none" if quantiles is None else f"h_{quantiles[0]}")
+        archive = tmp_path / ("a_none" if quantiles is None else f"a_{quantiles[0]}")
+        base = datetime(2026, 12, 1, 0, 0, tzinfo=timezone.utc)
+        for i in range(10):
+            day = (base + timedelta(days=i)).date()
+            obs_date = day.isoformat()
+            is_storm = i == 0
+            obs_in = 8.0 if is_storm else 0.0
+            _write_history_day(hist, "alta-ski-area", obs_date, obs_in)
+            init = (
+                datetime.combine(day - timedelta(days=1), datetime.min.time(), tzinfo=timezone.utc)
+                + timedelta(hours=12)
+            )
+            cycle_id = init.strftime("%Y%m%dT%HZ")
+            p10, p50, p90 = (5.0, 8.0, 11.0) if is_storm else (0.0, 0.2, 0.6)
+            payload = {
+                "schema_version": ARCHIVE_SCHEMA_VERSION,
+                "cycle_id": cycle_id,
+                "init_time_utc": init.isoformat(),
+                "generated_at_utc": (init + timedelta(hours=1)).isoformat(),
+                "snapshot_time_utc": (init + timedelta(hours=1)).isoformat(),
+                "resort_count": 1,
+                "resorts": {
+                    "alta-ski-area": _archive_record(
+                        slug="alta-ski-area",
+                        region="wasatch",
+                        valid_date=obs_date,
+                        init_time_utc=init.isoformat(),
+                        window_end_utc=(init + timedelta(hours=24)).isoformat(),
+                        p50=p50,
+                        nbm=p50,
+                        nws=p50,
+                        obs_p10=p10,
+                        obs_p90=p90,
+                    )
+                },
+            }
+            if quantiles is not None:
+                payload["range_quantiles"] = quantiles
+            _write_json(archive / f"{cycle_id}.json", payload)
+        sc = compute_regional_scorecard(archive, hist, min_pairs=1, min_days=1, min_snow_days=1)
+        return next(r for r in sc["regions"] if r["region"] == "wasatch")
+
+    w_default = _score_with_quantiles(None)
+    w_80 = _score_with_quantiles([0.10, 0.90])
+    w_50 = _score_with_quantiles([0.25, 0.75])
+
+    assert w_default["our_model"]["crps_in"] == pytest.approx(w_80["our_model"]["crps_in"])
+    assert w_50["our_model"]["crps_in"] != pytest.approx(w_80["our_model"]["crps_in"])
+    assert w_50["our_model"]["bss_6in"] > 0.5
+    assert w_80["our_model"]["bss_6in"] > 0.5

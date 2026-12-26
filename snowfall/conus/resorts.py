@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import math
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -11,7 +10,12 @@ from typing import Any
 
 import numpy as np
 
-from snowfall.conus.ranges import cumulative_range, main_share, region_weights
+from snowfall.conus.ranges import (
+    cumulative_range,
+    exceedance_prob_from_quantiles,
+    main_share,
+    region_weights,
+)
 from snowfall.nationwide import NAResort
 
 SUMMARY_WINDOWS_H: tuple[tuple[str, int], ...] = (
@@ -35,12 +39,7 @@ def _ptype_label(value: float) -> str:
 
 
 def _prob_6in(p10: float, p50: float, p90: float) -> float:
-    # The range is lopsided, so each side has its own spread.
-    side = p90 - p50 if p50 < 6.0 else p50 - p10
-    sigma = max(0.25, side / 1.28155)
-    z = (6.0 - p50) / sigma
-    prob = 1.0 - 0.5 * (1.0 + math.erf(z / math.sqrt(2.0)))
-    return round(prob, 3)
+    return round(exceedance_prob_from_quantiles(p10, p50, p90, 6.0), 3)
 
 
 def sample_grid_at_resorts(

@@ -36,7 +36,7 @@ const forecasts = new Map();
 
 /** The ski site's second forecast, from our own model. There is not always one. */
 const EXPERIMENTAL_BASE = 'https://ski.immemorized.com/api/experimental';
-const EXPERIMENTAL_MAX_AGE_MS = 30 * 3600e3;
+const EXPERIMENTAL_MAX_AGE_MS = 36 * 3600e3;
 const EXPERIMENTAL_KEY = 'snow-experimental';
 
 let experimentalManifest = null;

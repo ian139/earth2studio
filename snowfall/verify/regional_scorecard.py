@@ -14,6 +14,7 @@ from typing import Any, Mapping, Sequence
 
 import numpy as np
 
+from snowfall.conus.ranges import exceedance_prob_from_quantiles, range_quantiles
 from snowfall.ingest.na_stations import load_na_station_inventory
 from snowfall.regions import NA_REGIONS
 from snowfall.verify.metrics import brier_skill_score
@@ -55,6 +56,17 @@ def _atomic_write_json(payload: Mapping[str, Any], path: Path) -> None:
     except Exception:
         tmp_path.unlink(missing_ok=True)
         raise
+
+
+def _parse_range_quantiles(
+    raw: Any, *, default: tuple[float, float]
+) -> tuple[float, float]:
+    if isinstance(raw, (list, tuple)) and len(raw) == 2:
+        lo = _finite_or_none(raw[0])
+        hi = _finite_or_none(raw[1])
+        if lo is not None and hi is not None and 0.0 < lo < 0.5 < hi < 1.0:
+            return (lo, hi)
+    return default
 
 
 def _parse_utc_iso(value: str) -> datetime:
@@ -256,6 +268,9 @@ def archive_na_forecast_snapshot(
             "nws_24h_in": nws_by_slug.get(slug) if nws_fresh else None,
         }
 
+    q_lo, q_hi = _parse_range_quantiles(
+        manifest.get("range_quantiles"), default=range_quantiles()
+    )
     snapshot = {
         "schema_version": ARCHIVE_SCHEMA_VERSION,
         "cycle_id": cycle_id,
@@ -265,6 +280,7 @@ def archive_na_forecast_snapshot(
         "forecast_generated_at_utc": (
             fc_generated_at.isoformat() if fc_generated_at is not None else None
         ),
+        "range_quantiles": [q_lo, q_hi],
         "resort_count": len(resorts_out),
         "resorts": resorts_out,
     }
@@ -273,13 +289,19 @@ def archive_na_forecast_snapshot(
 
 
 def _pinball_crps(
-    p10: np.ndarray, p50: np.ndarray, p90: np.ndarray, obs: np.ndarray
+    p10: np.ndarray,
+    p50: np.ndarray,
+    p90: np.ndarray,
+    obs: np.ndarray,
+    *,
+    q_lo: np.ndarray | float = 0.1,
+    q_hi: np.ndarray | float = 0.9,
 ) -> float | None:
-    """Quantile-based CRPS approximation using p10/p50/p90 pinball losses."""
+    """Quantile-based CRPS approximation using low/p50/high pinball losses."""
     if obs.size == 0:
         return None
     losses = []
-    for tau, q in ((0.1, p10), (0.5, p50), (0.9, p90)):
+    for tau, q in ((q_lo, p10), (0.5, p50), (q_hi, p90)):
         err = obs - q
         pinball = np.where(err >= 0.0, tau * err, (tau - 1.0) * err)
         losses.append(pinball)
@@ -287,22 +309,18 @@ def _pinball_crps(
 
 
 def _exceedance_prob_from_quantiles(
-    p10: float, p50: float, p90: float, threshold: float
+    p10: float,
+    p50: float,
+    p90: float,
+    threshold: float,
+    *,
+    q_lo: float = 0.1,
+    q_hi: float = 0.9,
 ) -> float:
-    """Piecewise-linear exceedance probability P(Y >= threshold) from p10/p50/p90."""
-    if threshold <= p10:
-        return 0.9 if p90 > p10 else (1.0 if p50 >= threshold else 0.0)
-    if threshold >= p90:
-        return 0.1 if p90 > p10 else (1.0 if p50 >= threshold else 0.0)
-    if threshold <= p50:
-        if p50 <= p10:
-            return 0.5
-        cdf = 0.1 + 0.4 * (threshold - p10) / (p50 - p10)
-    else:
-        if p90 <= p50:
-            return 0.5
-        cdf = 0.5 + 0.4 * (threshold - p50) / (p90 - p50)
-    return float(min(max(1.0 - cdf, 0.0), 1.0))
+    """Exceedance probability P(Y >= threshold) from a (low, p50, high) triplet."""
+    return exceedance_prob_from_quantiles(
+        p10, p50, p90, threshold, quantiles=(q_lo, q_hi)
+    )
 
 
 def _mae_and_bias(preds: Sequence[float], obs: Sequence[float]) -> tuple[float | None, float | None]:
@@ -455,6 +473,9 @@ def compute_regional_scorecard(
                     ARCHIVE_SCHEMA_VERSION,
                 )
                 continue
+            snap_q_lo, snap_q_hi = _parse_range_quantiles(
+                snap.get("range_quantiles"), default=(0.10, 0.90)
+            )
             resorts_map = snap.get("resorts")
             if not isinstance(resorts_map, Mapping):
                 continue
@@ -514,6 +535,8 @@ def compute_regional_scorecard(
                         "p10": p50 if p10 is None else float(p10),
                         "p50": float(p50),
                         "p90": p50 if p90 is None else float(p90),
+                        "q_lo": snap_q_lo,
+                        "q_hi": snap_q_hi,
                         "nbm": _finite_or_none(rec.get("nbm_24h_in")),
                         "nws": _finite_or_none(rec.get("nws_24h_in")),
                     },
@@ -556,12 +579,21 @@ def compute_regional_scorecard(
             our_mae = _finite_or_none(float(np.mean(np.abs(diff))), digits=4)
             our_rmse = _finite_or_none(float(np.sqrt(np.mean(diff**2))), digits=4)
             our_bias = _finite_or_none(float(np.mean(diff)), digits=4)
-            crps = _pinball_crps(p10_arr, p50_arr, p90_arr, obs_arr)
+            q_lo_arr = np.asarray([r["q_lo"] for r in complete_rows], dtype=np.float64)
+            q_hi_arr = np.asarray([r["q_hi"] for r in complete_rows], dtype=np.float64)
+            crps = _pinball_crps(
+                p10_arr, p50_arr, p90_arr, obs_arr, q_lo=q_lo_arr, q_hi=q_hi_arr
+            )
 
             probs_6 = np.asarray(
                 [
                     _exceedance_prob_from_quantiles(
-                        r["p10"], r["p50"], r["p90"], _BSS_THRESHOLD_IN
+                        r["p10"],
+                        r["p50"],
+                        r["p90"],
+                        _BSS_THRESHOLD_IN,
+                        q_lo=r["q_lo"],
+                        q_hi=r["q_hi"],
                     )
                     for r in complete_rows
                 ],

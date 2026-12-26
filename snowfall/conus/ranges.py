@@ -15,6 +15,7 @@ import json
 from collections.abc import Sequence
 from functools import cache
 from pathlib import Path
+from statistics import NormalDist
 
 import numpy as np
 
@@ -53,6 +54,51 @@ def _table() -> tuple[tuple[str, ...], np.ndarray, np.ndarray, np.ndarray]:
         np.concatenate([[0.0], raw["size_knots"]]),
         np.concatenate([dry, quantiles], axis=2),
     )
+
+
+@cache
+def range_quantiles() -> tuple[float, float]:
+    """Return the `(q_lo, q_hi)` quantile levels configured in `range_table.json`."""
+    raw = json.loads(TABLE_PATH.read_text(encoding="utf-8"))
+    levels = raw.get("quantile_levels")
+    if levels is None:
+        return (0.10, 0.90)
+    if not isinstance(levels, (list, tuple)) or len(levels) != 2:
+        raise ValueError(f"Expected 2 quantile_levels in {TABLE_PATH.name}, got {levels!r}")
+    q_lo, q_hi = float(levels[0]), float(levels[1])
+    if not (0.0 < q_lo < 0.5 < q_hi < 1.0):
+        raise ValueError(f"Invalid quantile_levels {(q_lo, q_hi)!r} in {TABLE_PATH.name}")
+    return (q_lo, q_hi)
+
+
+def exceedance_prob_from_quantiles(
+    low: float,
+    mid: float,
+    high: float,
+    threshold: float,
+    *,
+    quantiles: tuple[float, float] | None = None,
+) -> float:
+    """Exceedance probability P(Y >= threshold) from a `(low, mid, high)` forecast triplet."""
+    q_lo, q_hi = range_quantiles() if quantiles is None else quantiles
+    if not (0.0 < q_lo < 0.5 < q_hi < 1.0):
+        raise ValueError(f"Invalid quantile levels {(q_lo, q_hi)!r}")
+    if high <= low:
+        return 1.0 if mid >= threshold else 0.0
+    nd = NormalDist()
+    z_lo = -nd.inv_cdf(q_lo)
+    z_hi = nd.inv_cdf(q_hi)
+    if high <= mid or (low >= mid and threshold < mid):
+        sigma = max(0.25, (high - low) / (z_lo + z_hi))
+        mu = low + z_lo * sigma
+        z = (threshold - mu) / sigma
+    elif threshold >= mid:
+        sigma = max(0.25, (high - mid) / z_hi)
+        z = (threshold - mid) / sigma
+    else:
+        sigma = max(0.25, (mid - low) / z_lo)
+        z = (threshold - mid) / sigma
+    return float(min(max(1.0 - nd.cdf(z), 0.0), 1.0))
 
 
 def region_weights(

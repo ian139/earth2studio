@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 import json
-import math
 import time
 from pathlib import Path
 
 import numpy as np
 import pytest
 
+from snowfall.conus.ranges import exceedance_prob_from_quantiles
 from snowfall.conus.resorts import build_conus_resort_outputs, sample_grid_at_resorts
 from snowfall.nationwide import NAResort, load_na_resorts
 from snowfall.regions import NA_REGIONS
@@ -271,10 +271,11 @@ def test_build_conus_resort_outputs_300_resorts(tmp_path: Path) -> None:
             w = sample_detail["windows"][win][band]
             assert "prob_6in" in w
             assert 0.0 <= w["prob_6in"] <= 1.0
-            side = w["p90_in"] - w["p50_in"] if w["p50_in"] < 6 else w["p50_in"] - w["p10_in"]
-            sigma = max(0.25, side / 1.28155)
-            expected_prob = round(1.0 - 0.5 * (1.0 + math.erf(((6.0 - w["p50_in"]) / sigma) / math.sqrt(2.0))), 3)
-            assert w["prob_6in"] == pytest.approx(expected_prob, abs=0.005)
+            expected_prob = round(
+                exceedance_prob_from_quantiles(w["p10_in"], w["p50_in"], w["p90_in"], 6.0),
+                3,
+            )
+            assert w["prob_6in"] == pytest.approx(expected_prob, abs=0.002)
 
 
 def test_build_conus_resort_outputs_raises_outside_all_grids(tmp_path: Path) -> None:

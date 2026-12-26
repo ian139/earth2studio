@@ -6,7 +6,9 @@ import pytest
 from snowfall.conus.ranges import (
     MEDIAN_REGIONS,
     cumulative_range,
+    exceedance_prob_from_quantiles,
     main_share,
+    range_quantiles,
     region_weights,
 )
 from snowfall.nationwide import NAResort
@@ -89,3 +91,26 @@ def test_range_table_is_50pct_and_tighter_on_big_storms() -> None:
     width = float(high[0, 0] - low[0, 0])
     assert 0.0 <= float(low[0, 0]) <= 39.0 <= float(high[0, 0])
     assert width < 24.0, f"Expected 50% range width < 24\" on 39\" 11d forecast, got {width:.2f}\""
+
+
+def test_exceedance_prob_matches_quantiles_and_collapsed_bounds() -> None:
+    assert range_quantiles() == (0.25, 0.75)
+
+    for qs in ((0.25, 0.75), (0.10, 0.90)):
+        q_lo, q_hi = qs
+        assert exceedance_prob_from_quantiles(2.0, 5.0, 10.0, 2.0, quantiles=qs) == pytest.approx(1.0 - q_lo, abs=1e-6)
+        assert exceedance_prob_from_quantiles(2.0, 5.0, 10.0, 5.0, quantiles=qs) == pytest.approx(0.5, abs=1e-6)
+        assert exceedance_prob_from_quantiles(2.0, 5.0, 10.0, 10.0, quantiles=qs) == pytest.approx(1.0 - q_hi, abs=1e-6)
+
+    # Light dusting must not get a flat 10% tail probability for 6".
+    assert exceedance_prob_from_quantiles(0.0, 0.2, 0.6, 6.0, quantiles=(0.25, 0.75)) < 0.001
+    assert exceedance_prob_from_quantiles(0.0, 0.2, 0.6, 6.0, quantiles=(0.10, 0.90)) < 0.001
+
+    # Collapsed upper bounds (high == mid > low) fit a single normal through (low, q_lo) and (high, q_hi).
+    assert exceedance_prob_from_quantiles(6.63, 23.89, 23.89, 6.63, quantiles=(0.25, 0.75)) == pytest.approx(0.75, abs=1e-6)
+    assert exceedance_prob_from_quantiles(6.63, 23.89, 23.89, 23.89, quantiles=(0.25, 0.75)) == pytest.approx(0.25, abs=1e-6)
+    assert exceedance_prob_from_quantiles(6.63, 23.89, 23.89, 6.0, quantiles=(0.25, 0.75)) == pytest.approx(0.765, abs=0.005)
+    assert exceedance_prob_from_quantiles(1.30, 5.54, 5.54, 6.0, quantiles=(0.25, 0.75)) == pytest.approx(0.206, abs=0.005)
+
+    # Degenerate zero triplet.
+    assert exceedance_prob_from_quantiles(0.0, 0.0, 0.0, 6.0, quantiles=(0.25, 0.75)) == 0.0
