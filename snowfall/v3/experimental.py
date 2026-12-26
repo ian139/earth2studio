@@ -311,11 +311,21 @@ def _write(
     generated = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
     manifest = json.loads((cycle_dir / "manifest.json").read_text(encoding="utf-8"))
     manifest |= {"generated_at_utc": generated, "resorts": sorted(r.slug for r in experimental)}
+    has_fast_snow = bool(manifest["grids"])
     for grid_id, grid in manifest["grids"].items():
         grid["layers"] = ["snow_qpf"]
         target = out_dir / "grid" / grid_id / "snow_qpf.bin.gz"
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes((cycle_dir / grid_id / "snow_qpf.bin.gz").read_bytes())
+        fast_src = cycle_dir / grid_id / "snow_p50.bin.gz"
+        if fast_src.is_file():
+            (out_dir / "grid" / grid_id / "snow_p50.bin.gz").write_bytes(fast_src.read_bytes())
+        else:
+            has_fast_snow = False
+    if has_fast_snow:
+        manifest["fast_layers"] = ["snow_p50"]
+    else:
+        manifest.pop("fast_layers", None)
 
     labels = [f"{w}d" if w > 3 else f"{24 * w}h" for w in WINDOWS_DAYS]
     by_slug = {r.slug: total for r, total in zip(experimental, totals, strict=True)}

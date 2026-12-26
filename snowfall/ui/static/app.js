@@ -19,7 +19,7 @@ import {
   sixInches,
   toNum,
 } from './charts.js';
-import { SCALES_LEGEND, prob6 } from './conus_layer.js';
+import { SCALES_LEGEND, prob6, warmUnpackWorker } from './conus_layer.js';
 import { createMap } from './map.js';
 import { US_PLACES } from './places.js';
 import {
@@ -220,7 +220,7 @@ function render() {
       selectedId: S.selected?.place?.id ?? null,
     });
     if (S.selected?.frames) {
-      renderFacts();
+      if (el.cardDetails.open) renderFacts();
       for (const { chart, frames } of charts) chart.updateStep(frameNearTime(frames, validDate(S.timeIndex)));
     }
     syncUrl();
@@ -765,6 +765,9 @@ function bindEvents() {
   el.play.addEventListener('click', () => setPlaying(playTimer === null));
   el.cardClose.addEventListener('click', closeCard);
   el.cardShare.addEventListener('click', share);
+  el.cardDetails.addEventListener('toggle', () => {
+    if (el.cardDetails.open && S.selected?.frames) renderFacts();
+  });
   el.expSwitch.addEventListener('click', toggleExperimental);
   el.menuExpSwitch.addEventListener('click', toggleExperimental);
 
@@ -802,6 +805,7 @@ async function load() {
     fail('The forecast could not be loaded.');
     return;
   }
+  warmUnpackWorker();
   // Make controls usable right away while MapLibre and basemap style finish downloading.
   el.timebar.hidden = false;
   el.timeSlider.max = String(leads().length - 1);
@@ -816,6 +820,7 @@ async function load() {
     !window.maplibregl && window.__maplibreReady ? window.__maplibreReady : Promise.resolve(),
     window.__basemapStylePromise || Promise.resolve(null),
   ]);
+  await new Promise((r) => setTimeout(r, 0));
   map = createMap({
     container: el.map,
     manifest,

@@ -1,5 +1,9 @@
 """The experimental map: v3 in its regions, the normal forecast elsewhere, and no edges between."""
 
+import json
+from pathlib import Path
+from types import SimpleNamespace
+
 import numpy as np
 
 from snowfall.conus.ranges import _table
@@ -68,3 +72,38 @@ def test_v3_is_not_used_where_hrrr_has_no_data() -> None:
     north = xp.hrrr_cover(np.arange(45.0, 56.0, 0.1), np.full(110, -115.0))
     assert north[0] == 1.0 and north[-1] == 0.0
     assert np.abs(np.diff(north)).max() < 0.15
+
+
+def _write_fixture(tmp_path: Path, *, with_fast_snow: bool) -> tuple[Path, Path]:
+    cycle_dir = tmp_path / "cycle"
+    out_dir = tmp_path / "out"
+    (cycle_dir / "conus").mkdir(parents=True)
+    (cycle_dir / "conus" / "snow_qpf.bin.gz").write_bytes(b"qpf")
+    if with_fast_snow:
+        (cycle_dir / "conus" / "snow_p50.bin.gz").write_bytes(b"p50")
+    manifest = {
+        "grids": {"conus": {"layers": ["snow_qpf", "phase_env"]}},
+        "fast_layers": ["snow_p50", "snow_extra", "phase_map", "gust"],
+    }
+    (cycle_dir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    (cycle_dir / "summary.json").write_text("[]", encoding="utf-8")
+    return cycle_dir, out_dir
+
+
+def test_write_keeps_only_snow_p50_fast_layer_when_present(tmp_path: Path) -> None:
+    cycle_dir, out_dir = _write_fixture(tmp_path, with_fast_snow=True)
+    xp._write(cycle_dir, SimpleNamespace(lead_hours=LEADS), np.zeros((0, 4, 3)), [], out_dir)
+    written = json.loads((out_dir / "manifest.json").read_text(encoding="utf-8"))
+    assert written["fast_layers"] == ["snow_p50"]
+    assert written["grids"]["conus"]["layers"] == ["snow_qpf"]
+    assert (out_dir / "grid" / "conus" / "snow_qpf.bin.gz").read_bytes() == b"qpf"
+    assert (out_dir / "grid" / "conus" / "snow_p50.bin.gz").read_bytes() == b"p50"
+
+
+def test_write_removes_fast_layers_when_snow_p50_missing(tmp_path: Path) -> None:
+    cycle_dir, out_dir = _write_fixture(tmp_path, with_fast_snow=False)
+    xp._write(cycle_dir, SimpleNamespace(lead_hours=LEADS), np.zeros((0, 4, 3)), [], out_dir)
+    written = json.loads((out_dir / "manifest.json").read_text(encoding="utf-8"))
+    assert "fast_layers" not in written
+    assert written["grids"]["conus"]["layers"] == ["snow_qpf"]
+    assert not (out_dir / "grid" / "conus" / "snow_p50.bin.gz").exists()

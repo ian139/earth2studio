@@ -132,9 +132,9 @@ export function createMap({
   // Bottom corners stack upward, so the data age sits just above the credits.
   map.addControl({ onAdd: () => ageElement, onRemove: () => ageElement.remove() }, 'bottom-right');
 
-  const forecastLayer = (source, onGridError) =>
+  const forecastLayer = (source, id, onGridError) =>
     new ConusTextureArrayLayer({
-      id: 'weather',
+      id,
       manifest: source,
       onGridLoaded: () => {
         refresh();
@@ -143,7 +143,7 @@ export function createMap({
       onGridError,
       onPhaseState,
     });
-  const normal = forecastLayer(manifest, (gridId) => {
+  const normal = forecastLayer(manifest, 'weather', (gridId) => {
     if (gridId === 'conus') onError();
   });
   /** The experimental forecast's layer, made on first use and kept so switching back to it is instant. */
@@ -182,6 +182,8 @@ export function createMap({
   let pin = null;
   let panelRects = null;
   let layoutRaf = 0;
+  let layoutTimer = null;
+  let lastLayoutAt = 0;
   let basemapTimer = null;
   /** The place the map is currently travelling to. */
   let showing = null;
@@ -254,7 +256,18 @@ export function createMap({
 
   function layout() {
     if (!view) return;
+    lastLayoutAt = performance.now();
     const { clientWidth: width, clientHeight: height } = container;
+    const bounds = map.getBounds();
+    const south = bounds.getSouth();
+    const north = bounds.getNorth();
+    const west = bounds.getWest();
+    const east = bounds.getEast();
+    const cull = east - west < 300;
+    const latPad = Math.max(0.5, (north - south) * 0.08);
+    const lonPad = Math.max(0.5, (east - west) * 0.08);
+    const inView = (lat, lon) =>
+      !cull || (lat >= south - latPad && lat <= north + latPad && lon >= west - lonPad && lon <= east + lonPad);
     const taken = getPanelRects().slice();
     const free = (box) =>
       box[0] >= 0 && box[1] >= 0 && box[2] <= width && box[3] <= height && !taken.some((t) => overlaps(box, t));
@@ -262,6 +275,7 @@ export function createMap({
 
     const tall = narrow.matches ? TOUCH_HEIGHT : PILL_HEIGHT;
     function placePill({ place, text }) {
+      if (!inView(place.lat, place.lon)) return;
       const { x, y } = map.project([place.lon, place.lat]);
       if (x < 0 || x > width) return;
       const reach =
@@ -276,6 +290,7 @@ export function createMap({
 
     const [dotX, dotY] = narrow.matches ? DOT_TOUCH_REACH : DOT_REACH;
     function placeDot(place) {
+      if (!inView(place.lat, place.lon)) return null;
       const { x, y } = map.project([place.lon, place.lat]);
       const box = [x - dotX, y - dotY, x + dotX, y + dotY];
       if (!free(box)) return null;
@@ -402,8 +417,9 @@ export function createMap({
     }
     basemapTimer = setTimeout(() => {
       basemapTimer = null;
+      if (map.isMoving()) return;
       applyBasemap(list);
-    }, 120);
+    }, 220);
   }
 
   function addTerrainRelief() {
@@ -443,10 +459,22 @@ export function createMap({
 
     above = lines?.id;
     map.addLayer(weather, above);
-    map.once('render', () => {
-      if (typeof requestIdleCallback === 'function') requestIdleCallback(addTerrainRelief, { timeout: 450 });
-      else setTimeout(addTerrainRelief, 180);
-    });
+    const scheduleTerrainRelief = () => {
+      if (map.isMoving()) {
+        map.once('idle', scheduleTerrainRelief);
+        return;
+      }
+      const run = () => {
+        if (map.isMoving()) {
+          map.once('idle', scheduleTerrainRelief);
+          return;
+        }
+        addTerrainRelief();
+      };
+      if (typeof requestIdleCallback === 'function') requestIdleCallback(run, { timeout: 1200 });
+      else setTimeout(run, 300);
+    };
+    map.once('idle', scheduleTerrainRelief);
 
     labelFilters = PLACE_LABEL_LAYERS.filter((id) => map.getLayer(id)).map((id) => [id, map.getFilter(id)]);
     for (const [id] of labelFilters) {
@@ -485,11 +513,17 @@ export function createMap({
   }
 
   function scheduleLayout() {
-    if (layoutRaf) return;
-    layoutRaf = requestAnimationFrame(() => {
-      layoutRaf = 0;
-      layout();
-    });
+    if (layoutRaf || layoutTimer) return;
+    const wait = Math.max(0, 100 - (performance.now() - lastLayoutAt));
+    const run = () => {
+      layoutTimer = null;
+      layoutRaf = requestAnimationFrame(() => {
+        layoutRaf = 0;
+        layout();
+      });
+    };
+    if (wait > 0) layoutTimer = setTimeout(run, wait);
+    else run();
   }
 
   map.once('style.load', addLayers);
@@ -500,6 +534,11 @@ export function createMap({
   });
   map.on('moveend', () => {
     showing = null;
+    if (layoutTimer) {
+      clearTimeout(layoutTimer);
+      layoutTimer = null;
+    }
+    layout();
     fetchResorts();
   });
   // Pill widths depend on the web fonts.
@@ -561,25 +600,27 @@ export function createMap({
   return {
     /** Fetch what the view needs of another forecast ahead of `show`; resolves to whether it can be drawn. */
     prepare(source) {
-      if (experimental?.manifest !== source) experimental = forecastLayer(source, () => {});
+      if (experimental?.manifest !== source) experimental = forecastLayer(source, 'weather-experimental', () => {});
       return experimental.loadSnow(map);
     },
 
-    /** Draw the normal forecast, or the prepared one. Removing a layer frees its GPU textures. */
+    /** Draw the normal forecast, or the prepared one. Hidden layers keep their shaders and GPU textures. */
     show(source) {
       const next = source === manifest ? normal : experimental;
       if (next === weather) return;
-      const added = Boolean(map.getLayer(weather.id));
-      if (added) map.removeLayer(weather.id);
+      const styleReady = Boolean(map.getLayer(weather.id));
+      weather.setVisible(false);
       weather = next;
       if (view) weather.setState(view);
-      if (added) map.addLayer(weather, above);
+      weather.setVisible(true);
+      if (styleReady && !map.getLayer(weather.id)) map.addLayer(weather, above);
       // Cards borrow from the normal forecast, which may never have been on the map to load itself.
       normal.preloadGrid('conus');
       swapped = true;
     },
 
     update(next) {
+      const clearPanels = !view || view.selectedId !== next.selectedId || swapped;
       const changed =
         swapped ||
         !view ||
@@ -591,7 +632,7 @@ export function createMap({
       view = next;
       units = getUnits();
       swapped = false;
-      panelRects = null;
+      if (clearPanels) panelRects = null;
       weather.setState(next);
       if (changed) refresh();
       // The panels may have resized even when the forecast did not.
