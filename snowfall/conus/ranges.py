@@ -88,7 +88,9 @@ def exceedance_prob_from_quantiles(
     nd = NormalDist()
     z_lo = -nd.inv_cdf(q_lo)
     z_hi = nd.inv_cdf(q_hi)
-    if high <= mid or (low >= mid and threshold < mid):
+    # Tolerate float32/float64 rounding residuals when high or low is clamped to mid.
+    tol = max(1e-4, 1e-5 * abs(mid))
+    if high - mid <= tol or (mid - low <= tol and threshold < mid):
         sigma = max(0.25, (high - low) / (z_lo + z_hi))
         mu = low + z_lo * sigma
         z = (threshold - mu) / sigma

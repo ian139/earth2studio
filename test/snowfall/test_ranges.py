@@ -111,6 +111,8 @@ def test_exceedance_prob_matches_quantiles_and_collapsed_bounds() -> None:
     assert exceedance_prob_from_quantiles(6.63, 23.89, 23.89, 23.89, quantiles=(0.25, 0.75)) == pytest.approx(0.25, abs=1e-6)
     assert exceedance_prob_from_quantiles(6.63, 23.89, 23.89, 6.0, quantiles=(0.25, 0.75)) == pytest.approx(0.765, abs=0.005)
     assert exceedance_prob_from_quantiles(1.30, 5.54, 5.54, 6.0, quantiles=(0.25, 0.75)) == pytest.approx(0.206, abs=0.005)
+    assert exceedance_prob_from_quantiles(1.30, 5.54, 5.54 + 5e-7, 6.0, quantiles=(0.25, 0.75)) == pytest.approx(0.206, abs=0.005)
+    assert exceedance_prob_from_quantiles(12.10, 32.36, 32.36 + 1e-6, 6.0, quantiles=(0.25, 0.75)) == pytest.approx(0.860, abs=0.005)
 
     # Degenerate zero triplet.
     assert exceedance_prob_from_quantiles(0.0, 0.0, 0.0, 6.0, quantiles=(0.25, 0.75)) == 0.0
