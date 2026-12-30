@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 from collections import Counter
+from pathlib import Path
 
 from snowfall.catalog import load_pilot_catalog
 from snowfall.catalog_na import load_na_catalog
@@ -51,3 +53,14 @@ def test_all_elevations_strictly_ordered() -> None:
         )
 
 
+
+
+def test_resorts_outside_north_america_are_left_out(tmp_path: Path) -> None:
+    def row(slug: str, country: str, region: str) -> dict[str, object]:
+        stats = {"baseFt": 6000, "summitFt": 9000}
+        return {"slug": slug, "name": slug, "country": country, "region": region, "lat": 47.0, "lon": 11.0, "stats": stats}
+
+    registry = tmp_path / "registry.json"
+    rows = [row("a", "US", "CO"), row("b", "AT", "Tyrol"), row("c", "CA", "BC"), row("d", "JP", "Hokkaido")]
+    registry.write_text(json.dumps(rows), encoding="utf-8")
+    assert [r.slug for r in load_na_catalog(registry, allow_elevation_fetch=False)] == ["a", "c"]

@@ -161,6 +161,9 @@ def load_na_catalog(
 
     resorts: list[PilotResort] = []
     for entry in raw_entries:
+        # The registry also lists the Alps and Japan, which have their own forecast.
+        if entry["country"] not in ("US", "CA"):
+            continue
         slug = str(entry["slug"])
         name = str(entry["name"])
         state = str(entry["region"])
