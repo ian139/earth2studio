@@ -99,6 +99,8 @@ let urlWritten = 0;
 let shareTimer = null;
 /** Resort slug from the address, kept there until the resort list arrives. */
 let pendingResort = null;
+/** Camera from the address, applied once MapLibre finishes loading. */
+let pendingCamera = null;
 /** The second data file: 'loading', 'error' (while it retries) or 'ready'. */
 let phaseState = 'loading';
 
@@ -279,13 +281,19 @@ function parseCameraParams(params) {
 /** A link to the ski site's forecast, carrying over the units and, once there is a map, the view. */
 function skiLink(path) {
   const params = new URLSearchParams({ units: getUnits() });
-  if (map) {
-    const { lat, lon, zoom } = map.getCamera();
-    params.set('lat', lat.toFixed(4));
-    params.set('lon', lon.toFixed(4));
-    params.set('z', zoom.toFixed(2));
+  const camera = map ? map.getCamera() : pendingCamera;
+  if (camera) {
+    params.set('lat', camera.lat.toFixed(4));
+    params.set('lon', camera.lon.toFixed(4));
+    params.set('z', camera.zoom.toFixed(2));
   }
   return `https://ski.immemorized.com${path}?${params}`;
+}
+
+function refreshResortLink() {
+  if (S.selected?.place?.kind === 'resort') {
+    el.cardResort.href = skiLink(`/resort/${encodeURIComponent(S.selected.place.id)}`);
+  }
 }
 
 /** Apply the address the page was opened with; anything unknown is ignored. */
@@ -293,9 +301,8 @@ function restore() {
   const params = new URLSearchParams(location.search);
   const unitsParam = params.get('units');
   if (unitsParam === 'imperial' || unitsParam === 'metric') setUnits(unitsParam);
-  const camera = parseCameraParams(params);
-  if (camera) map.setCamera(camera);
-  const hasCamera = Boolean(camera);
+  pendingCamera = parseCameraParams(params);
+  const hasCamera = Boolean(pendingCamera);
   const layer = params.get('layer');
   if (Object.hasOwn(TITLES, layer)) S.mode = layer;
   const amount = params.get('amount');
@@ -307,7 +314,7 @@ function restore() {
   const at = params.get('at')?.match(/^(-?\d+(?:\.\d+)?),(-?\d+(?:\.\d+)?)$/);
   const slug = params.get('r');
   if (place) {
-    openPlace(place, { focus: false });
+    openPlace(place, { move: !hasCamera, focus: false });
   } else if (slug) {
     pendingResort = slug;
     loadResortForecast(slug)
@@ -329,7 +336,7 @@ function restore() {
             score_region: r.score_region,
             kind: 'resort',
           },
-          { focus: false }
+          { move: !hasCamera, focus: false }
         );
       })
       .catch((error) => {
@@ -777,9 +784,12 @@ function bindEvents() {
   radioGroup(el.unitOptions, setUnits);
   window.addEventListener('unitschange', () => {
     renderLayer();
+    refreshResortLink();
     if (S.selected) fillCard();
     render();
   });
+  el.cardResort.addEventListener('pointerdown', refreshResortLink);
+  el.cardResort.addEventListener('focus', refreshResortLink);
 
   el.jumps.addEventListener('click', (event) => {
     const btn = event.target.closest('button');
@@ -880,9 +890,13 @@ async function load() {
     fail('The map could not be loaded. Check your connection.');
     return;
   }
+  const initialCamera = pendingCamera;
+  pendingCamera = null;
+  if (initialCamera) map.setCamera(initialCamera);
   if (S.selected) {
     map.setPin({ lat: S.selected.lat, lon: S.selected.lon });
-    map.showPlace(S.selected.place ?? { lat: S.selected.lat, lon: S.selected.lon });
+    if (!initialCamera) map.showPlace(S.selected.place ?? { lat: S.selected.lat, lon: S.selected.lon });
+    refreshResortLink();
     fillCard();
   }
   render();
