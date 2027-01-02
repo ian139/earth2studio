@@ -641,6 +641,18 @@ export function createMap({
 
     showPlace,
 
+    /** The current view, for carrying over to another map. */
+    getCamera() {
+      const center = map.getCenter();
+      return { lat: center.lat, lon: center.lng, zoom: map.getZoom() };
+    },
+
+    /** Move instantly to a view from the address, replacing any animation in flight. */
+    setCamera({ lat, lon, zoom }) {
+      map.jumpTo({ center: [lon, lat], zoom });
+      showing = null;
+    },
+
     samplePoint: sampleBoth,
 
     /** Mark a clicked spot, or clear the mark with null. */

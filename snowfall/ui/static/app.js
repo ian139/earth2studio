@@ -60,7 +60,7 @@ const el = Object.fromEntries(
   [
     'map', 'map-placeholder', 'header', 'header-actions', 'layer-title', 'valid-window', 'layer-button',
     'menu', 'layer-options', 'amount', 'amount-options', 'amount-note', 'unit-options', 'announce',
-    'experimental-tag', 'menu-exp', 'menu-exp-switch', 'menu-exp-note',
+    'experimental-tag', 'menu-exp', 'menu-exp-switch', 'menu-exp-note', 'menu-ski-link',
     'card', 'card-name', 'card-sub', 'card-share', 'share-note', 'card-close', 'card-resort',
     'card-body', 'card-since', 'card-totals', 'card-snow',
     'card-exp', 'exp-switch', 'exp-block', 'exp-totals', 'exp-note',
@@ -266,9 +266,36 @@ function syncUrl() {
   urlTimer ??= setTimeout(writeUrl, Math.max(0, urlWritten + URL_WRITE_MS - Date.now()));
 }
 
+/** A view from the address, when all three numbers are present and in range. */
+function parseCameraParams(params) {
+  const raw = ['lat', 'lon', 'z'].map((key) => params.get(key));
+  if (raw.some((value) => value === null || value.trim() === '')) return null;
+  const [lat, lon, zoom] = raw.map(Number);
+  if (![lat, lon, zoom].every(Number.isFinite)) return null;
+  if (Math.abs(lat) > 90 || Math.abs(lon) > 180 || zoom < 2 || zoom > 16) return null;
+  return { lat, lon, zoom };
+}
+
+/** A link to the ski site's forecast, carrying over the units and, once there is a map, the view. */
+function skiLink(path) {
+  const params = new URLSearchParams({ units: getUnits() });
+  if (map) {
+    const { lat, lon, zoom } = map.getCamera();
+    params.set('lat', lat.toFixed(4));
+    params.set('lon', lon.toFixed(4));
+    params.set('z', zoom.toFixed(2));
+  }
+  return `https://ski.immemorized.com${path}?${params}`;
+}
+
 /** Apply the address the page was opened with; anything unknown is ignored. */
 function restore() {
   const params = new URLSearchParams(location.search);
+  const unitsParam = params.get('units');
+  if (unitsParam === 'imperial' || unitsParam === 'metric') setUnits(unitsParam);
+  const camera = parseCameraParams(params);
+  if (camera) map.setCamera(camera);
+  const hasCamera = Boolean(camera);
   const layer = params.get('layer');
   if (Object.hasOwn(TITLES, layer)) S.mode = layer;
   const amount = params.get('amount');
@@ -311,7 +338,8 @@ function restore() {
         syncUrl();
       });
   } else if (at && Math.abs(at[1]) <= 90 && Math.abs(at[2]) <= 180) {
-    openPoint({ lat: Number(at[1]), lon: Number(at[2]) }, { move: true, focus: false });
+    // An explicit camera zoom wins over the card's regional zoom.
+    openPoint({ lat: Number(at[1]), lon: Number(at[2]) }, { move: !hasCamera, focus: false });
   }
 }
 
@@ -365,6 +393,7 @@ const isNarrow = () => matchMedia('(max-width: 820px)').matches;
 
 function openMenu() {
   checkExperimental();
+  if (el.menuSkiLink) el.menuSkiLink.href = skiLink('/');
   search.close();
   if (isNarrow()) closeCard();
   const top = el.header.getBoundingClientRect().bottom + 8;
@@ -565,7 +594,7 @@ function openPoint({ lat, lon, place = null }, { move = false, focus = true } = 
   document.title = `${place ? `${[place.name, place.state].filter(Boolean).join(', ')} snow forecast` : 'Selected spot'} | ${SITE}`; // Same form as share.py's titles.
   el.cardResort.hidden = place?.kind !== 'resort';
   if (place?.kind === 'resort') {
-    el.cardResort.href = `https://ski.immemorized.com/resort/${encodeURIComponent(place.id)}`;
+    el.cardResort.href = skiLink(`/resort/${encodeURIComponent(place.id)}`);
   }
   hideShareNote();
   el.cardDetails.open = false;
